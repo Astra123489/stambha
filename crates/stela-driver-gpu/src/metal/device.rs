@@ -381,7 +381,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         );
         // Only a GPU that takes its memory from the share is budgeted by it.
         let unified = capabilities.has_unified_memory;
-        let layout = HeapLayout::new(&physical.limits);
+        let layout = HeapLayout::of(&physical);
         let timeline = backend.create_semaphore(0)?;
         let completion = backend.export_semaphore(timeline);
         let marker = completion_marker(&mut backend);

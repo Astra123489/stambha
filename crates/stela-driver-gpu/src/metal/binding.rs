@@ -37,7 +37,10 @@ use super::{
     error::{Error, Result},
     pipeline::MAX_COLOR_ATTACHMENTS,
     pixel_format::{FilterClass, Planes},
-    vulkan::physical::Limits,
+    vulkan::{
+        DriverId,
+        physical::{Limits, PhysicalDevice},
+    },
 };
 use alloc::{
     collections::{BTreeMap, VecDeque},
@@ -1209,6 +1212,24 @@ impl HeapLayout {
     /// no PC holds. Four times this still left a descriptor buffer of tens of
     /// MiB in the integrated GPU's small share of RAM (Ice Lake, PR #23).
     pub const MAX_IMAGES: u32 = 1 << 20;
+    /// The most sampler descriptors the heap takes on Intel's Vulkan driver
+    /// (ANV): 4096, twice Apple's tier 2 count of 2048 samplers (one with an
+    /// integer border takes a twin) and past the 4000 NVK reports, which every
+    /// NVIDIA boot serves macOS with. ANV reports 65 536, whose pool keeps 3
+    /// MiB of 48-byte host records and their descriptor buffer in the
+    /// integrated GPU's share. Other drivers keep their own counts (PR #38).
+    pub const ANV_MAX_SAMPLERS: u32 = 4096;
+
+    /// [`Self::new`] for `physical`'s driver: on ANV, samplers stop at
+    /// [`Self::ANV_MAX_SAMPLERS`].
+    pub fn of(physical: &PhysicalDevice) -> Self {
+        let mut layout = Self::new(&physical.limits);
+        if physical.identity.driver_id == DriverId::IntelOpenSourceMesa {
+            let samplers = &mut layout.counts[HeapArray::Samplers.raw() as usize];
+            *samplers = (*samplers).min(Self::ANV_MAX_SAMPLERS);
+        }
+        layout
+    }
 
     pub fn new(limits: &Limits) -> Self {
         let sampled = limits
@@ -2630,5 +2651,26 @@ mod tests {
         assert_eq!(host, 103_809_024);
         let mut heap = DescriptorHeap::new(layout);
         assert_eq!(heap.allocate(HeapArray::SampledImages), Ok(1));
+    }
+
+    /// ANV's 65 536 samplers stop at 4096, still twice tier 2's 2048 and past
+    /// NVK's 4000; NVK and any other driver keep what they report.
+    #[test]
+    fn only_anv_samplers_stop_at_twice_tier_two() {
+        let mut physical = nvk(&CHIPS[0], 8 << 30);
+        assert_eq!(HeapLayout::of(&physical), HeapLayout::new(&physical.limits));
+        assert_eq!(HeapLayout::of(&physical).count(HeapArray::Samplers), 4000);
+        physical.limits.max_per_stage_update_after_bind_samplers = 3 << 27;
+        physical.limits.max_descriptor_set_update_after_bind_samplers = 3 << 27;
+        physical.limits.max_sampler_allocation_count = 64 * 1024;
+        let other = HeapLayout::of(&physical);
+        assert_eq!(other.count(HeapArray::Samplers), 65_536);
+        physical.identity.driver_id = DriverId::IntelOpenSourceMesa;
+        let anv = HeapLayout::of(&physical);
+        assert_eq!(anv.count(HeapArray::Samplers), HeapLayout::ANV_MAX_SAMPLERS);
+        assert!(HeapLayout::ANV_MAX_SAMPLERS >= 2 * 2048 && HeapLayout::ANV_MAX_SAMPLERS > 4000);
+        for array in [HeapArray::SampledImages, HeapArray::StorageImages] {
+            assert_eq!(anv.count(array), other.count(array));
+        }
     }
 }

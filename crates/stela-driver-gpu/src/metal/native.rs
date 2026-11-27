@@ -1264,7 +1264,7 @@ impl NativeBackend {
     /// The heap's set layout, pool and set with its null descriptors, the
     /// pipeline layout and the command pool.
     fn create_layout(&mut self, family: u32) -> Result<()> {
-        let counts = HeapLayout::new(&self.snapshot.limits).counts;
+        let counts = HeapLayout::of(&self.snapshot).counts;
         let bindings = objects::heap_bindings(&counts);
         let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
             | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
