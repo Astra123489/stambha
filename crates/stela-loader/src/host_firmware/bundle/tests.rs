@@ -1,9 +1,9 @@
 use super::*;
 
-/// The bundle without the ports: 93 files, 179.9 MiB (upstream's 88 files
-/// and 177.0 MiB, the fork's Realtek Bluetooth files and rtw88's RTL8821C
-/// firmware).
-const BASE: (usize, usize) = (93, 188_594_997);
+/// The bundle without the ports: 95 files, 180.5 MiB (upstream's 88 files
+/// and 177.0 MiB, the fork's Realtek Bluetooth files, rtw88's RTL8821C
+/// firmware, and Intel TLV AX211 ibt-0040-0041 firmware/DDC).
+const BASE: (usize, usize) = (95, 189_316_058);
 /// What each port adds to the bundle, as files and bytes, and how many of
 /// its recipes hold another's bytes. amdgpu: 349 files, 60.6 MiB; `mec2`
 /// and `mec` of most families and a revision's files that did not change
@@ -111,7 +111,9 @@ fn members(selection: &Selection) -> Vec<&'static str> {
 }
 
 /// The USB Bluetooth and Ethernet files every boot reads, sorted.
-const USB: [&str; 15] = [
+const USB: [&str; 17] = [
+    "intel/ibt-0040-0041.ddc",
+    "intel/ibt-0040-0041.sfi",
     "intel/ibt-20-1-3.ddc",
     "intel/ibt-20-1-3.sfi",
     "mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin",
