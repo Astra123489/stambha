@@ -481,6 +481,8 @@ impl Link for Adapter {
     /// so an I219 whose DHCP went unanswered logged no state at all.
     fn diagnostic(&mut self) -> Option<String> {
         match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.diagnostic(),
             Self::Realtek(device) => device.diagnostic(),
             Self::Pch(device) => device.diagnostic(),
             Self::UsbVendor(device) => device.diagnostic(),
