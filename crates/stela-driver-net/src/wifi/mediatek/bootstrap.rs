@@ -435,8 +435,15 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
         }
         s.data_rx = Some(
             // SAFETY: as above: the same stopped engine, requester and domain.
-            unsafe { RxRing::install(queue(rx_ring(2))?, source, domain, 1536) }
-                .map_err(Error::Ring)?,
+            unsafe {
+                RxRing::install(
+                    queue(rx_ring(2))?,
+                    source,
+                    domain,
+                    s.identity.chip.data_rx_entries(),
+                )
+            }
+            .map_err(Error::Ring)?,
         );
         // SAFETY: every ring above holds its pins and mappings for this
         // requester, the fresh phase drained prior work, and this owner

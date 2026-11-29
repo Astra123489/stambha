@@ -38,8 +38,26 @@ impl Chip {
 
     /// Entries of the receive ring of MCU events: 512 where it carries
     /// every event (`MT7902_RX_MCU_RING_SIZE`), 8 where WA takes over.
+    ///
+    /// MT7902 takes 256: Stela polls the ring, and every receive buffer
+    /// takes a page of the low DMA pool, which on a laptop whose firmware
+    /// leaves only 16 MiB below 4 GiB could not hold Linux's 512 and 1536
+    /// beside the storage and USB rings (`Ring(Memory(OutOfMemory))`).
     pub fn mcu_event_entries(self) -> usize {
-        if self.has_mcu_wa() { 8 } else { 512 }
+        match self {
+            Self::Mt7921 | Self::Mt7922 => 8,
+            Self::Mt7902 => 256,
+            Self::Mt7925 => 512,
+        }
+    }
+
+    /// Entries of the data receive ring: `MT7921_RX_RING_SIZE`, 512 on
+    /// MT7902 for the pool, as [`Self::mcu_event_entries`] says.
+    pub fn data_rx_entries(self) -> usize {
+        match self {
+            Self::Mt7902 => 512,
+            _ => 1536,
+        }
     }
 
     pub fn patch_name(self) -> &'static str {
