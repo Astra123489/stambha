@@ -341,7 +341,7 @@ impl<W: QueueIo, F: QueueIo, R: QueueIo> Mailbox<W, F, R> {
         runtime_rx: Option<RxRing<R>>,
         clock: crate::Clock,
     ) -> Result<Self, Cause> {
-        if identity.chip == super::identity::Chip::Mt7925 && runtime_rx.is_some() {
+        if !identity.chip.has_mcu_wa() && runtime_rx.is_some() {
             return Err(Cause::FirmwareTarget);
         }
         // SAFETY: covered by this function's own safety contract.

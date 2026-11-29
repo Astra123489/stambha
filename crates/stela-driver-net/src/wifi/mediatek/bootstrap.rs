@@ -378,7 +378,6 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
         s.control
             .disable_global_translation()
             .map_err(Error::Control)?;
-        let c3 = s.identity.chip == Chip::Mt7925;
         // Source order and complete layout; each returned mapping/queue
         // is held before any subsequent fallible allocation/publication.
         s.data_tx = Some(
@@ -402,7 +401,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
             // requester's `source` and `domain` (`install_with`'s contract).
             unsafe {
                 TxRing::install(
-                    queue(tx_ring(if c3 { 15 } else { 17 }))?,
+                    queue(tx_ring(s.identity.chip.mcu_wm_queue()))?,
                     source,
                     domain.clone(),
                     256,
@@ -422,12 +421,12 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
                     queue(rx_ring(0))?,
                     source,
                     domain.clone(),
-                    if c3 { 512 } else { 8 },
+                    s.identity.chip.mcu_event_entries(),
                 )
             }
             .map_err(Error::Ring)?,
         );
-        if !c3 {
+        if s.identity.chip.has_mcu_wa() {
             s.runtime = Some(
                 // SAFETY: as above: the same stopped engine, requester and domain.
                 unsafe { RxRing::install(queue(rx_ring(4))?, source, domain.clone(), 512) }

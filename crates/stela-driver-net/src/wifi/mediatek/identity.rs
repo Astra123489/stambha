@@ -7,14 +7,44 @@ use alloc::{format, string::String};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Chip {
+    /// MT7902: an MT7921-family (Connac2) chip, Linux mt7921e since 7.1.
+    Mt7902,
     Mt7921,
     Mt7922,
     Mt7925,
 }
 
 impl Chip {
+    /// Whether this is a Connac2 chip of the MT7921 family (`is_mt7921`
+    /// in mt76_connac.h counts MT7902, MT7921 and MT7922).
+    pub fn connac2(self) -> bool {
+        self != Self::Mt7925
+    }
+
+    /// The TX ring of MCU commands to WM: 15 on MT7925 and MT7902
+    /// (`MT7902_TXQ_MCU_WM`), 17 on MT7921/22.
+    pub fn mcu_wm_queue(self) -> u32 {
+        match self {
+            Self::Mt7925 | Self::Mt7902 => 15,
+            Self::Mt7921 | Self::Mt7922 => 17,
+        }
+    }
+
+    /// Whether events move to the WA receive ring (ring 4) once firmware
+    /// runs; MT7902 keeps them on ring 0, as MT7925 does (`has_mcu_wa`).
+    pub fn has_mcu_wa(self) -> bool {
+        matches!(self, Self::Mt7921 | Self::Mt7922)
+    }
+
+    /// Entries of the receive ring of MCU events: 512 where it carries
+    /// every event (`MT7902_RX_MCU_RING_SIZE`), 8 where WA takes over.
+    pub fn mcu_event_entries(self) -> usize {
+        if self.has_mcu_wa() { 8 } else { 512 }
+    }
+
     pub fn patch_name(self) -> &'static str {
         match self {
+            Self::Mt7902 => "mediatek/WIFI_MT7902_patch_mcu_1_1_hdr.bin",
             Self::Mt7921 => "mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin",
             Self::Mt7922 => "mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin",
             Self::Mt7925 => "mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin",
@@ -29,6 +59,7 @@ impl Chip {
         Target {
             driver: "wifi-mt792x",
             hardware: match self {
+                Self::Mt7902 => "pci:14c3:7902",
                 Self::Mt7921 => "pci:14c3:7961",
                 Self::Mt7922 => "pci:14c3:7922",
                 Self::Mt7925 => "pci:14c3:7925",
@@ -41,6 +72,7 @@ impl Chip {
     /// The chip of the PCI device ID `device` of vendor 14c3.
     pub fn of_pci(device: u16) -> Option<Self> {
         match device {
+            0x7902 => Some(Self::Mt7902),
             0x7961 | 0x0608 => Some(Self::Mt7921),
             0x7922 | 0x0616 => Some(Self::Mt7922),
             0x7925 | 0x0717 => Some(Self::Mt7925),
@@ -50,6 +82,7 @@ impl Chip {
 
     pub fn ram_name(self) -> &'static str {
         match self {
+            Self::Mt7902 => "mediatek/WIFI_RAM_CODE_MT7902_1.bin",
             Self::Mt7921 => "mediatek/WIFI_RAM_CODE_MT7961_1.bin",
             Self::Mt7922 => "mediatek/WIFI_RAM_CODE_MT7922_1.bin",
             Self::Mt7925 => "mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin",
@@ -138,6 +171,7 @@ impl Identity {
             return Err(IdentityError::UnsupportedPci(pci));
         };
         let expected = match chip {
+            Chip::Mt7902 => 0x7902,
             Chip::Mt7921 => 0x7961,
             Chip::Mt7922 => 0x7922,
             Chip::Mt7925 => 0x7925,
