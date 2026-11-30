@@ -3932,9 +3932,11 @@ pub(super) fn panel_brightness(
         if !display::panel_shown() {
             return;
         }
-        // Prefer the GPU driver's own `BACKLIGHT_RAW` device (e.g. `amdgpu_bl0`
-        // for eDP DPCD AUX OLED panels where ACPI `_BCM` is a no-op).
-        if let Ok((current, max)) = client::backlight_info()
+        // With `--panel-backlight`, prefer the GPU driver's own `BACKLIGHT_RAW`
+        // device (e.g. `amdgpu_bl0` for eDP DPCD AUX OLED panels where ACPI
+        // `_BCM` is a no-op). Without it nothing here reads or raises it.
+        if stela_boot_core::panel_backlight::NATIVE.load(core::sync::atomic::Ordering::Relaxed)
+            && let Ok((current, max)) = client::backlight_info()
             && max > 0
         {
             display::set_drm_backlight(true);

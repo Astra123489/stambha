@@ -2,6 +2,14 @@
 //! (`BACKLIGHT_RAW`, such as `amdgpu_bl0` on eDP OLED panels or
 //! `intel_backlight`), driven by ACPI brightness key notifications.
 
+use core::sync::atomic::AtomicBool;
+
+/// Whether the brightness keys drive the GPU's own Linux backlight
+/// (`--panel-backlight`). Off unless given: a panel then keeps ACPI's
+/// `_BCM` as before, and no GPU's Linux backlight (nouveau's among them) is
+/// read, raised or stepped.
+pub static NATIVE: AtomicBool = AtomicBool::new(false);
+
 /// `ACPI_VIDEO_NOTIFY_*` codes (matching `stela_drivers::probe::backlight`).
 pub const NOTIFY_CYCLE: u32 = 0x85;
 pub const NOTIFY_INC: u32 = 0x86;

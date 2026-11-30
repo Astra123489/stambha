@@ -1107,6 +1107,14 @@ fn cpu_balanced_is_a_flag() {
     assert!(options.cpu_balanced);
 }
 
+#[test]
+fn panel_backlight_is_a_flag() {
+    assert!(!System::default().panel_backlight);
+    let options = System::parse("--system --panel-backlight").unwrap();
+    assert!(options.panel_backlight);
+    assert!(options.to_string().contains("--panel-backlight"));
+}
+
 mod constraints;
 mod fork_lines;
 mod grammar;

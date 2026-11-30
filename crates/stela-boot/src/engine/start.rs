@@ -370,6 +370,10 @@ fn start(handoff: u64) -> Started {
             stela_boot_core::host_performance::request_again(&mut host::pmu::PerformanceRegisters)
         };
     }
+    // The GPU's own Linux backlight takes the brightness keys only when asked.
+    if options.panel_backlight {
+        stela_boot_core::panel_backlight::NATIVE.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     // A profile names the code holding the heap's blocks past the size
     // classes, not only its largest.
     if options.profile {

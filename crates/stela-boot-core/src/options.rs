@@ -884,6 +884,11 @@ pub struct System {
     /// package budget to the integrated GPU
     /// ([`crate::host_performance::INTEL_BALANCED`]).
     pub cpu_balanced: bool,
+    /// Let the brightness keys drive the GPU's own Linux backlight
+    /// (`BACKLIGHT_RAW`, such as amdgpu's for an OLED panel) instead of
+    /// ACPI's `_BCM`, raising a dark one at the display's start
+    /// (`--panel-backlight`, [`crate::panel_backlight::NATIVE`]).
+    pub panel_backlight: bool,
     /// The machine's ECID for a bundle built from the Preboot volume
     /// (`--ecid HEX`, nonzero).
     pub ecid: Option<u64>,
@@ -1030,6 +1035,7 @@ impl Default for System {
             hle: false,
             hle_off: Vec::new(),
             cpu_balanced: false,
+            panel_backlight: false,
             ecid: None,
             network_check: None,
             audio_check: None,
@@ -1696,6 +1702,7 @@ impl fmt::Display for System {
             (!self.hle_off.is_empty()).then(|| Routines(&self.hle_off)),
         )?;
         line.flag("--cpu-balanced", self.cpu_balanced)?;
+        line.flag("--panel-backlight", self.panel_backlight)?;
         line.flag("--monitor-trace", self.monitor_trace)?;
         line.flag("--display-trace", self.display_trace)?;
         line.value("--network-check", self.network_check.as_deref())?;
