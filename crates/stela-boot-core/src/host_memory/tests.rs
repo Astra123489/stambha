@@ -1494,6 +1494,47 @@ fn at_the_floor_heap_a_fallback_draws_small_or_is_refused() {
     );
 }
 
+/// An NVIDIA GPU older than Turing with no chip in the firmware catalog is
+/// known not to start before the plan, as the GeForce MX330 beside an Ice
+/// Lake laptop's UHD Graphics; one the catalog names, a newer one it does
+/// not name (its claim reads the chip from the GPU) and other makers' GPUs
+/// are left to their claims.
+#[test]
+fn an_nvidia_gpu_before_turing_without_a_recipe_cannot_start() {
+    assert!(cannot_start(0x10de, 0x1d16, false).is_some());
+    assert!(cannot_start(0x10de, 0x1c8d, false).is_some());
+    assert!(cannot_start(0x10de, NVIDIA_TURING_FIRST - 1, false).is_some());
+    assert_eq!(cannot_start(0x10de, 0x1f99, true), None);
+    assert_eq!(cannot_start(0x10de, 0x2e10, false), None);
+    assert_eq!(cannot_start(0x10de, NVIDIA_TURING_FIRST, false), None);
+    assert_eq!(cannot_start(0x8086, 0x8a56, false), None);
+    assert_eq!(cannot_start(0x1002, 0x1638, false), None);
+}
+
+/// With the discrete GPU that cannot start left out, the integrated GPU is
+/// planned as the GPU that draws: on a 16 GiB PC its share is at least
+/// [`GPU_FLOOR`] and more than the bound it had as the discrete GPU's
+/// fallback, which held a UHD Graphics' Metal device to 1605M of 2248M.
+#[test]
+fn an_integrated_gpu_beside_a_gpu_that_cannot_start_gets_its_full_share() {
+    let shared = sizes(free(16), 8, 8, GpuMemory::Shared).unwrap();
+    let as_fallback = GpuPlan {
+        memory: GpuMemory::Display,
+        aperture: 0,
+        bounded: false,
+        fallback: true,
+    };
+    let fallback = sizes(free(16), 8, 8, as_fallback).unwrap();
+    assert!(shared.gpu >= GPU_FLOOR, "{}", shared.gpu >> 20);
+    assert!(
+        shared.gpu > page_bound(&fallback, GpuMemory::Display),
+        "{} {}",
+        shared.gpu >> 20,
+        page_bound(&fallback, GpuMemory::Display) >> 20
+    );
+    assert!(shared.guest >= GUEST_FLOOR);
+}
+
 /// The plan's line names the bound an integrated GPU drawing in a discrete
 /// GPU's place gets, and what the heap took for it.
 #[test]

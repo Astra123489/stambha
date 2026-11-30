@@ -392,6 +392,26 @@ fn plan_gpu_memory(functions: &[crate::pci_io::FunctionObservation]) {
                 continue;
             }
         };
+        // A GPU known not to start is left out of the plan, as its claim
+        // will be refused: an integrated GPU beside it then draws with its
+        // full share rather than as its fallback.
+        if let Some(why) = stela_boot_core::host_memory::cannot_start(
+            identity.vendor,
+            identity.device,
+            stela_loader::host_firmware::recipes::nvidia_chip(identity.device).is_some(),
+        ) {
+            output::arguments(format_args!(
+                "HOST GPU {} cannot start, {why}: the memory plan leaves it out\n",
+                adapter.address
+            ));
+            found.push(Found {
+                stack: Err(why),
+                firmware_screen,
+            });
+            apertures.push(None);
+            kernels.push(None);
+            continue;
+        }
         let (integrated, how) = gpu_kind(stack, &adapter, &bridges);
         output::arguments(format_args!(
             "HOST GPU {} {}{}: {how}\n",

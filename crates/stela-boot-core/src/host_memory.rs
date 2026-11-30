@@ -458,6 +458,37 @@ impl GpuMemory {
     }
 }
 
+/// The PCI device IDs of NVIDIA's Turing GPUs begin here (TU102's block),
+/// and every NVIDIA GPU since has an ID past it. Every NVIDIA GPU before it
+/// (Maxwell, Pascal and Volta, as the GeForce MX330, `10de:1d16`) has a
+/// chipset nouveau runs without GSP-RM: Stela's claim refuses it ("the GPU's
+/// PMC chipset is unsupported") and no recipe of the firmware catalog pins
+/// its files.
+pub const NVIDIA_TURING_FIRST: u16 = 0x1e00;
+
+/// Why the display controller `vendor:device`, which a stack of this image
+/// drives, cannot start, where that is known before the memory plan, from
+/// its PCI IDs and whether the firmware catalog names its chip
+/// (`catalog_chip`, the bundle's NO RECIPE line where it does not); `None`
+/// where only its claim can tell. The plan leaves such a GPU out
+/// (`selection::memory`), so an integrated GPU beside it, which draws in its
+/// place, is planned as the GPU that draws, with its full share of RAM
+/// ([`GpuMemory::Shared`]), where it was budgeted to what the heap holds
+/// past its own needs as the discrete GPU's fallback ([`page_bound`]): on an
+/// i5-1035G1 laptop with a GeForce MX330, 2248M, of which Metal had 1605M,
+/// too little to draw 1080p, and WindowServer died.
+///
+/// A newer NVIDIA GPU whose device ID the catalog does not name still
+/// counts: the claim reads its chip from the GPU itself, and its files are
+/// read with every NVIDIA chip's.
+pub fn cannot_start(vendor: u16, device: u16, catalog_chip: bool) -> Option<&'static str> {
+    const NVIDIA: u16 = 0x10de;
+    (vendor == NVIDIA && !catalog_chip && device < NVIDIA_TURING_FIRST).then_some(
+        "an NVIDIA GPU older than Turing, whose firmware no recipe pins and whose chipset the \
+         claim refuses",
+    )
+}
+
 impl GpuPlan {
     /// The rule for the plan's line, for `sizes`.
     pub fn describe(&self, sizes: &Sizes) -> alloc::string::String {
