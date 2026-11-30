@@ -1846,3 +1846,23 @@ fn the_state_line_gives_rings_frame_counts_and_filters_but_no_address() {
     assert_eq!(traffic, " tx next=3 clean=0 rx next=0");
     assert_eq!(state.borrow().accesses, accesses);
 }
+#[test]
+fn the_state_line_counts_sent_frames_written_back_with_a_collision_or_underrun_flag() {
+    for (status, said) in [
+        (0x05u8, "tx_flagged=1 tx_flags=0x04"),
+        (0x01, "tx_flagged=0 tx_flags=0x00"),
+    ] {
+        let mut memory = Memory::new();
+        let (_state, _released, controller) = setup();
+        let mut net = open(controller, &mut memory);
+        assert!(net.carrier());
+        let index = net.next_tx;
+        net.transmit(&[0x42; 60]).unwrap();
+        net.transmit.descriptors.write(index * DESCRIPTOR + 12, status);
+        net.transmit(&[0x43; 60]).unwrap();
+        assert_eq!(net.clean_tx, index + 1);
+        let line = net.traffic();
+        assert!(line.contains(said), "{line}");
+        net.shutdown().unwrap();
+    }
+}

@@ -97,6 +97,9 @@ const RX_DONE: u32 = 1;
 const RX_EOP: u32 = 2;
 const RX_ERRORS: u32 = 0x9700_0000;
 const TX_DONE: u8 = 1;
+/// A legacy transmit descriptor's excess-collision, late-collision and
+/// underrun status bits, which the MAC writes back beside `TX_DONE`.
+const TX_FLAGS: u8 = 0x0e;
 const TX_COMMAND: u32 = (1 << 24) | (1 << 25) | (1 << 27);
 const FCS_BYTES: usize = 4;
 const PHY_LINK_READY: u16 = (1 << 2) | (1 << 5);
@@ -160,6 +163,10 @@ pub struct Ethernet<R: Registers + nvm::Registers, D: Delay + Clone + 'static> {
     next_rx: usize,
     next_tx: usize,
     clean_tx: usize,
+    /// Sent frames the MAC wrote back with a [`TX_FLAGS`] bit, and every
+    /// such bit seen, for the state line.
+    tx_flagged: u32,
+    tx_flags_seen: u8,
     discard_rx: bool,
     link: Option<u32>,
     stopped: bool,
@@ -198,6 +205,8 @@ impl<R: Registers + nvm::Registers, D: Delay + Clone + 'static> Ethernet<R, D> {
             next_rx: 0,
             next_tx: 0,
             clean_tx: 0,
+            tx_flagged: 0,
+            tx_flags_seen: 0,
             discard_rx: false,
             link: None,
             stopped: false,
@@ -707,8 +716,8 @@ impl<R: Registers + nvm::Registers, D: Delay + Clone + 'static> Ethernet<R, D> {
     /// indices while a link change holds the controller or it is stopped.
     fn traffic(&mut self) -> alloc::string::String {
         let mut line = format!(
-            " tx next={} clean={} rx next={}",
-            self.next_tx, self.clean_tx, self.next_rx
+            " tx next={} clean={} rx next={} tx_flagged={} tx_flags={:#04x}",
+            self.next_tx, self.clean_tx, self.next_rx, self.tx_flagged, self.tx_flags_seen
         );
         if self.change.is_some() || self.stopped || self.controller.is_poisoned() {
             return line;
@@ -752,16 +761,18 @@ impl<R: Registers + nvm::Registers, D: Delay + Clone + 'static> Ethernet<R, D> {
     }
     fn reclaim(&mut self) -> bool {
         while self.clean_tx != self.next_tx {
-            if self
+            let status = self
                 .transmit
                 .descriptors
-                .read::<u8>(self.clean_tx * DESCRIPTOR + 12)
-                & TX_DONE
-                == 0
-            {
+                .read::<u8>(self.clean_tx * DESCRIPTOR + 12);
+            if status & TX_DONE == 0 {
                 break;
             }
             fence(Ordering::Acquire);
+            self.tx_flagged = self
+                .tx_flagged
+                .saturating_add(u32::from(status & TX_FLAGS != 0));
+            self.tx_flags_seen |= status & TX_FLAGS;
             self.clean_tx = (self.clean_tx + 1) % DESCRIPTORS;
         }
         (self.next_tx + 1) % DESCRIPTORS != self.clean_tx
