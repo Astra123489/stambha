@@ -147,12 +147,11 @@ fn programs(path: &Path, jobs: u16) -> Result<std::result::Result<Vec<PathBuf>, 
         // first on `path`, loses its output to Meson. Prefer `pkgconf` directly
         // because Fedora's `/usr/bin/pkg-config` wrapper invokes `pkgconf` via
         // `PATH` and would otherwise hit the wheel's launcher.
-        let pkg_config = match crate::tools::which("pkgconf")
-            .or_else(|| crate::tools::which("pkg-config"))
-        {
-            Some(host) => super::support::slashed(&host),
-            None => super::toolchain::pkg_config()?,
-        };
+        let pkg_config =
+            match crate::tools::which("pkgconf").or_else(|| crate::tools::which("pkg-config")) {
+                Some(host) => super::support::slashed(&host),
+                None => super::toolchain::pkg_config()?,
+            };
         let native = directory.join("native.ini");
         fs::write(
             &native,

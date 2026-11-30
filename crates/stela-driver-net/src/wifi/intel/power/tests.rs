@@ -591,8 +591,9 @@ fn integrated_cnvi_allows_write_ignored_apm_link_workaround_bits() {
         (GIO, 2),
     ] {
         assert!(
-            ops.iter()
-                .any(|op| matches!(op, Op::Write(reg, value) if *reg == register && *value & bit == bit)),
+            ops.iter().any(
+                |op| matches!(op, Op::Write(reg, value) if *reg == register && *value & bit == bit)
+            ),
             "expected Op::Write for register {register:#x} bit {bit:#x}"
         );
     }
@@ -601,7 +602,9 @@ fn integrated_cnvi_allows_write_ignored_apm_link_workaround_bits() {
     let mut baseline = Model::new(Family::Ax210);
     let baseline_profile = ax211_profile(&mut baseline);
     let mut baseline_power = Power::new(baseline, baseline_profile);
-    baseline_power.wake(ManagementSession::NotConnected).unwrap();
+    baseline_power
+        .wake(ManagementSession::NotConnected)
+        .unwrap();
     let chicken_read_index = baseline_power
         .nic
         .io

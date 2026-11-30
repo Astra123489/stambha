@@ -1864,7 +1864,9 @@ fn the_state_line_counts_sent_frames_written_back_with_a_collision_or_underrun_f
         assert!(net.carrier());
         let index = net.next_tx;
         net.transmit(&[0x42; 60]).unwrap();
-        net.transmit.descriptors.write(index * DESCRIPTOR + 12, status);
+        net.transmit
+            .descriptors
+            .write(index * DESCRIPTOR + 12, status);
         net.transmit(&[0x43; 60]).unwrap();
         assert_eq!(net.clean_tx, index + 1);
         let line = net.traffic();

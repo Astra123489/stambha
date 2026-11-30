@@ -634,9 +634,15 @@ mod tests {
         }
         let bytes = firmware(&[[0x17, 5, 3, 2]]);
         let fw = Firmware::parse(&bytes).unwrap();
-        let config = Configuration::prepare(&fw, Family::Ax210, parameters(Family::Ax210, 128))
-            .unwrap();
-        let raw = [5u16.to_le_bytes(), 1u16.to_le_bytes(), 42u16.to_le_bytes(), [0, 0]].concat();
+        let config =
+            Configuration::prepare(&fw, Family::Ax210, parameters(Family::Ax210, 128)).unwrap();
+        let raw = [
+            5u16.to_le_bytes(),
+            1u16.to_le_bytes(),
+            42u16.to_le_bytes(),
+            [0, 0],
+        ]
+        .concat();
         let reply = config.parse_reply(&raw).unwrap();
         assert_eq!(reply.queue, 5);
         assert_eq!(reply.write_pointer, 42);

@@ -1163,9 +1163,14 @@ mod tests {
             integrated(0x06f0, 0x331, RF_HR2, 0x0070),
             observed(AX200),
         ] {
-            assert!(!Profile::select(observed).unwrap().cnvi_bring_up(), "{observed:?}");
+            assert!(
+                !Profile::select(observed).unwrap().cnvi_bring_up(),
+                "{observed:?}"
+            );
         }
-        for device in [0x2723, 0x2725, 0x272b, 0x51f0, 0x54f0, 0x7af0, 0x7a70, 0x7e40, 0xa840] {
+        for device in [
+            0x2723, 0x2725, 0x272b, 0x51f0, 0x54f0, 0x7af0, 0x7a70, 0x7e40, 0xa840,
+        ] {
             assert!(!cnvi_bring_up(device), "{device:#x}");
         }
     }

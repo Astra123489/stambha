@@ -2697,7 +2697,8 @@ mod tests {
 
     #[test]
     fn intel_tlv_recipes_select_ibt_0040_0041_for_listed_usb_pid_and_tlv_digest() {
-        let revision = "tlv-v1:sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let revision =
+            "tlv-v1:sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let value = serde_json::json!({"schema":1,"complete":true,"requirements":[
             {"name":"intel/ibt-0040-0041.sfi","target":{"driver":"intel-bluetooth-usb-tlv","hardware":"usb:8087:0033:0000","revision":revision,"board":null},"minimum_bytes":965},
             {"name":"intel/ibt-0040-0041.ddc","target":{"driver":"intel-bluetooth-usb-tlv","hardware":"usb:8087:0033:0000","revision":revision,"board":null},"minimum_bytes":3}

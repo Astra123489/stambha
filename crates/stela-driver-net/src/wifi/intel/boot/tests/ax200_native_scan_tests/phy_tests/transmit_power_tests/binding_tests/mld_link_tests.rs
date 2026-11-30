@@ -90,18 +90,12 @@ fn exercise(bytes: &[u8]) {
     );
     assert_eq!(link.commands()[0].bytes().len(), 208);
     assert_eq!(&link.commands()[0].bytes()[12..16], &[0; 4]);
-    assert_eq!(
-        &link.commands()[0].bytes()[136..140],
-        &100u32.to_le_bytes()
-    );
+    assert_eq!(&link.commands()[0].bytes()[136..140], &100u32.to_le_bytes());
     assert_eq!(
         &link.commands()[1].bytes()[24..32],
         &[3, 0, 0, 0, 1, 0, 0, 0]
     );
-    assert_eq!(
-        &link.commands()[1].bytes()[136..140],
-        &100u32.to_le_bytes()
-    );
+    assert_eq!(&link.commands()[1].bytes()[136..140], &100u32.to_le_bytes());
     for command in link.commands().to_vec() {
         emitted_binding(&link, &native);
         complete_link(&link, &native, &command);

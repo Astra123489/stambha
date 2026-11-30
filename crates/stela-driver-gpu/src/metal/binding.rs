@@ -2661,7 +2661,9 @@ mod tests {
         assert_eq!(HeapLayout::of(&physical), HeapLayout::new(&physical.limits));
         assert_eq!(HeapLayout::of(&physical).count(HeapArray::Samplers), 4000);
         physical.limits.max_per_stage_update_after_bind_samplers = 3 << 27;
-        physical.limits.max_descriptor_set_update_after_bind_samplers = 3 << 27;
+        physical
+            .limits
+            .max_descriptor_set_update_after_bind_samplers = 3 << 27;
         physical.limits.max_sampler_allocation_count = 64 * 1024;
         let other = HeapLayout::of(&physical);
         assert_eq!(other.count(HeapArray::Samplers), 65_536);

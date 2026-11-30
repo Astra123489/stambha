@@ -283,7 +283,11 @@ mod tests {
             if polls < 4 {
                 (Mac([0; 6]), Phase::Booting, None)
             } else {
-                (Mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]), Phase::Booting, None)
+                (
+                    Mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+                    Phase::Booting,
+                    None,
+                )
             }
         })
         .unwrap();

@@ -846,7 +846,10 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
             ),
         );
         if has_link_he {
-            client.command(commands::LINK_CONFIG, commands::he_only(commands_of_link.link));
+            client.command(
+                commands::LINK_CONFIG,
+                commands::he_only(commands_of_link.link),
+            );
         }
         if !fifo_offloaded {
             client.command(commands::SMART_FIFO, commands::smart_fifo(negotiated));
