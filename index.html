@@ -4,10 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Stambha: macOS on your PC</title>
-<meta name="description" content="Stambha runs the real Apple-silicon macOS on ordinary PCs, desktops and laptops, straight from a USB stick. NVIDIA graphics, installs over Ethernet or Wi-Fi. Free and open source.">
-<meta name="theme-color" content="#000000">
+<meta name="description" content="Stambha runs the real, unmodified Apple-silicon macOS on ordinary Intel and AMD PCs, desktops and laptops, from a USB stick. Free and open source.">
 <link rel="icon" href="stambha-icon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#EEF0F2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0B0E2A" media="(prefers-color-scheme: dark)">
 <link rel="apple-touch-icon" href="stambha-icon-512.png">
+<link rel="canonical" href="https://garvitsurana271.github.io/stambha/">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Stambha: macOS on your PC">
 <meta property="og:description" content="The real Apple-silicon macOS on desktops and laptops, straight from a USB stick.">
@@ -15,415 +17,506 @@
 <meta property="og:image" content="https://garvitsurana271.github.io/stambha/social.png">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://garvitsurana271.github.io/stambha/social.png">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Stambha", "alternateName": "स्तम्भ", "description": "Stambha runs the real, unmodified Apple-silicon macOS on ordinary Intel and AMD PCs, desktops and laptops, from a USB stick. Free and open source, built on Stela.", "applicationCategory": "UtilitiesApplication", "operatingSystem": "Windows, Linux", "softwareVersion": "0.6.2", "license": "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html", "url": "https://garvitsurana271.github.io/stambha/", "downloadUrl": "https://github.com/garvitsurana271/stambha/releases/latest", "codeRepository": "https://github.com/garvitsurana271/stambha", "image": "https://garvitsurana271.github.io/stambha/social.png", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "author": {"@type": "Person", "name": "Garvit Surana", "url": "https://github.com/garvitsurana271"}}</script>
+<script>try{var t=localStorage.getItem('stambha-theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<script type="importmap">
-{ "imports": {
-  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
-} }
-</script>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,300..800&family=Tiro+Devanagari+Sanskrit:ital@0;1&display=swap" rel="stylesheet">
 <style>
-:root {
-  --bg: #000;
-  --text: #F5F5F7;
-  --muted: #86868B;
-  --dim: #3A3A3C;
-  --tile: #161618;
-  --line: rgba(255, 255, 255, 0.1);
-  --saffron: #F07A28;
-  --gold: #FFD27A;
-  --grad: linear-gradient(95deg, #FFD27A 0%, #F9A54B 45%, #F07A28 100%);
-  --font: "Geist", -apple-system, "Segoe UI", system-ui, sans-serif;
-  --wrap: 1080px;
-  --gutter: clamp(16px, 4vw, 32px);
+:root{
+  --paper:#EEF0F2; --paper-2:#E3E6EA; --ink:#0E1016; --ink-2:#3A3F4B; --muted:#6B7080;
+  --indigo:#1B2260; --indigo-2:#121848; --saffron:#FF7A1A; --gold:#FFC53D; --line:rgba(14,16,22,.12);
+  --works:#1E9E57; --exp:#E07A10; --soon:#4F5FD0;
+  --glass:rgba(238,240,242,.82); --mark:#1B2260; --band:#1B2260; --shade:rgba(14,16,22,.45); color-scheme:light;
+  --sans:"Bricolage Grotesque",system-ui,sans-serif; --serif:"Tiro Devanagari Sanskrit",Georgia,serif;
+  --gut:clamp(16px,3.2vw,48px);
 }
-*, *::before, *::after { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; }
-body { margin: 0; background: var(--bg); color: var(--text); font: 400 17px/1.5 var(--font); letter-spacing: -0.01em; overflow-x: hidden; -webkit-font-smoothing: antialiased; }
-a { color: var(--gold); text-decoration: none; }
-a:hover { text-decoration: underline; }
-:focus-visible { outline: 2px solid var(--gold); outline-offset: 3px; border-radius: 6px; }
-h1, h2, h3 { margin: 0; font-weight: 700; letter-spacing: -0.035em; }
-.wrap { max-width: var(--wrap); margin: 0 auto; padding: 0 var(--gutter); }
-.grad { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
-.muted { color: var(--muted); }
-.skip { position: absolute; left: -999px; top: 8px; z-index: 99; background: var(--gold); color: #000; padding: 8px 14px; border-radius: 8px; }
-.skip:focus { left: 8px; }
+/* Night theme, the README's night palette: system dark mode, or the switch */
+@media (prefers-color-scheme: dark){ :root:not([data-theme="light"]){ --paper:#0B0E2A; --paper-2:#141A4C; --ink:#FFEED2; --ink-2:#C9CFEE; --muted:#8A92C2; --line:rgba(255,238,210,.14); --glass:rgba(11,14,42,.82); --mark:#8FA2FF; --works:#4ADE80; --exp:#FFB45A; --soon:#8FA2FF; --shade:rgba(0,0,0,.6); color-scheme:dark; } }
+:root[data-theme="dark"]{ --paper:#0B0E2A; --paper-2:#141A4C; --ink:#FFEED2; --ink-2:#C9CFEE; --muted:#8A92C2; --line:rgba(255,238,210,.14); --glass:rgba(11,14,42,.82); --mark:#8FA2FF; --works:#4ADE80; --exp:#FFB45A; --soon:#8FA2FF; --shade:rgba(0,0,0,.6); color-scheme:dark; }
+body{transition:background .3s ease, color .3s ease}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{background:var(--paper);color:var(--ink);font-family:var(--sans);font-size:18px;line-height:1.5;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+img{display:block;max-width:100%}
+a{color:inherit}
+:focus-visible{outline:3px solid var(--saffron);outline-offset:3px;border-radius:4px}
 
-/* ---------- nav ---------- */
-.nav { position: fixed; z-index: 50; inset: 0 0 auto 0; height: 52px; background: rgba(0, 0, 0, 0.62); backdrop-filter: saturate(180%) blur(18px); -webkit-backdrop-filter: saturate(180%) blur(18px); border-bottom: 1px solid var(--line); }
-.nav .wrap { height: 100%; display: flex; align-items: center; gap: 28px; }
-.brand { display: flex; align-items: center; gap: 9px; color: var(--text); font-weight: 600; font-size: 17px; }
-.brand:hover { text-decoration: none; }
-.brand img { width: 24px; height: 24px; }
-.nav-links { display: flex; gap: 24px; margin-left: auto; }
-.nav-links a { color: #d2d2d7; font-size: 13px; }
-.nav-links a:hover { color: #fff; text-decoration: none; }
-.pill { display: inline-flex; align-items: center; justify-content: center; gap: 8px; border-radius: 999px; font-weight: 600; text-decoration: none; white-space: nowrap; transition: background-color .15s, color .15s, border-color .15s; }
-.pill:hover { text-decoration: none; }
-.pill-sm { padding: 6px 14px; font-size: 13px; background: var(--saffron); color: #160b02; }
-.pill-sm:hover { background: #ff8d3d; }
-.pill-lg { padding: 15px 28px; font-size: 17px; background: var(--saffron); color: #160b02; }
-.pill-lg:hover { background: #ff8d3d; }
-.pill-ghost { padding: 14px 26px; font-size: 17px; color: var(--gold); border: 1px solid rgba(255, 210, 122, 0.45); }
-.pill-ghost:hover { border-color: var(--gold); background: rgba(255, 210, 122, 0.08); }
+/* ---------- top bar ---------- */
+.bar{position:fixed;inset:0 0 auto 0;z-index:50;display:flex;align-items:center;justify-content:space-between;padding:18px var(--gut);pointer-events:none}
+.bar > *{pointer-events:auto}
+.bar{transition:background .25s ease, box-shadow .25s ease}
+.bar.solid{pointer-events:auto;background:var(--glass);backdrop-filter:blur(12px);box-shadow:0 1px 0 var(--line);padding-top:12px;padding-bottom:12px}
+.mark{display:flex;align-items:center;gap:12px;text-decoration:none;font-weight:750;font-size:22px;letter-spacing:-.02em;font-variation-settings:"opsz" 96}
+.mark img{width:34px;height:34px;border-radius:8px}
+.bar-r{display:flex;gap:10px;align-items:center}
+.btn{display:inline-flex;align-items:center;gap:10px;font:600 16px/1 var(--sans);text-decoration:none;border-radius:12px;padding:14px 20px;transition:transform .15s ease, background .15s ease}
+.btn-hot{background:var(--saffron);color:#140900}
+.btn-hot:hover{transform:translateY(-2px)}
+.btn-line{border:1.5px solid var(--ink);color:var(--ink);background:transparent}
+.btn-line:hover{background:var(--ink);color:var(--paper)}
+.bar .btn-line{background:var(--glass);backdrop-filter:blur(8px)}
+.theme{width:46px;height:46px;border-radius:12px;border:1.5px solid var(--ink);background:var(--glass);color:var(--ink);cursor:pointer;display:grid;place-items:center;backdrop-filter:blur(8px)}
+.theme:hover{background:var(--ink);color:var(--paper)}
+.theme svg{width:20px;height:20px}
 
-/* ---------- 3D stage ---------- */
-.stage { position: relative; height: 700vh; }
-.sticky { position: sticky; top: 0; height: 100vh; height: 100svh; overflow: hidden; background: radial-gradient(55% 50% at 50% 48%, #11121c 0%, #050507 55%, #000 80%); }
-.sticky::after { content: ""; position: absolute; inset: auto 0 0 0; height: 38%; background: linear-gradient(to top, rgba(0,0,0,0.78), rgba(0,0,0,0)); pointer-events: none; }
-.cap { z-index: 2; }
-#scene { position: absolute; inset: 0; width: 100%; height: 100%; display: block; opacity: 0; transition: opacity 1.6s ease; }
-#scene.ready { opacity: 1; }
-.cap { position: absolute; left: 50%; bottom: 8vh; width: min(92vw, 900px); margin: 0; text-align: center; transform: translate(-50%, 16px); opacity: 0; pointer-events: none; font-size: clamp(28px, 4.4vw, 56px); font-weight: 700; line-height: 1.08; letter-spacing: -0.035em; text-shadow: 0 2px 30px rgba(0, 0, 0, 0.6); }
-.cap .muted { color: #a1a1a6; }
-.cap.hero { top: calc(52px + 7vh); bottom: auto; opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
-.hero h1 { font-size: clamp(56px, 10.5vw, 132px); font-weight: 800; line-height: 0.94; letter-spacing: -0.055em; }
-.hero p { margin: 22px auto 0; max-width: 30em; font-size: clamp(17px, 1.7vw, 21px); font-weight: 500; letter-spacing: -0.015em; color: #a1a1a6; text-shadow: none; }
-.scroll-cue { position: absolute; left: 50%; bottom: 4vh; transform: translateX(-50%); font-size: 13px; color: var(--muted); }
-.no-webgl #scene, .no-webgl .cap:not(.hero), .no-webgl .scroll-cue { display: none; }
-.no-webgl .stage, .reduced .stage { height: 100vh; }
+/* ---------- hero ---------- */
+.hero-pin{height:190svh;position:relative}
+.hero{position:sticky;top:0;height:100svh;min-height:640px;overflow:hidden}
+.deva{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font-family:var(--serif);font-size:min(36vw,560px);line-height:1;color:var(--paper-2);white-space:nowrap;user-select:none;pointer-events:none}
+.hero h1{position:absolute;z-index:2;font-weight:800;letter-spacing:-.055em;line-height:.86;font-size:clamp(64px,11.5vw,190px);font-variation-settings:"opsz" 96}
+.hero h1.a{left:var(--gut);top:15vh}
+.hero h1.b{right:var(--gut);bottom:15vh;text-align:right;color:var(--saffron)}
+#pillar{position:absolute;inset:0;z-index:1;width:100%;height:100%;pointer-events:none}
+.hero-sub{position:absolute;z-index:4;left:var(--gut);bottom:var(--gut);max-width:300px}
+.release-card{display:block;text-decoration:none;border:1.5px solid var(--ink);border-radius:14px;padding:14px 16px;background:var(--glass);backdrop-filter:blur(6px);margin-bottom:14px}
+.release-card small{display:block;color:var(--muted);font-size:13px}
+.release-card b{display:block;font-size:30px;letter-spacing:-.03em;line-height:1.1}
+.release-card span{font-size:14px;color:var(--ink-2)}
+.release-card:hover{background:var(--ink);color:var(--paper)}
+.release-card:hover small,.release-card:hover span{color:var(--paper-2)}
+.hero-sub p{font-size:16px;color:var(--ink-2)}
+.scroll-hint{position:absolute;z-index:4;right:var(--gut);bottom:calc(var(--gut) + 4px);font-size:14px;color:var(--muted)}
 
-/* ---------- word reveal ---------- */
-.reveal { height: 220vh; position: relative; }
-.reveal .inner { position: sticky; top: 0; height: 100vh; display: flex; align-items: center; }
-.words { margin: 0; font-size: clamp(30px, 4.6vw, 60px); font-weight: 700; line-height: 1.12; letter-spacing: -0.035em; }
-.words span { color: var(--dim); transition: color .35s ease; }
-.words span.on { color: var(--text); }
-.reduced .reveal { height: auto; padding: 120px 0; }
-.reduced .reveal .inner { position: static; height: auto; }
-.reduced .words span { color: var(--text); }
+/* ---------- story + collage ---------- */
+.story{position:relative;padding:18vh var(--gut) 12vh;min-height:235vh;overflow:clip}
+.quote{position:sticky;top:22vh;max-width:640px;z-index:2}
+.quote p{font-family:var(--serif);font-size:clamp(30px,3.6vw,54px);line-height:1.12;letter-spacing:-.01em}
+.quote p em{font-style:normal;color:var(--saffron)}
+.quote .sig{margin-top:22px;display:flex;align-items:baseline;gap:14px;color:var(--ink-2);font-size:16px}
+.quote .sig i{font-family:var(--serif);font-style:normal;font-size:34px;color:var(--mark)}
+.shot{position:absolute;margin:0;z-index:1}
+.shot img{width:100%;height:auto;border-radius:4px;box-shadow:0 30px 60px -30px var(--shade)}
+.shot figcaption{font-size:12.5px;line-height:1.35;color:var(--ink-2);margin-bottom:8px;font-weight:600}
+.shot figcaption span{display:block;font-weight:400;color:var(--muted)}
+.s1{width:min(30vw,470px);right:5vw;top:12vh}
+.s2{width:min(24vw,380px);left:50vw;top:74vh}
+.s3{width:min(18vw,280px);right:4vw;top:122vh}
+.s4{width:min(17vw,260px);left:54vw;top:146vh}
 
-/* ---------- sections ---------- */
-section.block { padding: clamp(96px, 14vw, 170px) 0; }
-.eyebrowless h2, .title { font-size: clamp(40px, 6.4vw, 80px); line-height: 1.02; font-weight: 800; letter-spacing: -0.05em; }
-.lead { margin: 20px 0 0; max-width: 34em; font-size: clamp(19px, 2vw, 24px); font-weight: 500; line-height: 1.35; letter-spacing: -0.02em; color: var(--muted); }
-.center { text-align: center; }
-.center .lead { margin-left: auto; margin-right: auto; }
+/* ---------- numbers ---------- */
+.numbers{background:var(--band);color:#F3F1EA;padding:16vh var(--gut)}
+.numbers h2{font-family:var(--serif);font-weight:400;font-size:clamp(30px,3.4vw,52px);line-height:1.1;max-width:760px;margin-bottom:9vh}
+.numbers h2 em{font-style:normal;color:var(--gold)}
+.nums{display:grid;grid-template-columns:repeat(4,1fr);gap:var(--gut);border-top:1px solid rgba(243,241,234,.2);padding-top:28px}
+.nums b{display:block;font-size:clamp(52px,6.8vw,112px);font-weight:750;letter-spacing:-.05em;line-height:1;font-variation-settings:"opsz" 96}
+.nums span{display:block;margin-top:10px;color:#B9C1EA;font-size:16px;max-width:220px}
 
-/* proof */
-.video-frame { display: none; margin: 56px auto 0; aspect-ratio: 16 / 9; max-width: 980px; border-radius: 28px; background: radial-gradient(80% 90% at 50% 20%, #1b1d2a, #08080a); border: 1px solid var(--line); display: grid; place-items: center; overflow: hidden; }
-.video-frame p { margin: 0; color: var(--muted); font-size: 17px; }
-.video-frame video { width: 100%; height: 100%; object-fit: cover; }
+/* ---------- what runs ---------- */
+.runs{padding:16vh var(--gut) 12vh;position:relative}
+.runs h2,.wall h2,.hall h2,.people h2{font-size:clamp(44px,6vw,96px);font-weight:800;letter-spacing:-.05em;line-height:.95;margin-bottom:6vh;font-variation-settings:"opsz" 96}
+.rows{list-style:none;border-top:1.5px solid var(--ink)}
+.rows li{display:grid;grid-template-columns:1.1fr 1fr 150px;gap:var(--gut);align-items:baseline;padding:26px 0;border-bottom:1px solid var(--line);cursor:default}
+.rows .what{font-size:clamp(26px,3vw,44px);font-weight:650;letter-spacing:-.03em;line-height:1.05}
+.rows .detail{color:var(--ink-2);font-size:17px}
+.state{font-weight:650;font-size:15px;display:inline-flex;align-items:center;gap:8px;white-space:nowrap}
+.state::before{content:"";width:10px;height:10px;border-radius:50%;background:currentColor}
+.state.w{color:var(--works)} .state.x{color:var(--exp)} .state.c{color:var(--soon)}
+.rows li:hover .what{color:var(--saffron)}
+.peek{position:fixed;z-index:40;width:300px;margin:0;pointer-events:none;opacity:0;transform:translate(-50%,-110%) rotate(-3deg) scale(.9);transition:opacity .18s ease, transform .18s ease}
+.peek img{border-radius:6px;box-shadow:0 30px 60px -20px rgba(14,16,22,.5)}
+.peek figcaption{margin-top:6px;font-size:13px;font-weight:600;color:var(--ink-2)}
+.peek.on{opacity:1;transform:translate(-50%,-110%) rotate(-3deg) scale(1)}
 
-.log { margin: 56px auto 0; max-width: 1000px; border-radius: 22px; background: #0b0c10; border: 1px solid var(--line); text-align: left; overflow: hidden; box-shadow: 0 40px 120px -40px rgba(240, 122, 40, 0.35); }
-.log-bar { display: flex; align-items: center; gap: 8px; padding: 14px 18px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 13px; }
-.log-bar i { width: 11px; height: 11px; border-radius: 50%; background: #3a3a3e; }
-.log-bar span { margin-left: 8px; }
-.log pre { margin: 0; padding: 22px 22px 26px; white-space: pre-wrap; overflow-wrap: anywhere; font: 500 13.5px/1.7 ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace; color: #c7c7cc; }
-.log code { display: block; }
-.log .l { display: block; padding-left: 13ch; text-indent: -13ch; margin-bottom: 6px; }
-.log b { font-weight: 500; color: #5d5d63; }
-.log em { font-style: normal; color: var(--gold); }
-.log s { text-decoration: none; color: #5d5d63; }
-.log .cursor { display: inline-block; width: 8px; height: 15px; margin-left: 2px; vertical-align: -2px; background: var(--saffron); }
-.js-log .log .l { opacity: 0; transform: translateY(4px); transition: opacity .35s ease, transform .35s ease; }
-.js-log .log .l.on { opacity: 1; transform: none; }
-@media (prefers-reduced-motion: no-preference) { .log .cursor { animation: blink 1s steps(1) infinite; } }
-@keyframes blink { 50% { opacity: 0; } }
-.log-note { margin: 16px 0 0; color: var(--muted); font-size: 13px; }
-/* bento */
-.bento { margin-top: 64px; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; }
-.tile { position: relative; overflow: hidden; border-radius: 28px; background: var(--tile); padding: 36px; min-height: 320px; display: flex; flex-direction: column; }
-.tile h3 { font-size: clamp(26px, 2.8vw, 36px); line-height: 1.08; font-weight: 700; letter-spacing: -0.035em; }
-.tile p { margin: 12px 0 0; color: var(--muted); font-size: 17px; max-width: 26em; }
-.t-wifi { grid-column: span 4; }
-.t-gpu { grid-column: span 2; }
-.t-safe { grid-column: span 3; }
-.t-fast { grid-column: span 3; }
-.t-laptop { grid-column: span 6; min-height: 260px; }
-.t-gpu .big-num { font-size: clamp(40px, 4.4vw, 58px); white-space: nowrap; }
-.big-num { margin-top: auto; font-size: clamp(52px, 7vw, 88px); font-weight: 800; letter-spacing: -0.06em; line-height: 1; }
-.arcs { position: absolute; right: 36px; bottom: 30px; width: 190px; height: 150px; }
-.arcs span { position: absolute; left: 50%; bottom: 0; border: 7px solid transparent; border-top-color: var(--saffron); border-radius: 50%; transform: translateX(-50%); opacity: 0.25; }
-.arcs span:nth-child(1) { width: 60px; height: 60px; bottom: -14px; }
-.arcs span:nth-child(2) { width: 120px; height: 120px; bottom: -44px; }
-.arcs span:nth-child(3) { width: 180px; height: 180px; bottom: -74px; }
-.arcs i { position: absolute; left: 50%; bottom: 8px; width: 14px; height: 14px; margin-left: -7px; border-radius: 50%; background: var(--gold); }
-@media (prefers-reduced-motion: no-preference) {
-  .arcs span { animation: arc 2.4s ease-in-out infinite; }
-  .arcs span:nth-child(2) { animation-delay: .25s; }
-  .arcs span:nth-child(3) { animation-delay: .5s; }
-}
-@keyframes arc { 0%, 100% { opacity: .2; } 40% { opacity: 1; } }
-.minidisk { margin-top: auto; display: flex; gap: 4px; height: 46px; }
-.minidisk span { border-radius: 9px; display: grid; place-items: center; font-size: 13px; font-weight: 600; }
-.minidisk .w { flex: 5; background: #2c2c30; color: #c7c7cc; }
-.minidisk .m { flex: 3; background: var(--grad); color: #160b02; }
-.minidisk .s { flex: .5; background: #2c2c30; }
-.t-fast { background: radial-gradient(120% 100% at 100% 0%, rgba(240, 122, 40, 0.28), transparent 60%), var(--tile); }
-.chips { margin-top: auto; display: flex; flex-wrap: wrap; gap: 10px; }
-.chips span { padding: 9px 16px; border-radius: 999px; border: 1px solid var(--line); color: #d2d2d7; font-size: 15px; }
+/* ---------- wall ---------- */
+.wall{padding:4vh 0 14vh}
+.wall h2,.wall .lede{padding:0 var(--gut)}
+.lede{max-width:560px;color:var(--ink-2);margin:-3vh 0 6vh}
+.strip{display:flex;gap:22px;overflow-x:auto;padding:0 var(--gut) 18px;scroll-snap-type:x mandatory;scroll-padding-inline:var(--gut);scrollbar-width:thin}
+.strip figure{flex:0 0 auto;scroll-snap-align:start;margin:0}
+.strip img{height:min(54vh,460px);width:auto;border-radius:4px}
+.strip figcaption{margin-top:10px;font-size:14px;font-weight:600}
+.strip figcaption span{display:block;font-weight:400;color:var(--muted)}
 
-/* checker */
-.checker-grid { margin-top: 56px; display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 20px; align-items: start; }
-.checker { background: var(--tile); border-radius: 28px; padding: 32px; }
-.checker fieldset { border: 0; margin: 0 0 26px; padding: 0; }
-.checker fieldset:last-child { margin-bottom: 0; }
-.checker legend { padding: 0; margin-bottom: 12px; font-weight: 600; font-size: 17px; }
-.opts { display: flex; flex-wrap: wrap; gap: 8px; }
-.opts label { position: relative; }
-.opts input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
-.opts span { display: block; padding: 9px 15px; border-radius: 999px; border: 1px solid #3a3a3e; color: #d2d2d7; font-size: 15px; cursor: pointer; transition: background-color .15s, border-color .15s, color .15s; }
-.opts input:checked + span { background: var(--text); border-color: var(--text); color: #000; }
-.opts input:focus-visible + span { outline: 2px solid var(--gold); outline-offset: 2px; }
-.checker .only-laptop[hidden] { display: none; }
-.verdict { position: sticky; top: 76px; border-radius: 28px; padding: 32px; background: radial-gradient(120% 90% at 0% 0%, rgba(255, 210, 122, 0.14), transparent 55%), var(--tile); }
-.verdict .v-title { margin: 0; font-size: clamp(32px, 3.6vw, 44px); font-weight: 800; letter-spacing: -0.045em; line-height: 1.05; }
-.verdict .v-sub { margin: 8px 0 0; color: var(--muted); }
-.verdict ul { list-style: none; margin: 22px 0 26px; padding: 0; display: grid; gap: 10px; }
-.verdict li { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 8px; font-size: 15px; color: #d2d2d7; }
-.verdict li b { font-weight: 700; }
-.verdict li.ok b { color: #63e6a2; }
-.verdict li.warn b { color: var(--gold); }
-.verdict li.no b { color: #ff7a6b; }
-.verdict li.ask b { color: #8fa2ff; }
-.verdict .fine { margin: 16px 0 0; font-size: 13px; color: var(--muted); }
+/* ---------- hall of fame ---------- */
+.hall{padding:12vh var(--gut);background:var(--paper-2)}
+.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:22px}
+.tile{background:var(--paper);border-radius:6px;padding:28px;min-height:360px;display:flex;flex-direction:column;text-decoration:none;transition:transform .2s ease}
+.tile:hover{transform:translateY(-6px)}
+.tile .v{font-family:var(--serif);font-size:clamp(84px,8vw,140px);line-height:.9;color:var(--mark)}
+.tile.now .v{color:var(--saffron)}
+.tile time{color:var(--muted);font-size:14px;margin:10px 0 auto}
+.tile h3{font-size:26px;letter-spacing:-.02em;line-height:1.1;margin-top:40px}
+.tile p{color:var(--ink-2);font-size:16px;margin-top:8px}
 
-/* compatibility */
-.compat { margin-top: 48px; border-top: 1px solid var(--line); }
-.compat-row { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1fr); gap: 16px; padding: 22px 0; border-bottom: 1px solid var(--line); align-items: baseline; }
-.compat-row.head { color: var(--muted); font-size: 13px; padding: 12px 0; }
-.compat-row strong { font-weight: 600; }
-.compat-row small { display: block; color: var(--muted); font-size: 14px; margin-top: 4px; }
-.status { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
-.status::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: #63e6a2; }
-.compat-cta { margin-top: 28px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; color: var(--muted); }
+/* ---------- people ---------- */
+.people{padding:16vh var(--gut) 12vh}
+.names{font-size:clamp(30px,4.4vw,68px);font-weight:650;letter-spacing:-.035em;line-height:1.12;max-width:1200px}
+.names a{text-decoration:none;border-bottom:3px solid transparent;white-space:nowrap}
+.names a:hover{border-color:var(--saffron)}
+.names .sep{color:var(--saffron)}
+.thanks{margin-top:5vh;font-family:var(--serif);font-size:clamp(22px,2.2vw,32px);max-width:820px;color:var(--ink-2)}
 
-/* faq */
-.faq { margin-top: 48px; border-top: 1px solid var(--line); }
-.faq details { border-bottom: 1px solid var(--line); }
-.faq summary { list-style: none; cursor: pointer; padding: 24px 40px 24px 0; position: relative; font-size: clamp(19px, 2vw, 22px); font-weight: 600; letter-spacing: -0.02em; }
-.faq summary::-webkit-details-marker { display: none; }
-.faq summary::after { content: ""; position: absolute; right: 6px; top: 50%; width: 12px; height: 12px; margin-top: -9px; border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted); transform: rotate(45deg); transition: transform .2s; }
-.faq details[open] summary::after { transform: rotate(-135deg); margin-top: -3px; }
-.faq details p { margin: 0 0 24px; max-width: 46em; color: #c7c7cc; }
+/* ---------- download ---------- */
+.get{background:var(--saffron);color:#140900;padding:16vh var(--gut) 10vh;position:relative;overflow:hidden}
+.get .deva2{position:absolute;right:-4vw;bottom:-12vh;font-family:var(--serif);font-size:min(40vw,600px);line-height:1;color:rgba(20,9,0,.08);pointer-events:none}
+.get h2{font-size:clamp(56px,9vw,150px);font-weight:800;letter-spacing:-.055em;line-height:.88;position:relative;font-variation-settings:"opsz" 96}
+.get .row{display:flex;flex-wrap:wrap;gap:14px;margin-top:6vh;position:relative}
+.get .btn{font-size:18px;padding:18px 24px}
+.get .btn-ink{background:#140900;color:#FFE7D1}
+.get .btn-ink:hover{transform:translateY(-2px)}
+.get .btn-line{border-color:#140900;color:#140900}
+.get .btn-line:hover{background:#140900;color:#FFE7D1}
+.get .fine{position:relative;margin-top:5vh;max-width:640px;font-size:16px}
+.get code{background:rgba(20,9,0,.1);padding:2px 7px;border-radius:5px;font-size:15px}
+footer{background:#140900;color:#C9B9A8;padding:40px var(--gut);display:flex;flex-wrap:wrap;gap:20px;justify-content:space-between;font-size:15px}
+footer a{color:#FFE7D1}
+footer .deva3{font-family:var(--serif);font-size:22px;color:#FFE7D1}
 
-/* download */
-.download { text-align: center; }
-.download .actions { margin-top: 40px; display: flex; flex-wrap: wrap; gap: 14px; justify-content: center; }
-.dl-card { margin: 56px auto 0; max-width: 720px; border-radius: 28px; background: var(--tile); padding: 28px 32px; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 20px; align-items: center; text-align: left; }
-.dl-card img { width: 64px; height: 64px; }
-.dl-card p { margin: 4px 0 0; color: var(--muted); font-size: 15px; }
-.dl-card strong { font-size: 19px; }
+/* ---------- translation ticker ---------- */
+.ticker{background:var(--ink);color:#F3F1EA;overflow:hidden;padding:22px 0;border-block:1px solid #000}
+.ticker .track{display:flex;gap:56px;width:max-content;animation:tick 60s linear infinite}
+.ticker:hover .track{animation-play-state:paused}
+.pair{display:flex;align-items:center;gap:18px;font:500 17px/1 ui-monospace,"Cascadia Code",Consolas,monospace;white-space:nowrap}
+.pair .arm{color:#9AA3C7}
+.pair .x86{color:var(--gold)}
+.pair .to{color:var(--saffron);font-family:var(--sans);font-weight:700}
+.ticker-cap{display:flex;justify-content:space-between;padding:0 var(--gut) 14px;font-size:13px;color:#8A90A3}
+@keyframes tick{to{transform:translateX(-50%)}}
 
-footer { border-top: 1px solid var(--line); padding: 40px 0 56px; color: var(--muted); font-size: 13px; }
-footer .wrap { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 24px; }
-footer p { margin: 0 0 8px; }
-footer .links { display: flex; flex-wrap: wrap; gap: 8px 20px; justify-content: flex-end; align-content: start; }
-footer a { color: #d2d2d7; }
+/* ---------- photos develop from grey to colour ---------- */
+.shot img,.strip img{filter:grayscale(1) contrast(.92) brightness(1.05);transition:filter 1.4s ease}
+.shot.seen img,.strip figure.seen img{filter:none}
+.shot{transform-origin:50% 0}
+.strip{cursor:grab}
+.strip.drag{cursor:grabbing;scroll-snap-type:none}
+.strip figure img{transition:filter 1.4s ease, transform .5s cubic-bezier(.2,.7,.2,1)}
+.strip figure:hover img{transform:scale(1.02)}
 
-@media (max-width: 860px) {
-  .nav-links { display: none; }
-  .nav .pill-sm { margin-left: auto; }
-  .bento { grid-template-columns: minmax(0, 1fr); }
-  .t-wifi, .t-gpu, .t-safe, .t-fast, .t-laptop { grid-column: auto; }
-  .checker-grid { grid-template-columns: minmax(0, 1fr); }
-  .verdict { position: static; }
-  .compat-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
-  .compat-row.head { display: none; }
-  footer .wrap { grid-template-columns: minmax(0, 1fr); }
-  footer .links { justify-content: flex-start; }
-}
-@media (max-width: 520px) {
-  .tile, .checker, .verdict { padding: 26px 22px; border-radius: 24px; }
-  .pill-lg, .pill-ghost { width: 100%; }
-  .dl-card { grid-template-columns: minmax(0, 1fr); text-align: center; justify-items: center; }
+/* ---------- motion ---------- */
+.rise{opacity:0;transform:translateY(24px);transition:opacity .9s ease, transform .9s cubic-bezier(.2,.7,.2,1)}
+.loaded .rise{opacity:1;transform:none}
+.loaded .rise.d2{transition-delay:.25s}.loaded .rise.d3{transition-delay:.5s}
+@media (prefers-reduced-motion: reduce){ .rise{opacity:1;transform:none;transition:none} html{scroll-behavior:auto} .tile,.btn{transition:none}
+  .ticker .track{animation:none} .shot img,.strip img{filter:none;transition:none} }
+html.lenis,html.lenis body{height:auto}
+.lenis.lenis-smooth{scroll-behavior:auto !important}
+
+/* ---------- small screens ---------- */
+@media (max-width: 860px){
+  body{font-size:17px}
+  .hero h1.a{top:12vh} .hero h1.b{bottom:36vh}
+  #pillar{top:8vh;height:62%}
+  .release-card{background:var(--paper)}
+  .hero-sub{max-width:none;right:var(--gut)}
+  .scroll-hint{display:none}
+  .story{min-height:0;padding-top:12vh}
+  .quote{position:relative;top:0;margin-bottom:8vh}
+  .shot{position:relative;inset:auto;width:100%;margin:0 0 7vh}
+  .s2,.s4{width:86%;margin-left:auto}
+  .nums{grid-template-columns:1fr 1fr;row-gap:44px}
+  .rows li{grid-template-columns:1fr;gap:6px}
+  .tiles{grid-template-columns:1fr}
+  .tile{min-height:0}
+  .bar .btn-line{display:none}
 }
 </style>
-<link rel="canonical" href="https://garvitsurana271.github.io/stambha/">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Stambha", "alternateName": "स्तम्भ", "description": "Stambha runs the real, unmodified Apple-silicon macOS on ordinary Intel and AMD PCs, desktops and laptops, from a USB stick. Free and open source, built on Stela.", "applicationCategory": "UtilitiesApplication", "operatingSystem": "Windows, Linux", "softwareVersion": "0.6.2", "license": "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html", "url": "https://garvitsurana271.github.io/stambha/", "downloadUrl": "https://github.com/garvitsurana271/stambha/releases/latest", "codeRepository": "https://github.com/garvitsurana271/stambha", "image": "https://garvitsurana271.github.io/stambha/social.png", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "author": {"@type": "Person", "name": "Garvit Surana", "url": "https://github.com/garvitsurana271"}}</script>
 </head>
 <body>
-<a class="skip" href="#main">Skip to content</a>
-<nav class="nav" aria-label="Main">
-  <div class="wrap">
-    <a class="brand" href="#top"><img src="stambha-icon.svg" alt="" width="24" height="24">Stambha</a>
-    <div class="nav-links">
-      <a href="#check">Will it run?</a>
-      <a href="#compat">Compatibility</a>
-      <a href="#faq">FAQ</a>
-      <a href="#download">Download</a>
-      <a href="https://github.com/garvitsurana271/stambha">GitHub</a>
-    </div>
-    <a class="pill pill-sm" href="https://discord.gg/M66z9fPJy5">Join Discord</a>
-  </div>
-</nav>
+<header class="bar">
+  <a class="mark" href="#top" aria-label="Stambha, home"><img src="stambha-icon.svg" alt="">Stambha</a>
+  <nav class="bar-r" aria-label="Main">
+    <button class="theme" type="button" aria-label="Switch between light and dark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"/></svg></button>
+    <a class="btn btn-line" href="https://discord.gg/M66z9fPJy5">Discord</a>
+    <a class="btn btn-hot" href="#get">Download <span data-live="ver">0.6.2</span></a>
+  </nav>
+</header>
 
-<main id="main">
-  <div class="stage" id="top">
-    <div class="sticky">
-      <canvas id="scene" aria-label="A laptop: a USB stick plugs in, the lid opens, Stambha starts, then macOS appears on the screen" role="img"></canvas>
-      <div class="cap hero" data-out="0.06">
-        <h1>macOS.<br><span class="grad">On your PC.</span></h1>
-        <p>The real Apple-silicon macOS on desktops and laptops, straight from a USB stick.</p>
-      </div>
-      <p class="cap" data-in="0.09" data-out="0.27">It starts with a USB stick. <span class="muted">Plug it into any PC.</span></p>
-      <p class="cap" data-in="0.30" data-out="0.46">Open the lid. <span class="muted">Turn it on.</span></p>
-      <p class="cap" data-in="0.49" data-out="0.63">Stambha starts first. <span class="muted">It recreates the Apple hardware macOS expects.</span></p>
-      <p class="cap" data-in="0.67" data-out="0.82">Then macOS. <span class="muted">The real one, made for Apple silicon.</span></p>
-      <p class="cap" data-in="0.86" data-out="1.2">No Mac. No Hackintosh. <span class="muted">No virtual machine.</span></p>
-      <p class="scroll-cue" data-out="0.04">Scroll</p>
+<main id="top">
+  <div class="hero-pin">
+  <section class="hero" aria-label="Stambha">
+    <div class="deva" aria-hidden="true">स्तम्भ</div>
+    <h1 class="a rise">Real macOS.</h1>
+    <h1 class="b rise d2">On your PC.</h1>
+    <canvas id="pillar" aria-hidden="true"></canvas>
+    <div class="hero-sub rise d3">
+      <a class="release-card" data-live="rel-link" href="https://github.com/garvitsurana271/stambha/releases/tag/v0.6.2">
+        <small>Latest release · <span data-live="date">Nov 30, 2026</span></small>
+        <b data-live="ver">0.6.2</b>
+        <span>One download for NVIDIA, AMD and Intel graphics</span>
+      </a>
+      <p>The unmodified Apple-silicon macOS, translated as it runs, on the desktop or laptop you already own. Free and open source.</p>
     </div>
+    <div class="scroll-hint">Scroll</div>
+  </section>
   </div>
 
-  <section class="reveal" aria-label="How it works">
-    <div class="inner"><div class="wrap">
-      <p class="words" id="words">Stambha translates macOS's Arm code to your PC's processor as it runs, drives your graphics card with its own Metal driver, and recreates the Apple hardware macOS expects. All from one USB stick.</p>
-    </div></div>
-  </section>
-
-  <section class="block center" id="proof">
-    <div class="wrap">
-      <h2 class="title">Don't take our word for it.</h2>
-      <p class="lead">Real lines from Stambha's log, as macOS boots on an ASUS TUF Gaming A16.</p>
-      <div class="log" id="log" role="img" aria-label="A boot log: the display comes up, Wi-Fi gets an address, the macOS kernel starts, the NVIDIA GPU opens as a Metal device, and billions of translated code blocks run">
-        <div class="log-bar"><i></i><i></i><i></i><span>boot.log</span></div>
-<pre><code><span class="l"><b>[   18.114]</b> <em>DISPLAY</em> firmware mode 2560x1600</span><span class="l"><b>[   37.630]</b> <em>HOST</em> LOW DMA reserved 16384 KiB below 4 GiB</span><span class="l"><b>[   58.113]</b> <em>NETWORK</em> adapter 0000:04:00.0 DHCP lease <s>hidden</s>/24 lease=64800s</span><span class="l"><b>[   61.226]</b> <em>GUEST</em>| Darwin Kernel Version 27.2.0: Wed Oct 14 23:48:16 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T8112</span><span class="l"><b>[  395.154]</b> <em>STEP</em> DETAIL macOS kernel | 13486962920 blocks executed, 27533200/s</span><span class="l"><b>[  631.576]</b> <em>BOOT</em> IDENT cpu="AMD Ryzen 9 8940HX with Radeon Graphics" gpu="0000:01:00.0 draws; Metal device open" display="2560x1600 at 165000 mHz"</span><span class="l"><b>[ 8157.960]</b> <em>STATISTICS</em> Statistics { blocks: 254939519845, ... }</span><span class="cursor" aria-hidden="true"></span></code></pre>
-      </div>
-      <p class="log-note">IP address hidden. Lines trimmed where you see "...".</p>
+  <section class="ticker" aria-label="macOS's Arm code, translated to x86 as it runs">
+    <div class="ticker-cap" aria-hidden="true"><span>Apple-silicon (arm64)</span><span>your PC (x86-64)</span></div>
+    <div class="track" aria-hidden="true">
+      <!-- one set, duplicated by script for a seamless loop -->
+      <span class="pair"><span class="arm">ldp x29, x30, [sp]</span><span class="to">→</span><span class="x86">mov rbp, [rsp] ; mov rax, [rsp+8]</span></span>
+      <span class="pair"><span class="arm">add x0, x1, #16</span><span class="to">→</span><span class="x86">lea rax, [rcx+16]</span></span>
+      <span class="pair"><span class="arm">cbz w0, done</span><span class="to">→</span><span class="x86">test eax, eax ; jz done</span></span>
+      <span class="pair"><span class="arm">ldr x8, [x0, #8]</span><span class="to">→</span><span class="x86">mov r8, [rax+8]</span></span>
+      <span class="pair"><span class="arm">str w9, [x1]</span><span class="to">→</span><span class="x86">mov [rcx], r9d</span></span>
+      <span class="pair"><span class="arm">madd x2, x3, x4, x5</span><span class="to">→</span><span class="x86">imul rdx, r11 ; add rdx, r12</span></span>
+      <span class="pair"><span class="arm">fmla v0.4s, v1.4s, v2.4s</span><span class="to">→</span><span class="x86">vfmadd231ps xmm0, xmm1, xmm2</span></span>
+      <span class="pair"><span class="arm">ret</span><span class="to">→</span><span class="x86">jmp next_block</span></span>
     </div>
   </section>
 
-  <section class="block" id="features">
-    <div class="wrap">
-      <h2 class="title">Already working.<br><span class="muted">And getting better fast.</span></h2>
-      <div class="bento">
-        <div class="tile t-wifi">
-          <h3>Installs over Wi-Fi.</h3>
-          <p>No cable needed with a Realtek RTL8852CE, the Wi-Fi 6E chip in many recent laptops. Ethernet works too.</p>
-          <div class="arcs" aria-hidden="true"><span></span><span></span><span></span><i></i></div>
-        </div>
-        <div class="tile t-gpu">
-          <h3>NVIDIA graphics, accelerated.</h3>
-          <p>Its own Metal driver for your card. AMD Radeon and Intel graphics are experimental.</p>
-          <div class="big-num grad">GTX 16<br>to RTX 50</div>
-        </div>
-        <div class="tile t-safe">
-          <h3>Leaves Windows alone.</h3>
-          <p>macOS goes only into empty space you make. Partitions are never resized or deleted, and every write is checked.</p>
-          <div class="minidisk" aria-hidden="true"><span class="s"></span><span class="w">Windows</span><span class="m">macOS</span></div>
-        </div>
-        <div class="tile t-fast">
-          <h3>Getting faster.</h3>
-          <p>Stambha 0.6.0 is about 1.5x faster than Stela 0.5.0, with Apple's matrix unit running natively on your CPU. And speed stays the focus.</p>
-          <div class="big-num">1.5x faster.</div>
-        </div>
-        <div class="tile t-laptop">
-          <h3>Made for laptops, too.</h3>
-          <p>Working now: touchpad and Wi-Fi inside macOS (RTL8852CE). Coming next:</p>
-          <div class="chips"><span>Battery and charging</span><span>Brightness keys</span><span>Lid sleep</span><span>Bluetooth</span></div>
-        </div>
-      </div>
+  <section class="story" aria-label="How it started">
+    <div class="quote">
+      <p>“It started with OpenCore on an i3 laptop in 2020. Now real Apple-silicon macOS boots on <em>your</em> PC, from a USB stick.”</p>
+      <div class="sig"><i>गर्वित</i> Garvit Surana, who builds Stambha</div>
+    </div>
+    <figure class="shot s1" data-speed="-.08"><figcaption>Dell Inspiron 16 Plus 7630<span>i7-13700H · Intel Iris Xe · dev64</span></figcaption><img src="img/dell-inspiron.jpg" alt="A Dell laptop showing the macOS desktop with the Golden Gate wallpaper" loading="lazy"></figure>
+    <figure class="shot s2" data-speed=".06"><figcaption>HP Victus 15<span>Ryzen 5 7535HS · Radeon RX 6550M · Man32</span></figcaption><img src="img/hp-victus.jpg" alt="An HP laptop showing macOS with the About This Mac window" loading="lazy"></figure>
+    <figure class="shot s3" data-speed="-.12"><figcaption>MSI B850M desktop<span>GeForce RTX 5080 · mk</span></figcaption><img src="img/rtx5080.jpg" alt="A desktop monitor showing the macOS desktop" loading="lazy"></figure>
+    <figure class="shot s4" data-speed=".1"><figcaption>Stambha's boot screen<span>Dual Xeon E5-2673 v3 · Luke</span></figcaption><img src="img/boot-screen.jpg" alt="A monitor showing Stambha's text boot screen" loading="lazy"></figure>
+  </section>
+
+  <section class="numbers" aria-label="In numbers">
+    <h2>Three releases in one week, shaped by <em>the people running it.</em></h2>
+    <div class="nums">
+      <div><b data-count="932" data-live="downloads">932</b><span>downloads so far</span></div>
+      <div><b data-count="350" data-live="members">350</b><span>people in the Discord</span></div>
+      <div><b data-count="181" data-live="stars">181</b><span>stars on GitHub</span></div>
+      <div><b data-count="7">7</b><span>people outside the project with code in it</span></div>
     </div>
   </section>
 
-  <section class="block" id="check">
-    <div class="wrap">
-      <h2 class="title">Will it run on your PC?</h2>
-      <p class="lead">Five quick questions. Everything you need is in Windows' Task Manager and Device Manager.</p>
-      <div class="checker-grid">
-        <form class="checker" id="checker">
-          <fieldset><legend>Desktop or laptop?</legend><div class="opts">
-            <label><input type="radio" name="type" value="desktop" checked><span>Desktop</span></label>
-            <label><input type="radio" name="type" value="laptop"><span>Laptop</span></label>
-          </div></fieldset>
-          <fieldset><legend>Graphics card</legend><div class="opts">
-            <label><input type="radio" name="gpu" value="gtx16"><span>GTX 16</span></label>
-            <label><input type="radio" name="gpu" value="rtx20"><span>RTX 20</span></label>
-            <label><input type="radio" name="gpu" value="rtx30"><span>RTX 30</span></label>
-            <label><input type="radio" name="gpu" value="rtx40"><span>RTX 40</span></label>
-            <label><input type="radio" name="gpu" value="rtx50"><span>RTX 50</span></label>
-            <label><input type="radio" name="gpu" value="oldnv"><span>Older NVIDIA</span></label>
-            <label><input type="radio" name="gpu" value="amd"><span>AMD Radeon</span></label>
-            <label><input type="radio" name="gpu" value="intel"><span>Intel</span></label>
-            <label><input type="radio" name="gpu" value="unsure"><span>Not sure</span></label>
-          </div></fieldset>
-          <fieldset class="only-laptop" hidden><legend>Can it switch to NVIDIA-only mode?</legend><div class="opts">
-            <label><input type="radio" name="mux" value="yes"><span>Yes</span></label>
-            <label><input type="radio" name="mux" value="no"><span>No</span></label>
-            <label><input type="radio" name="mux" value="unsure" checked><span>Not sure</span></label>
-          </div></fieldset>
-          <fieldset><legend>How will it connect for the install?</legend><div class="opts">
-            <label><input type="radio" name="net" value="eth" checked><span>Ethernet port</span></label>
-            <label><input type="radio" name="net" value="rtl"><span>Realtek 8852CE Wi-Fi</span></label>
-            <label><input type="radio" name="net" value="wifi"><span>Other Wi-Fi only</span></label>
-          </div></fieldset>
-          <fieldset><legend>Memory</legend><div class="opts">
-            <label><input type="radio" name="ram" value="lt8"><span>Under 8 GB</span></label>
-            <label><input type="radio" name="ram" value="8"><span>8 GB</span></label>
-            <label><input type="radio" name="ram" value="16" checked><span>16 GB or more</span></label>
-          </div></fieldset>
-          <fieldset><legend>Disk</legend><div class="opts">
-            <label><input type="radio" name="disk" value="ok" checked><span>NVMe or SATA</span></label>
-            <label><input type="radio" name="disk" value="vmd"><span>Intel RST / VMD or RAID</span></label>
-            <label><input type="radio" name="disk" value="unsure"><span>Not sure</span></label>
-          </div></fieldset>
-        </form>
-        <div class="verdict" id="verdict" aria-live="polite">
-          <p class="v-title">Pick your graphics card.</p>
-          <p class="v-sub">It's the part that matters most.</p>
-        </div>
-      </div>
+  <section class="runs" aria-labelledby="runs-h">
+    <h2 id="runs-h">What runs today</h2>
+    <ul class="rows">
+      <li data-peek="img/rtx5080.jpg" data-by="mk"><span class="what">NVIDIA graphics</span><span class="detail">GTX 16 and RTX 20 to 50, with its own Metal driver</span><span class="state w">Works</span></li>
+      <li data-peek="img/hp-victus.jpg" data-by="Man32"><span class="what">AMD Radeon</span><span class="detail">RX 6000 and RX 7000 reach the desktop</span><span class="state x">Experimental</span></li>
+      <li data-peek="img/dell-inspiron.jpg" data-by="dev64"><span class="what">Intel graphics</span><span class="detail">Iris Xe and UHD built-in graphics, 12 GB of RAM or more</span><span class="state x">Experimental</span></li>
+      <li data-peek="img/yoga.jpg" data-by="klangfan"><span class="what">Wi-Fi</span><span class="detail">Realtek RTL8852CE installs over Wi-Fi and networks inside macOS</span><span class="state w">Works</span></li>
+      <li data-peek="img/about-mac.jpg" data-by="JustVeryla"><span class="what">More Wi-Fi chips</span><span class="detail">Intel AX211 (8086:51f1), MediaTek MT7921, MT7922, MT7925</span><span class="state x">Experimental</span></li>
+      <li data-peek="img/aeosxii.jpg" data-by="aeosxii"><span class="what">Leaves Windows alone</span><span class="detail">Installs only into empty space and reads back every write</span><span class="state w">Works</span></li>
+      <li data-peek="img/ytbroken.jpg" data-by="YTBrokenPC183"><span class="what">Laptops</span><span class="detail">Touchpad works; battery, brightness keys and lid are in testing</span><span class="state x">Partly</span></li>
+      <li data-peek="img/diamond.jpg" data-by="Diamond Master"><span class="what">Sound and Bluetooth</span><span class="detail">Planned for 0.6.5</span><span class="state c">Coming</span></li>
+    </ul>
+    <figure class="peek" aria-hidden="true"><img alt=""><figcaption></figcaption></figure>
+  </section>
+
+  <section class="wall" aria-labelledby="wall-h">
+    <h2 id="wall-h">On their machines</h2>
+    <p class="lede">Every photo here was posted by someone in the Stambha Discord, running it on their own PC.</p>
+    <div class="strip" tabindex="0" aria-label="Community photos, scroll sideways">
+      <figure><img src="img/diamond.jpg" alt="A desktop monitor showing the macOS desktop" loading="lazy"><figcaption>Intel i9 desktop<span>Diamond Master</span></figcaption></figure>
+      <figure><img src="img/yoga.jpg" alt="A Lenovo laptop showing macOS" loading="lazy"><figcaption>Lenovo Yoga Pro 7<span>klangfan</span></figcaption></figure>
+      <figure><img src="img/aeosxii.jpg" alt="A monitor showing macOS with widgets" loading="lazy"><figcaption>Intel UHD 630<span>aeosxii</span></figcaption></figure>
+      <figure><img src="img/ytbroken.jpg" alt="A laptop showing a colourful macOS wallpaper" loading="lazy"><figcaption>NVIDIA laptop<span>YTBrokenPC183</span></figcaption></figure>
+      <figure><img src="img/dell-activity.jpg" alt="macOS Activity Monitor and About This Mac on a laptop" loading="lazy"><figcaption>Activity Monitor on Iris Xe<span>dev64</span></figcaption></figure>
+      <figure><img src="img/rtx3060ti.jpg" alt="A monitor showing macOS Setup Assistant" loading="lazy"><figcaption>i7-11700KF · RTX 3060 Ti<span>ITSk3tches</span></figcaption></figure>
+      <figure><img src="img/gtx1650.jpg" alt="A macOS desktop screenshot" loading="lazy"><figcaption>Ryzen 5 5500 · GTX 1650<span>m1guelkx</span></figcaption></figure>
+      <figure><img src="img/about-mac.jpg" alt="macOS About This Mac on a desktop" loading="lazy"><figcaption>macOS 27.2<span>JustVeryla</span></figcaption></figure>
     </div>
   </section>
 
-  <section class="block" id="compat">
-    <div class="wrap">
-      <h2 class="title">Tested machines.</h2>
-      <p class="lead">Every report adds a machine. Run Stambha on yours and tell us how it went.</p>
-      <div class="compat" id="compat-list" role="table" aria-label="Tested machines">
-        <div class="compat-row head" role="row"><span role="columnheader">Machine</span><span role="columnheader">Graphics</span><span role="columnheader">Network</span><span role="columnheader">Status</span></div>
-      </div>
-      <div class="compat-cta">
-        <a class="pill pill-ghost" href="https://github.com/garvitsurana271/stambha/issues/new?template=hardware_report.yml">Add your machine</a>
-        <span>or post it in the hardware-reports forum on Discord.</span>
-      </div>
+  <section class="hall" aria-labelledby="hall-h">
+    <h2 id="hall-h">Every release</h2>
+    <div class="tiles">
+      <a class="tile" href="https://github.com/garvitsurana271/stambha/releases/tag/v0.6.0"><span class="v">0.6.0</span><time datetime="2026-11-24">Nov 24, 2026</time><h3>The first Stambha.</h3><p>About 1.5x faster than Stela 0.5.0, installs over Wi-Fi, Apple's matrix unit running natively.</p></a>
+      <a class="tile" href="https://github.com/garvitsurana271/stambha/releases/tag/v0.6.1"><span class="v">0.6.1</span><time datetime="2026-11-24">Nov 24, 2026</time><h3>Fixes from your logs.</h3><p>Realtek Ethernet, NVIDIA green blocks, a smoother cursor, and the lid no longer crashes.</p></a>
+      <a class="tile now" href="https://github.com/garvitsurana271/stambha/releases/tag/v0.6.2"><span class="v">0.6.2</span><time datetime="2026-11-30">Nov 30, 2026</time><h3>One download for every GPU.</h3><p>AMD and Intel graphics join NVIDIA, Intel AX211 Wi-Fi, and fixes from six contributors.</p></a>
     </div>
   </section>
 
-  <section class="block" id="faq">
-    <div class="wrap">
-      <h2 class="title">Questions.</h2>
-      <div class="faq" id="faq-list"></div>
-    </div>
+  <section class="people" aria-labelledby="people-h">
+    <h2 id="people-h">Built in the open</h2>
+    <p class="names">
+      <a href="https://github.com/rqffael">rqffael</a><span class="sep"> / </span><a href="https://github.com/Cheering19">Cheering19</a><span class="sep"> / </span><a href="https://github.com/MGKFN">MGKFN</a><span class="sep"> / </span><a href="https://github.com/BluePhi09">BluePhi09</a><span class="sep"> / </span><a href="https://github.com/G-Nug85">G-Nug85</a><span class="sep"> / </span>Android-Artisan<span class="sep"> / </span><a href="https://github.com/justpainful">justpainful</a><span class="sep"> / </span>and everyone who sends a log.
+    </p>
+    <p class="thanks">Built on Stela by Tyler Smith, whose translator, Metal driver and Apple hardware model are the ground this pillar stands on.</p>
   </section>
 
-  <section class="block download" id="download">
-    <div class="wrap">
-      <h2 class="title">Stambha 0.6.2<br><span class="grad">is here.</span></h2>
-      <p class="lead">One download for NVIDIA, AMD and Intel graphics (AMD and Intel are experimental). Already on Stela? Your macOS stays: you just update the stick.</p>
-      <div class="actions">
-        <a class="pill pill-lg" href="https://github.com/garvitsurana271/stambha/releases/tag/v0.6.2">Download Stambha 0.6.2</a>
-        <a class="pill pill-ghost" href="https://discord.gg/M66z9fPJy5">Join the Discord</a>
-      </div>
-      <div class="dl-card">
-        <img src="stambha-icon.svg" alt="" width="64" height="64">
-        <div><strong>Windows and Linux</strong><p>Unzip, plug in your stick, and run <code>stambha update</code> (as administrator on Windows). New here? <code>stambha create</code> walks you through it. Questions go to the help forum on <a href="https://discord.gg/M66z9fPJy5">Discord</a>.</p></div>
-      </div>
+  <section class="get" id="get" aria-labelledby="get-h">
+    <div class="deva2" aria-hidden="true">स्तम्भ</div>
+    <h2 id="get-h">Get Stambha <span data-live="ver">0.6.2</span></h2>
+    <div class="row">
+      <a class="btn btn-ink" data-live="win" href="https://github.com/garvitsurana271/stambha/releases/download/v0.6.2/stambha-0.6.2-windows-x86_64.zip">Download for Windows</a>
+      <a class="btn btn-ink" data-live="linux" href="https://github.com/garvitsurana271/stambha/releases/download/v0.6.2/stambha-0.6.2-linux-x86_64.tar.gz">Download for Linux</a>
+      <a class="btn btn-line" href="https://discord.gg/M66z9fPJy5">Join the Discord</a>
     </div>
+    <p class="fine">New here? Run <code>stambha create</code> and it walks you through making the USB stick. Already on Stambha or Stela? Run <code>stambha update</code>: your macOS stays. Stambha is experimental: back up anything you care about first.</p>
   </section>
 </main>
 
 <footer>
-  <div class="wrap">
-    <div>
-      <p>Stambha is built on <a href="https://github.com/tylertms/Stela">Stela</a> by Tyler Smith. Thank you, Tyler.</p>
-      <p>Stambha contains no Apple software. Free and open source under GPL-2.0-or-later. Maintained by <a href="https://github.com/garvitsurana271">Garvit Surana</a>.</p>
-      <p>Apple, Mac and macOS are trademarks of Apple Inc., registered in the U.S. and other countries. Stambha is not affiliated with, endorsed by or sponsored by Apple.</p>
-    </div>
-    <div class="links">
-      <a href="https://github.com/garvitsurana271/stambha">Source code</a>
-      <a href="https://discord.gg/M66z9fPJy5">Discord</a>
-      <a href="https://github.com/garvitsurana271/stambha/issues/new/choose">Report a bug</a>
-      <a href="https://github.com/garvitsurana271/stambha/security/advisories/new">Security</a>
-    </div>
-  </div>
+  <span class="deva3">स्तम्भ</span>
+  <span>“Pillar”, as in the Ashoka pillars. GPL-2.0, contains no Apple software.</span>
+  <span><a href="https://github.com/garvitsurana271/stambha">GitHub</a> · <a href="https://discord.gg/M66z9fPJy5">Discord</a></span>
 </footer>
 
-<script src="page.js" defer></script>
-<script type="module" src="stage.js"></script>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+/* ---- light / dark: follows the system until the visitor picks one ---- */
+const root = document.documentElement, sysDark = matchMedia('(prefers-color-scheme: dark)');
+try { const saved = localStorage.getItem('stambha-theme'); if (saved) root.dataset.theme = saved; } catch {}
+document.querySelector('.theme').addEventListener('click', () => {
+  const now = root.dataset.theme || (sysDark.matches ? 'dark' : 'light'), next = now === 'dark' ? 'light' : 'dark';
+  root.dataset.theme = next; try { localStorage.setItem('stambha-theme', next); } catch {} });
+requestAnimationFrame(() => document.documentElement.classList.add('loaded'));
+
+/* ---- weighted smooth scrolling (skipped for reduced motion) ---- */
+if (!reduce) {
+  try {
+    const { default: Lenis } = await import('https://cdn.jsdelivr.net/npm/lenis@1.1.13/dist/lenis.mjs');
+    const lenis = new Lenis({ lerp: .09, smoothWheel: true });
+    const raf = t => { lenis.raf(t); requestAnimationFrame(raf); }; requestAnimationFrame(raf);
+    document.querySelectorAll('a[href^="#"]').forEach(a => a.addEventListener('click', e => {
+      const id = a.getAttribute('href'); if (id.length < 2) return; e.preventDefault(); lenis.scrollTo(id, { offset: -60 }); }));
+  } catch (e) { console.info('smooth scroll unavailable', e); }
+}
+
+/* ---- translation ticker: duplicate the set for a seamless loop ---- */
+const track = document.querySelector('.ticker .track'); track.innerHTML += track.innerHTML;
+
+/* ---- photos develop from grey to colour as they come into view ---- */
+const dev = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { e.target.classList.add('seen'); dev.unobserve(e.target); } }), { threshold: .3 });
+document.querySelectorAll('.shot, .strip figure').forEach(el => dev.observe(el));
+
+/* ---- the photo wall drifts on its own; drag or scroll to take over ---- */
+const strip = document.querySelector('.strip');
+let hold = false, lastX = 0, idleAt = 0;
+strip.addEventListener('pointerdown', e => { hold = true; lastX = e.clientX; strip.classList.add('drag'); strip.setPointerCapture(e.pointerId); });
+strip.addEventListener('pointermove', e => { if (!hold) return; strip.scrollLeft -= e.clientX - lastX; lastX = e.clientX; });
+const release = () => { hold = false; idleAt = performance.now(); strip.classList.remove('drag'); };
+strip.addEventListener('pointerup', release); strip.addEventListener('pointercancel', release);
+strip.addEventListener('wheel', () => idleAt = performance.now(), { passive: true });
+strip.querySelectorAll('img').forEach(i => i.draggable = false);
+if (!reduce) {
+  let acc = 0;
+  const drift = now => {
+    const r = strip.getBoundingClientRect();
+    if (!hold && now - idleAt > 2500 && r.top < innerHeight && r.bottom > 0) {
+      acc += .45; const step = Math.floor(acc); acc -= step;
+      strip.style.scrollSnapType = 'none';
+      if (strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 2) strip.scrollLeft = 0; else strip.scrollLeft += step;
+    }
+    requestAnimationFrame(drift);
+  };
+  requestAnimationFrame(drift);
+}
+const bar = document.querySelector('.bar'), pin = document.querySelector('.hero-pin');
+const barTick = () => bar.classList.toggle('solid', scrollY > pin.offsetHeight - innerHeight - 10);
+addEventListener('scroll', barTick, {passive:true}); barTick();
+
+/* ---- live numbers: GitHub (stars, downloads, latest release) and Discord (members), cached per visit ---- */
+const live = async () => {
+  const get = async (url, key) => {
+    try { const hit = sessionStorage.getItem(key); if (hit) return JSON.parse(hit); } catch {}
+    const r = await fetch(url); if (!r.ok) throw new Error(url + ' ' + r.status);
+    const j = await r.json(); try { sessionStorage.setItem(key, JSON.stringify(j)); } catch {} return j;
+  };
+  const set = (k, v) => document.querySelectorAll(`[data-live="${k}"]`).forEach(el => {
+    if (el.dataset.count !== undefined) { el.dataset.count = v; el.textContent = v; } else el.textContent = v; });
+  const jobs = [
+    get('https://api.github.com/repos/garvitsurana271/stambha', 'gh-repo').then(j => set('stars', j.stargazers_count)),
+    get('https://api.github.com/repos/garvitsurana271/stambha/releases?per_page=100', 'gh-rel').then(list => {
+      set('downloads', list.reduce((a, r) => a + r.assets.reduce((b, x) => b + x.download_count, 0), 0));
+      const rel = list.find(r => !r.prerelease && !r.draft && !/experimental/.test(r.tag_name)); if (!rel) return;
+      const ver = rel.tag_name.replace(/^v/, '');
+      set('ver', ver);
+      set('date', new Date(rel.published_at).toLocaleDateString('en-US', {month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC'}));
+      document.querySelectorAll('[data-live="rel-link"]').forEach(a => a.href = rel.html_url);
+      const asset = end => rel.assets.find(x => x.name.endsWith(end));
+      const w = asset('windows-x86_64.zip'), l = asset('linux-x86_64.tar.gz');
+      if (w) document.querySelectorAll('[data-live="win"]').forEach(a => a.href = w.browser_download_url);
+      if (l) document.querySelectorAll('[data-live="linux"]').forEach(a => a.href = l.browser_download_url);
+    }),
+    get('https://discord.com/api/v10/invites/M66z9fPJy5?with_counts=true', 'dc').then(j => set('members', j.approximate_member_count)),
+  ];
+  (await Promise.allSettled(jobs)).forEach(r => r.status === 'rejected' && console.info('live number kept as typed:', r.reason?.message));
+};
+live();
+/* ---- photo peek on "What runs" rows (pointer devices only) ---- */
+const peek = document.querySelector('.peek');
+if (matchMedia('(hover:hover)').matches) {
+  document.querySelectorAll('.rows li').forEach(li => {
+    li.addEventListener('mouseenter', () => { peek.querySelector('img').src = li.dataset.peek; peek.querySelector('figcaption').textContent = 'Photo: ' + li.dataset.by; peek.classList.add('on'); });
+    li.addEventListener('mouseleave', () => peek.classList.remove('on'));
+    li.addEventListener('mousemove', e => { peek.style.left = e.clientX + 'px'; peek.style.top = e.clientY + 'px'; });
+  });
+}
+
+/* ---- gentle parallax on the collage ---- */
+const shots = [...document.querySelectorAll('.shot[data-speed]')];
+if (!reduce && innerWidth > 860) {
+  const story = document.querySelector('.story');
+  const tick = () => { const y = scrollY - story.offsetTop; shots.forEach(s => s.style.transform = `translateY(${y * s.dataset.speed}px)`); };
+  addEventListener('scroll', tick, {passive:true}); tick();
+}
+
+/* ---- numbers count up once ---- */
+const io = new IntersectionObserver(es => es.forEach(e => {
+  if (!e.isIntersecting) return; io.unobserve(e.target);
+  const el = e.target, to = +el.dataset.count; if (reduce) return;
+  const t0 = performance.now(), d = 1400;
+  const step = t => { const k = Math.min(1, (t - t0) / d), v = Math.round(+el.dataset.count * (1 - Math.pow(1 - k, 3))); el.textContent = v; if (k < 1) requestAnimationFrame(step); };
+  requestAnimationFrame(step);
+}), {threshold:.6});
+document.querySelectorAll('[data-count]').forEach(el => io.observe(el));
+
+/* ---- the signature moment: a pillar that draws itself, then turns solid as you scroll ---- */
+try {
+  const THREE = await import('three');
+  const { RoomEnvironment } = await import('three/addons/environments/RoomEnvironment.js');
+  const canvas = document.getElementById('pillar');
+  const renderer = new THREE.WebGLRenderer({canvas, antialias:true, alpha:true});
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.localClippingEnabled = true;
+  const scene = new THREE.Scene();
+  const cam = new THREE.PerspectiveCamera(30, 1, .1, 100);
+  cam.position.set(0, .2, 16);
+
+  // Profile of an Ashoka pillar: a low plinth, a long slender shaft, the inverted-lotus bell,
+  // the abacus drum, and a rounded crown standing in for the lions. [radius, height]
+  const P = [[0,0],[.62,0],[.62,.16],[.42,.22],[.36,.34],[.29,5.3],[.33,5.36],[.3,5.42],
+             [.38,5.5],[.62,5.62],[.78,5.76],[.74,5.84],[.5,5.98],[.38,6.18],[.34,6.3],
+             [.6,6.34],[.62,6.66],[.36,6.7],[.5,6.86],[.56,7.08],[.48,7.32],[.3,7.5],[0,7.56]]
+             .map(([r,y]) => new THREE.Vector2(r, y - 3.78));
+  const geo = new THREE.LatheGeometry(P, 48);
+  const clip = new THREE.Plane(new THREE.Vector3(0,-1,0), -4);
+  // Clean wireframe: one ring per profile point and 14 meridians, not the triangle mesh.
+  const pts = [], SEG = 64, MER = 14;
+  P.forEach(v => { if (v.x < .01) return; for (let i = 0; i < SEG; i++) { const a = i / SEG * Math.PI * 2, b = (i + 1) / SEG * Math.PI * 2;
+    pts.push(Math.cos(a) * v.x, v.y, Math.sin(a) * v.x, Math.cos(b) * v.x, v.y, Math.sin(b) * v.x); } });
+  for (let m = 0; m < MER; m++) { const a = m / MER * Math.PI * 2;
+    for (let k = 0; k < P.length - 1; k++) { const p = P[k], q = P[k + 1];
+      pts.push(Math.cos(a) * p.x, p.y, Math.sin(a) * p.x, Math.cos(a) * q.x, q.y, Math.sin(a) * q.x); } }
+  const lg = new THREE.BufferGeometry(); lg.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  const wire = new THREE.LineSegments(lg,
+    new THREE.LineBasicMaterial({color:0xFF7A1A, transparent:true, opacity:.9, clippingPlanes:[clip], toneMapped:false}));
+  const solid = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({color:0xFFB547, metalness:.92, roughness:.24,
+    transparent:true, opacity:0, envMapIntensity:1.15}));
+  const group = new THREE.Group(); group.add(solid, wire); scene.add(group);
+  // Real reflections: a studio room baked into an environment map, so the gold reads as metal.
+  renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.outputColorSpace = THREE.SRGBColorSpace;
+  scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), .04).texture;
+  // A soft contact shadow under the plinth.
+  const sc = document.createElement('canvas'); sc.width = sc.height = 128; const sg = sc.getContext('2d');
+  const grd = sg.createRadialGradient(64, 64, 0, 64, 64, 64); grd.addColorStop(0, 'rgba(14,16,22,.38)'); grd.addColorStop(1, 'rgba(14,16,22,0)');
+  sg.fillStyle = grd; sg.fillRect(0, 0, 128, 128);
+  const shadow = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 3.4), new THREE.MeshBasicMaterial({map: new THREE.CanvasTexture(sc), transparent: true, depthWrite: false, opacity: 0}));
+  shadow.rotation.x = -Math.PI / 2; shadow.position.y = -3.79; scene.add(shadow);
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x1B2260, 1.4));
+  const key = new THREE.DirectionalLight(0xffffff, 2.4); key.position.set(4, 6, 6); scene.add(key);
+  const rim = new THREE.DirectionalLight(0xFF7A1A, 2.2); rim.position.set(-6, 2, -4); scene.add(rim);
+
+  const fit = () => { const w = canvas.clientWidth, h = canvas.clientHeight; renderer.setSize(w, h, false); cam.aspect = w / h;
+    cam.position.z = w < 860 ? 21 : 16; cam.updateProjectionMatrix(); };
+  addEventListener('resize', fit); fit();
+
+  let mx = 0; addEventListener('pointermove', e => { mx = (e.clientX / innerWidth - .5); }, {passive:true});
+  const t0 = performance.now();
+  const frame = now => {
+    const t = (now - t0) / 1000;
+    const draw = reduce ? 1 : Math.min(1, t / 2.4);                // draw upward over 2.4 s
+    clip.constant = -4 + draw * 8.2;
+    const s = Math.min(1, scrollY / (innerHeight * .85));         // the pinned scroll turns it to gold
+    solid.material.opacity = s; wire.material.opacity = .9 * (1 - s); shadow.material.opacity = s;
+    group.rotation.y = (reduce ? .4 : t * .25) + mx * .6 + s * 1.2;
+    if (scrollY < pin.offsetHeight) renderer.render(scene, cam);   // idle once the hero is gone
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+} catch (e) { console.info('3D pillar unavailable', e); }
+</script>
 </body>
 </html>
