@@ -46,7 +46,7 @@ Stuck? **[Join the Discord](https://discord.gg/M66z9fPJy5)**: help, hardware rep
 | Firmware | 64-bit UEFI with Secure Boot off |
 | GPU | NVIDIA GeForce GTX 16 or RTX 20/30/40/50 series. Laptops with a MUX switch: use dGPU-only mode. AMD and Intel: experimental |
 | Disk | NVMe, or SATA in AHCI mode, with **60 GB or more of unallocated space** (shrink a partition, leave the space empty) |
-| Network | Ethernet (Intel, Realtek, Broadcom, Aquantia, Qualcomm Atheros, common USB adapters) or Realtek RTL8852CE Wi-Fi |
+| Network | Ethernet (Intel, Realtek, Broadcom, Aquantia, Qualcomm Atheros, common USB adapters) or Realtek RTL8852CE Wi-Fi. Intel AX211 and MediaTek Wi-Fi: experimental |
 | USB stick | 8 GB or more |
 
 </details>
@@ -68,9 +68,12 @@ command keeps its original name until the rename to `stambha` lands.
 
 ## What's next
 
-- **0.6.2:** Intel graphics, safer installs over flaky networks, many fixes from your logs
+- **0.6.2 (out now):** AMD and Intel graphics in the main download (experimental), Intel AX211 Wi-Fi and Bluetooth,
+  MediaTek Wi-Fi fixes, faster USB start, many fixes from your logs
+- **In testing:** laptop battery, lid and brightness keys (`--acpi-hardware`), speed fixes measured on real hardware
 - **0.6.5:** sound and Bluetooth
-- **The next big release:** big speed work, real Wi-Fi inside macOS, AMD and Intel graphics in the main build, laptop battery, brightness and sleep, and an installer app with a hardware check
+- **The next big release:** big speed work, macOS's own Wi-Fi menu, laptop battery, brightness and real sleep, and an
+  installer app with a hardware check
 
 ## Contributing
 
