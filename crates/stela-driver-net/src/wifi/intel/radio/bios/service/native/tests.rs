@@ -8,7 +8,7 @@ static EMPTY: HandoffProvider<'static> = HandoffProvider::new(None);
 
 fn bios(observations: Observations) -> NativeBios {
     // SAFETY: no session, so nothing is evaluated.
-    unsafe { NativeBios::new(None, None, &EMPTY, observations) }
+    unsafe { NativeBios::new(None, None, &EMPTY, observations, false) }
 }
 
 #[test]
@@ -126,9 +126,9 @@ fn prefetch_evaluates_named_methods_and_advertised_dsm_functions_once() {
     );
 
     let mut bios = NativeBios {
-        has_companion: true,
+        companion: None,
         namespace: true,
-        cached,
+        cached: Some(cached),
         firmware: &EMPTY,
         observations: Observations::default(),
     };
@@ -148,9 +148,9 @@ fn prefetch_evaluates_named_methods_and_advertised_dsm_functions_once() {
 #[test]
 fn missing_companion_with_available_namespace_returns_not_found() {
     let mut bios = NativeBios {
-        has_companion: false,
+        companion: None,
         namespace: true,
-        cached: Vec::new(),
+        cached: None,
         firmware: &EMPTY,
         observations: Observations::default(),
     };

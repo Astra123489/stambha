@@ -48,7 +48,8 @@ pub struct NativeBios {
     namespace: bool,
     /// What probe read of the companion for PR #48's CNVi bring-up
     /// (`identity::cnvi_bring_up`), served in place of later reads; `None`
-    /// for every other function, which reads its companion as it asks.
+    /// for every other function, or one without a companion, which reads
+    /// its companion as it asks.
     cached: Option<Vec<(Request, Result<Object, IoError>)>>,
     firmware: &'static dyn Provider,
     observations: Observations,
@@ -70,11 +71,9 @@ impl NativeBios {
         cnvi: bool,
     ) -> Self {
         let namespace = session.is_some_and(acpi::Session::namespace_available);
-        let cached = (cnvi && namespace).then(|| {
-            companion.map_or_else(Vec::new, |companion| {
-                prefetch(|request| evaluate_live(companion, request))
-            })
-        });
+        let cached = companion
+            .filter(|_| cnvi && namespace)
+            .map(|companion| prefetch(|request| evaluate_live(companion, request)));
         Self {
             companion,
             namespace,
@@ -177,17 +176,19 @@ unsafe impl BiosIo for NativeBios {
         if !self.namespace {
             return Err(IoError::Unavailable);
         }
+        // What probe read of the companion, on the CNVi bring-up.
+        if let Some(cached) = &self.cached {
+            method(request)?;
+            return cached
+                .iter()
+                .find(|(cached_request, _)| *cached_request == request)
+                .map_or(Err(IoError::NotFound), |(_, result)| result.clone());
+        }
         let Some(companion) = self.companion else {
             return Err(IoError::NotFound);
         };
         method(request)?;
-        match &self.cached {
-            Some(cached) => cached
-                .iter()
-                .find(|(cached_request, _)| *cached_request == request)
-                .map_or(Err(IoError::NotFound), |(_, result)| result.clone()),
-            None => evaluate_live(companion, request),
-        }
+        evaluate_live(companion, request)
     }
 
     fn variable(&mut self, variable: Variable) -> Result<Vec<u8>, IoError> {
