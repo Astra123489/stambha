@@ -1100,6 +1100,13 @@ fn amx_native_is_on_unless_turned_off() {
     );
 }
 
+#[test]
+fn cpu_balanced_is_a_flag() {
+    assert!(!System::default().cpu_balanced);
+    let options = System::parse("--system --cpu-balanced").unwrap();
+    assert!(options.cpu_balanced);
+}
+
 mod constraints;
 mod fork_lines;
 mod grammar;

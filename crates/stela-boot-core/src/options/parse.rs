@@ -162,6 +162,7 @@ impl ParseState<'_> {
                 }
                 options.hle_off = hle_routines(value().ok_or(Error::HleId)?)?;
             }
+            "--cpu-balanced" => options.cpu_balanced = true,
             MAINTENANCE_WRITE => options.maintenance_write = true,
             SINGLE_USER => options.single_user = true,
             SCANOUT_MIRROR => options.scanout_mirror = true,

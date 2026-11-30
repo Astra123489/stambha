@@ -878,6 +878,12 @@ pub struct System {
     pub hle: bool,
     /// The routines `--hle` leaves translated (`--hle-off ID[,ID...]`).
     pub hle_off: Vec<stela_engine::hle::Id>,
+    /// Let Intel cores slow down to their lowest level with a balanced
+    /// energy preference instead of holding them at their highest
+    /// (`--cpu-balanced`), so a power-limited laptop leaves part of its
+    /// package budget to the integrated GPU
+    /// ([`crate::host_performance::INTEL_BALANCED`]).
+    pub cpu_balanced: bool,
     /// The machine's ECID for a bundle built from the Preboot volume
     /// (`--ecid HEX`, nonzero).
     pub ecid: Option<u64>,
@@ -1023,6 +1029,7 @@ impl Default for System {
             amx_native: None,
             hle: false,
             hle_off: Vec::new(),
+            cpu_balanced: false,
             ecid: None,
             network_check: None,
             audio_check: None,
@@ -1688,6 +1695,7 @@ impl fmt::Display for System {
             "--hle-off",
             (!self.hle_off.is_empty()).then(|| Routines(&self.hle_off)),
         )?;
+        line.flag("--cpu-balanced", self.cpu_balanced)?;
         line.flag("--monitor-trace", self.monitor_trace)?;
         line.flag("--display-trace", self.display_trace)?;
         line.value("--network-check", self.network_check.as_deref())?;

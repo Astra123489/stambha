@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 15] {
+fn forks() -> [Fork; 16] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -125,6 +125,12 @@ fn forks() -> [Fork; 15] {
         Fork {
             valid: &["--keep-running-on-panic"],
             set: |o, _| o.keep_running_on_panic = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--cpu-balanced"],
+            set: |o, _| o.cpu_balanced = true,
             bad: &[],
             duplicate: None,
         },
