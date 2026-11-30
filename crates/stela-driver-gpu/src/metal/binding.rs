@@ -2670,7 +2670,9 @@ mod tests {
         physical.identity.driver_id = DriverId::IntelOpenSourceMesa;
         let anv = HeapLayout::of(&physical);
         assert_eq!(anv.count(HeapArray::Samplers), HeapLayout::ANV_MAX_SAMPLERS);
-        assert!(HeapLayout::ANV_MAX_SAMPLERS >= 2 * 2048 && HeapLayout::ANV_MAX_SAMPLERS > 4000);
+        const _: () = assert!(
+            HeapLayout::ANV_MAX_SAMPLERS >= 2 * 2048 && HeapLayout::ANV_MAX_SAMPLERS > 4000
+        );
         for array in [HeapArray::SampledImages, HeapArray::StorageImages] {
             assert_eq!(anv.count(array), other.count(array));
         }
