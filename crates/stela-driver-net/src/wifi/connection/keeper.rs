@@ -643,6 +643,9 @@ pub struct Keeper<R: Radio> {
     resuming: Option<Mac>,
     /// Recovery attempts that failed since the radio was lost.
     recovery_failures: u32,
+    /// What made the radio need its first chip reset, kept for the lost
+    /// message: later failures replace a diagnostic a receive has not read.
+    first_cause: Option<String>,
     /// When the next recovery attempt may start.
     recover_at: u64,
     /// wpa_supplicant's `last_michael_mic_error`.
@@ -759,6 +762,7 @@ impl<R: Radio> Keeper<R> {
             pmksa: Vec::new(),
             resuming: None,
             recovery_failures: 0,
+            first_cause: None,
             recover_at: 0,
             michael_failed: None,
             directed: false,
@@ -1007,12 +1011,16 @@ impl<R: Radio> Keeper<R> {
             return;
         }
         if let Some(reason) = self.last_error.take() {
+            if self.first_cause.is_none() {
+                self.first_cause = Some(reason.clone());
+            }
             self.fail(reason);
         }
         match self.link.recover() {
             Ok(Recovery::Pending) => {}
             Ok(Recovery::Done) => {
                 self.recovery_failures = 0;
+                self.first_cause = None;
                 self.fail(format!(
                     "{}: recovered by a chip reset; joining again",
                     R::NAME
@@ -1027,6 +1035,10 @@ impl<R: Radio> Keeper<R> {
                     self.recovery_failures
                 );
                 if self.recovery_failures >= RECOVERY_ATTEMPTS {
+                    let message = match &self.first_cause {
+                        Some(cause) => format!("{message} (first failure: {cause})"),
+                        None => message,
+                    };
                     self.last_error = Some(message);
                     self.lose();
                 } else {
