@@ -70,6 +70,14 @@ impl ParseState<'_> {
                     return Err(Error::DuplicateShareAliases);
                 }
             }
+            I915_GUC => {
+                let setting = value()
+                    .and_then(crate::intel_guc::Setting::parse)
+                    .ok_or(Error::I915Guc)?;
+                if options.i915_guc.replace(setting).is_some() {
+                    return Err(Error::DuplicateI915Guc);
+                }
+            }
             TLBI_VERIFY_CHECK => flag(
                 &mut options.tlbi_verify_check,
                 Error::DuplicateTlbiVerifyCheck,
@@ -118,6 +126,16 @@ impl ParseState<'_> {
                     return Err(Error::DuplicateLaptop);
                 }
             }
+            HYBRID_SCANOUT => {
+                let on = match value().ok_or(Error::HybridScanout)? {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(Error::HybridScanout),
+                };
+                if options.hybrid_scanout.replace(on).is_some() {
+                    return Err(Error::DuplicateHybridScanout);
+                }
+            }
             ASUS_MODE => {
                 let mode = AsusMode::parse(value().ok_or(Error::AsusMode)?)?;
                 if options.asus_mode.replace(mode).is_some() {
@@ -147,6 +165,8 @@ impl ParseState<'_> {
             MAINTENANCE_WRITE => options.maintenance_write = true,
             SINGLE_USER => options.single_user = true,
             SCANOUT_MIRROR => options.scanout_mirror = true,
+            GPU_STRICT_FAMILIES => options.gpu_strict_families = true,
+            INTEL_CCS => options.intel_ccs = true,
             "--monitor-trace" => options.monitor_trace = true,
             "--display-trace" => options.display_trace = true,
             "--native-shared-check" => flag(

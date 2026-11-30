@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 14] {
+fn forks() -> [Fork; 15] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -236,6 +236,16 @@ fn forks() -> [Fork; 14] {
             ],
             duplicate: Some(Error::DuplicateHostCursor),
         },
+        Fork {
+            valid: &["--i915-guc auto", "--i915-guc off", "--i915-guc on"],
+            set: |o, t| o.i915_guc = crate::intel_guc::Setting::parse(&t["--i915-guc ".len()..]),
+            bad: &[
+                ("--i915-guc", Error::I915Guc),
+                ("--i915-guc OFF", Error::I915Guc),
+                ("--i915-guc 0", Error::I915Guc),
+            ],
+            duplicate: Some(Error::DuplicateI915Guc),
+        },
     ]
 }
 
@@ -285,6 +295,8 @@ fn setup_lines_and_the_stick_s_choices_mean_what_they_meant() {
         assert!(options.tier2.is_none() && !options.tier2_check && !options.tier2_runs());
         assert!(options.pack_preload.is_none() && !options.pack_preload());
         assert!(options.host_cursor.is_none() && !options.host_cursor());
+        assert_eq!(options.i915_guc, None);
+        assert_eq!(options.i915_guc(), crate::intel_guc::Setting::Auto);
     }
 }
 

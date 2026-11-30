@@ -51,6 +51,9 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// `--trackpad mt2`, and with `--acpi-hardware` also `--battery`, `--lid
 /// method` and `--brightness-keys`, unasked from what it reads of the PC,
 /// which the line does not hold.
+/// So does the fork's `--hybrid-scanout on|off`, a hand-written opt-in that
+/// composes an integrated GPU's panel on the discrete GPU: no line setup
+/// writes holds it.
 /// So does the fork's `--acpi-hardware`, a hand-written opt-in that turns
 /// on the host's ACPI hardware mode: no line setup writes holds it.
 /// So does the fork's `--asus-mode performance|turbo|silent|off`, as
@@ -74,6 +77,8 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// So does the fork's `--share-aliases on|off`, a hand-written opt-in that
 /// runs one translation at every virtual alias of its physical code: no
 /// line setup writes holds it.
+/// So does the fork's `--i915-guc auto|off`, a hand-written override that
+/// starts i915 without its GuC: no line setup writes holds it.
 pub const OPTIONS_REVISION: u32 = 13;
 
 /// The startup choices, beside `stela.cfg` on the ESP.

@@ -277,6 +277,18 @@ impl Laptop {
     }
 }
 
+/// Composes the frames of a laptop panel that an integrated GPU drives on
+/// the discrete GPU that serves Metal (`--hybrid-scanout on|off`), as
+/// Linux's PRIME render offload does on a laptop without a display mux:
+/// the discrete GPU's Metal service imports the integrated GPU's three
+/// scanout buffers, composes each frame into the hidden one and the
+/// integrated GPU flips it on its vblank, where the CPU copied each frame's
+/// rows. On amdgpu the buffers are made in system memory (GTT), which
+/// another GPU can import. Off by default until proven on hardware: a
+/// hand-written opt-in setup never writes, so the options revision stays
+/// 13.
+pub const HYBRID_SCANOUT: &str = "--hybrid-scanout";
+
 /// The thermal policy an ASUS laptop's firmware is set to before macOS
 /// starts (`--asus-mode performance|turbo|silent|off`), as Linux's
 /// asus-wmi sets `throttle_thermal_policy`: a hand-written option setup
@@ -333,6 +345,33 @@ impl AsusMode {
 /// writes, so the options revision stays 13; without it the link keeps
 /// what the firmware set.
 pub const GPU_ASPM: &str = "--gpu-aspm";
+
+/// Keeps a GPU without multisampled storage images (Intel's, under ANV)
+/// out of Metal's Apple4 family, as before test 6
+/// (`--gpu-strict-families`). Without it such a GPU claims Apple4 and
+/// refuses its multisampled framebuffer reads one pipeline at a time. A
+/// hand-written opt-in setup never writes, so the options revision stays
+/// 13.
+pub const GPU_STRICT_FAMILIES: &str = "--gpu-strict-families";
+
+/// Keeps Gen12's CCS aux compression on for Intel GPUs under ANV
+/// (`--intel-ccs`). Without it ANV runs with `INTEL_DEBUG=noccs`, as RADV
+/// runs without DCC: with CCS on, Iris Xe GPUs drew garbled UI and hung in
+/// 10 s context resets, and with it off a Latitude 5340 ran clean (found by
+/// rqffael, stambha issue #35). A hand-written opt-in setup never writes, so
+/// the options revision stays 13.
+pub const INTEL_CCS: &str = "--intel-ccs";
+
+/// The boot log's line of what [`INTEL_CCS`] chose.
+pub const fn intel_ccs_line(on: bool) -> &'static str {
+    if on {
+        "GPU INTEL CCS on (--intel-ccs): ANV keeps Gen12's CCS aux compression"
+    } else {
+        "GPU INTEL CCS off: ANV runs with INTEL_DEBUG=noccs, as RADV runs without DCC, where \
+         CCS on Iris Xe drew garbled UI and hung in 10 s context resets (found by rqffael, \
+         stambha issue #35); --intel-ccs on the startup choice's line keeps it on"
+    }
+}
 
 /// `--gpu-aspm`'s value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -392,6 +431,14 @@ pub const KEEP_RUNNING_ON_PANIC: &str = "--keep-running-on-panic";
 /// hand-written opt-in setup never writes, so the options revision stays
 /// 13; it stays off by default until a boot has proven it.
 pub const TLBI_KEEP: &str = "--tlbi-keep";
+
+/// Whether i915 starts an Intel GPU with its GuC (`--i915-guc auto|off|on`,
+/// auto unless given): `off` starts i915 with `i915.enable_guc=0`
+/// (execlists); `on` runs GuC submission unless the earlier boot recorded
+/// this GPU's GuC failing, when it starts without it; `auto`, in test 4, is
+/// `on` on every platform, the record still followed ([`crate::intel_guc`]). A hand-written override for debugging that setup
+/// never writes, so the options revision stays 13.
+pub const I915_GUC: &str = "--i915-guc";
 
 /// With `--tlbi-keep on`, also walk every entry verification keeps in full
 /// and drop it, counted as a mismatch, where the walk differs
@@ -644,6 +691,11 @@ pub struct System {
     /// Keep the newest presented frame in host memory for a debugger to read:
     /// a passed-through GPU's picture otherwise leaves only through its port.
     pub scanout_mirror: bool,
+    /// Keep a GPU without multisampled storage images out of Apple4
+    /// ([`GPU_STRICT_FAMILIES`]).
+    pub gpu_strict_families: bool,
+    /// Keep Intel's CCS compression on ([`INTEL_CCS`]).
+    pub intel_ccs: bool,
     /// The NVRAM boot volume the loader chose (`--boot-volume`), naming the
     /// Preboot disk's container and volume group.
     pub boot_volume: Option<BootVolume>,
@@ -784,6 +836,9 @@ pub struct System {
     /// [`TLBI_KEEP`]'s value, unset where the line has none
     /// ([`Self::tlbi_keep`]).
     pub tlbi_keep: Option<bool>,
+    /// [`I915_GUC`]'s value, unset where the line has none
+    /// ([`Self::i915_guc`]).
+    pub i915_guc: Option<crate::intel_guc::Setting>,
     /// Walk every entry a kept context's verification keeps in full as
     /// well ([`TLBI_VERIFY_CHECK`]).
     pub tlbi_verify_check: bool,
@@ -806,6 +861,9 @@ pub struct System {
     /// Whether a laptop takes its laptop features unasked ([`LAPTOP`]);
     /// [`Laptop::Auto`] unless given ([`Self::laptop`]).
     pub laptop: Option<Laptop>,
+    /// Whether the discrete GPU composes an integrated GPU's panel
+    /// ([`HYBRID_SCANOUT`]); off unless given ([`Self::hybrid_scanout`]).
+    pub hybrid_scanout: Option<bool>,
     /// The ASUS thermal policy set before macOS starts ([`ASUS_MODE`]);
     /// [`AsusMode::Performance`] unless given ([`Self::asus_mode`]).
     pub asus_mode: Option<AsusMode>,
@@ -905,6 +963,8 @@ impl Default for System {
             single_user: false,
             bundle_repair: false,
             scanout_mirror: false,
+            gpu_strict_families: false,
+            intel_ccs: false,
             boot_command: None,
             upgrade: false,
             recovery: None,
@@ -948,6 +1008,7 @@ impl Default for System {
             host_core: None,
             keep_running_on_panic: false,
             tlbi_keep: None,
+            i915_guc: None,
             tlbi_verify_check: false,
             share_aliases: None,
             core_trial: false,
@@ -956,6 +1017,7 @@ impl Default for System {
             pack_preload: None,
             host_cursor: None,
             laptop: None,
+            hybrid_scanout: None,
             asus_mode: None,
             gpu_aspm: None,
             amx_native: None,
@@ -1156,6 +1218,12 @@ impl System {
         self.laptop.unwrap_or_default()
     }
 
+    /// Whether the discrete GPU composes an integrated GPU's panel:
+    /// `--hybrid-scanout`, else off.
+    pub fn hybrid_scanout(&self) -> bool {
+        self.hybrid_scanout.unwrap_or(false)
+    }
+
     /// The ASUS thermal policy set before macOS starts: `--asus-mode`,
     /// else [`AsusMode::Performance`].
     pub fn asus_mode(&self) -> AsusMode {
@@ -1198,6 +1266,11 @@ impl System {
     /// it.
     pub fn host_cursor(&self) -> bool {
         self.host_cursor == Some(true)
+    }
+
+    /// Whether i915 may start an Intel GPU's GuC: `--i915-guc`, else auto.
+    pub fn i915_guc(&self) -> crate::intel_guc::Setting {
+        self.i915_guc.unwrap_or_default()
     }
 
     /// Whether tier 2 runs: `--tier2 on`, or `--tier2-check`.
@@ -1498,6 +1571,8 @@ impl fmt::Display for System {
         line.flag(SINGLE_USER, self.single_user)?;
         line.flag(boot_selection::BUNDLE_REPAIR_OPTION, self.bundle_repair)?;
         line.flag(SCANOUT_MIRROR, self.scanout_mirror)?;
+        line.flag(GPU_STRICT_FAMILIES, self.gpu_strict_families)?;
+        line.flag(INTEL_CCS, self.intel_ccs)?;
         line.flag(boot_selection::UPGRADE_OPTION, self.upgrade)?;
         line.flag(
             boot_selection::PAIRED_RECOVERY_OPTION,
@@ -1588,6 +1663,7 @@ impl fmt::Display for System {
             SHARE_ALIASES,
             self.share_aliases.map(|on| if on { "on" } else { "off" }),
         )?;
+        line.value(I915_GUC, self.i915_guc.map(crate::intel_guc::Setting::name))?;
         line.flag(CORE_TRIAL, self.core_trial)?;
         line.value(TIER2, self.tier2.map(|on| if on { "on" } else { "off" }))?;
         line.flag(TIER2_CHECK, self.tier2_check)?;
@@ -1600,6 +1676,10 @@ impl fmt::Display for System {
             self.host_cursor.map(|on| if on { "on" } else { "off" }),
         )?;
         line.value(LAPTOP, self.laptop.map(Laptop::name))?;
+        line.value(
+            HYBRID_SCANOUT,
+            self.hybrid_scanout.map(|on| if on { "on" } else { "off" }),
+        )?;
         line.value(ASUS_MODE, self.asus_mode.map(AsusMode::name))?;
         line.value(GPU_ASPM, self.gpu_aspm.map(GpuAspm::name))?;
         line.value(AMX_NATIVE, self.amx_native)?;

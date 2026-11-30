@@ -86,6 +86,60 @@ fn a_laptop_takes_its_features_unless_laptop_off_and_the_option_round_trips() {
 }
 
 #[test]
+fn i915_guc_takes_auto_off_or_on_and_the_option_round_trips() {
+    use crate::intel_guc::Setting;
+    let plain = System::parse("--system").unwrap();
+    assert_eq!(plain.i915_guc, None);
+    assert_eq!(plain.i915_guc(), Setting::Auto);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, setting) in [
+        ("--system --i915-guc auto", Setting::Auto),
+        ("--system --i915-guc off", Setting::Off),
+        ("--system --i915-guc on", Setting::On),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.i915_guc(), setting);
+        assert_eq!(options.to_string(), text);
+    }
+    for (text, error) in [
+        ("--system --i915-guc", Error::I915Guc),
+        ("--system --i915-guc ON", Error::I915Guc),
+        (
+            "--system --i915-guc auto --i915-guc off",
+            Error::DuplicateI915Guc,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
+fn a_hybrid_laptops_panel_is_copied_by_the_cpu_unless_hybrid_scanout_is_on() {
+    let plain = System::parse("--system").unwrap();
+    assert!(!plain.hybrid_scanout());
+    assert_eq!(plain.hybrid_scanout, None);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, on) in [
+        ("--system --hybrid-scanout on", true),
+        ("--system --hybrid-scanout off", false),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.hybrid_scanout(), on);
+        assert_eq!(options.to_string(), text);
+    }
+    for (text, error) in [
+        ("--system --hybrid-scanout", Error::HybridScanout),
+        ("--system --hybrid-scanout yes", Error::HybridScanout),
+        (
+            "--system --hybrid-scanout on --hybrid-scanout off",
+            Error::DuplicateHybridScanout,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
 fn an_asus_laptop_runs_in_performance_unless_asus_mode_says_otherwise() {
     // The default is performance, and writes nothing.
     let plain = System::parse("--system").unwrap();
@@ -460,6 +514,29 @@ fn an_install_a_restore_a_staged_update_a_recovery_os_and_a_repair_get_no_batter
 fn scanout_mirror_round_trips() {
     assert!(!round_trip("--system").scanout_mirror);
     assert!(round_trip(&format!("--system {SCANOUT_MIRROR}")).scanout_mirror);
+}
+
+#[test]
+fn strict_gpu_families_round_trip_and_are_off_unless_written() {
+    let plain = round_trip("--system");
+    assert!(!plain.gpu_strict_families);
+    assert!(!plain.to_string().contains(GPU_STRICT_FAMILIES));
+    let strict = round_trip(&format!("--system {GPU_STRICT_FAMILIES}"));
+    assert!(strict.gpu_strict_families);
+    assert!(strict.to_string().contains(GPU_STRICT_FAMILIES));
+}
+
+#[test]
+fn intel_ccs_round_trips_and_is_off_unless_written() {
+    let plain = round_trip("--system");
+    assert!(!plain.intel_ccs);
+    assert!(!plain.to_string().contains(INTEL_CCS));
+    let kept = round_trip(&format!("--system {INTEL_CCS}"));
+    assert!(kept.intel_ccs);
+    assert!(kept.to_string().contains(INTEL_CCS));
+    assert!(intel_ccs_line(false).contains("INTEL_DEBUG=noccs"));
+    assert!(intel_ccs_line(false).contains(INTEL_CCS));
+    assert!(intel_ccs_line(true).contains(INTEL_CCS));
 }
 
 #[test]
