@@ -339,7 +339,8 @@ fn country_adopts_existing_firmware_profile_when_selection_matches_current_mcc()
     let drops = Arc::new(AtomicUsize::new(0));
     let bios_drops = Arc::new(AtomicUsize::new(0));
     let os_drops = Arc::new(AtomicUsize::new(0));
-    let boot = start(&catalog, &source, &domain, &state, &drops);
+    let mut boot = start(&catalog, &source, &domain, &state, &drops);
+    boot.assume_cnvi_bring_up();
     let boot = command_ready(boot, &empty, &source, &domain, &state);
     let init = drive_nvm(boot, &source, &domain, &state);
     let (lari, sequence, entry) = finish_lari(init, &source, &domain, &bios_drops, None);
@@ -415,7 +416,8 @@ fn country_accepts_world_domain_illegal_status_fallback_from_firmware() {
     let drops = Arc::new(AtomicUsize::new(0));
     let bios_drops = Arc::new(AtomicUsize::new(0));
     let os_drops = Arc::new(AtomicUsize::new(0));
-    let boot = start(&catalog, &source, &domain, &state, &drops);
+    let mut boot = start(&catalog, &source, &domain, &state, &drops);
+    boot.assume_cnvi_bring_up();
     let boot = command_ready(boot, &empty, &source, &domain, &state);
     let init = drive_nvm(boot, &source, &domain, &state);
     let (lari, sequence, entry) = finish_lari(init, &source, &domain, &bios_drops, None);

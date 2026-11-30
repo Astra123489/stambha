@@ -404,11 +404,7 @@ pub fn link_config(version: u8, state: LinkState<'_>) -> Vec<u8> {
     word(&mut bytes, 4, u32::from(state.seat));
     word(&mut bytes, 12, u32::from(state.seat));
     bytes[16..22].copy_from_slice(&state.link.address.0);
-    let mut modify = MODIFY_ALL_BUT_ACTIVE & !MODIFY_EHT_PARAMS;
-    if state.he.is_none() {
-        modify &= !(MODIFY_HE_PARAMS | MODIFY_BSS_COLOR_DISABLE);
-    }
-    word(&mut bytes, 24, modify);
+    word(&mut bytes, 24, MODIFY_ALL_BUT_ACTIVE);
     bytes[SPEC_LINK_ID] = state.link.id;
     word(&mut bytes, 28, 1);
     let (cck, ofdm) = ack_rates(state.band, hardware_rates(state.band, state.basic_rates));
@@ -462,6 +458,18 @@ pub fn add_link(link: StationLink, seat: u8) -> Vec<u8> {
 pub fn activation(mut configuration: Vec<u8>, active: bool) -> Vec<u8> {
     word(&mut configuration, 24, 1);
     word(&mut configuration, 28, u32::from(active));
+    configuration
+}
+
+/// [`link_config`]'s flags on PR #48's CNVi bring-up: no
+/// `LINK_CONTEXT_MODIFY_EHT_PARAMS`, and without HE neither the HE parameters
+/// nor BSS color.
+pub fn cnvi_link_flags(mut configuration: Vec<u8>, he: bool) -> Vec<u8> {
+    let mut modify = MODIFY_ALL_BUT_ACTIVE & !MODIFY_EHT_PARAMS;
+    if !he {
+        modify &= !(MODIFY_HE_PARAMS | MODIFY_BSS_COLOR_DISABLE);
+    }
+    word(&mut configuration, 24, modify);
     configuration
 }
 
@@ -1397,7 +1405,7 @@ mod tests {
                 he: None,
             },
         );
-        assert_eq!(bytes[24], 0x1e);
+        assert_eq!(bytes[24], 0xfe);
         assert_eq!(bytes[36], 0);
         assert_eq!(bytes[40], 0b10101);
         assert_eq!(bytes[52], 0b111);
@@ -1651,6 +1659,9 @@ mod tests {
             he: None,
         };
         let legacy = link_config(2, base);
+        // Every other device's flags stay as they were.
+        assert_eq!(u32::from_le_bytes(legacy[24..28].try_into().unwrap()), 0xfe);
+        let legacy = cnvi_link_flags(legacy, false);
         assert_eq!(u32::from_le_bytes(legacy[24..28].try_into().unwrap()), 0x1e);
 
         let with_he = link_config(
@@ -1668,6 +1679,11 @@ mod tests {
                 ..base
             },
         );
+        assert_eq!(
+            u32::from_le_bytes(with_he[24..28].try_into().unwrap()),
+            0xfe
+        );
+        let with_he = cnvi_link_flags(with_he, true);
         assert_eq!(
             u32::from_le_bytes(with_he[24..28].try_into().unwrap()),
             0x7e

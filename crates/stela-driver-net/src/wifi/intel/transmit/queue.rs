@@ -168,7 +168,13 @@ impl Configuration {
         // Intel firmware sets TX_QUEUE_CFG_ENABLE_QUEUE (BIT(0) = 1) in
         // iwl_tx_queue_cfg_rsp::flags on successful allocation (matching Linux
         // iwl_pcie_txq_alloc_response(), which never treats bit 0 as failure).
-        if flags & !1 != 0 {
+        // AX200's replies keep the strict check; another family reaches a
+        // queue only through PR #48's CNVi bring-up.
+        let refused = match self.family {
+            Family::Ax200 => flags,
+            _ => flags & !1,
+        };
+        if refused != 0 {
             return Err(Error::Rejected(flags));
         }
         let queue = half(0);

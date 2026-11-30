@@ -819,7 +819,8 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
         };
         let mac_version = version_of(firmware, commands::MAC_CONFIG);
         let power_version = version_of(firmware, commands::MAC_POWER);
-        let has_link_he = link_he(context).is_some();
+        // HE goes in after association on PR #48's CNVi bring-up alone.
+        let has_link_he = self.restart.profile.cnvi_bring_up() && link_he(context).is_some();
         let client = &mut self.client;
         for (id, bytes) in phy {
             client.command(id, bytes);
@@ -2204,6 +2205,10 @@ impl<Q: BootIo, B: BiosIo> Link for Wifi<Q, B> {
         Ok(self.client.received.pop_front())
     }
     fn diagnostic(&mut self) -> Option<String> {
+        // Said for PR #48's CNVi bring-up; other devices' logs stay as they were.
+        if !self.restart.profile.cnvi_bring_up() {
+            return None;
+        }
         Some(format!(
             "iwlwifi phase={:?} stage={} error={:?} restarts={} port_open={} observed={}",
             self.phase(),

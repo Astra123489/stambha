@@ -25,7 +25,8 @@ fn ax210_setup_accepts_ax210_queue_layout_and_completes_thermal_and_power_comman
     let bios_drops = Arc::new(AtomicUsize::new(0));
     let (observation, step_catalog) = step_fixture();
     let step = crate::wifi::intel::platform::load_step(observation, &step_catalog).unwrap();
-    let boot = start_ax210(&catalog, step, &source, &domain, &state, &drops);
+    let mut boot = start_ax210(&catalog, step, &source, &domain, &state, &drops);
+    boot.assume_cnvi_bring_up();
     let boot = command_ready(boot, &empty, &source, &domain, &state);
     let init = drive_nvm(boot, &source, &domain, &state);
     let (lari, sequence, entry) = finish_lari(init, &source, &domain, &bios_drops, None);
@@ -248,4 +249,33 @@ fn exercise_setup(actual: bool) {
     assert!(domain.records.lock().unwrap().live.is_empty());
     assert_eq!(drops.load(Ordering::Relaxed), 1);
     assert_eq!(bios_drops.load(Ordering::Relaxed), 1);
+}
+#[test]
+fn ax210_setup_is_refused_without_the_cnvi_bring_up() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let bytes = setup_bytes_for(true);
+    let profile = ax210_profile();
+    assert!(!profile.cnvi_bring_up());
+    let catalog = catalog_for(&profile, Family::Ax210.firmware_name(), &bytes);
+    let empty = resources::Catalog::from_handoff(vec![]).unwrap();
+    let source = Source::default();
+    let domain = Arc::new(Domain::default());
+    let state = ax210_state();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let bios_drops = Arc::new(AtomicUsize::new(0));
+    let (observation, step_catalog) = step_fixture();
+    let step = crate::wifi::intel::platform::load_step(observation, &step_catalog).unwrap();
+    let boot = start_ax210(&catalog, step, &source, &domain, &state, &drops);
+    let boot = command_ready(boot, &empty, &source, &domain, &state);
+    let init = drive_nvm(boot, &source, &domain, &state);
+    let (lari, _, _) = finish_lari(init, &source, &domain, &bios_drops, None);
+    // SAFETY: the fixture clock is monotonic and advances for the whole device epoch.
+    let refused = unsafe {
+        lari.begin_ax200_setup(Ax200SetupOptions::new(Clock {
+            ticks_per_microsecond: 1_000_000,
+        }))
+    };
+    assert!(refused.is_err(), "an AX210 goes on past AX200's setup");
 }

@@ -1817,7 +1817,10 @@ fn the_state_line_gives_rings_frame_counts_and_filters_but_no_address() {
     }
     let line = net.diagnostic().unwrap();
     assert!(
-        line.contains(" tx next=3 clean=0 rx next=0 tx_head=3 tx_tail=3 rx_head=0 rx_tail="),
+        line.contains(
+            " tx next=3 clean=0 rx next=0 tx_flagged=0 tx_flags=0x00 tx_head=3 tx_tail=3 \
+             rx_head=0 rx_tail="
+        ),
         "{line}"
     );
     assert!(
@@ -1843,7 +1846,10 @@ fn the_state_line_gives_rings_frame_counts_and_filters_but_no_address() {
     net.shutdown().unwrap();
     let accesses = state.borrow().accesses;
     let traffic = net.traffic();
-    assert_eq!(traffic, " tx next=3 clean=0 rx next=0");
+    assert_eq!(
+        traffic,
+        " tx next=3 clean=0 rx next=0 tx_flagged=0 tx_flags=0x00"
+    );
     assert_eq!(state.borrow().accesses, accesses);
 }
 #[test]

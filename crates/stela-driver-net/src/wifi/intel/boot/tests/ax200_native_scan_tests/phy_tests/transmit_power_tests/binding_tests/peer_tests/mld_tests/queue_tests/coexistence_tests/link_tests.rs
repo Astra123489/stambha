@@ -1015,6 +1015,7 @@ fn a_country_update_notification_during_scan_does_not_abort_bring_up() {
         false,
     );
     device.notify_country_on_scan = true;
+    wifi.radio_mut().assume_cnvi_bring_up();
     let mut phase = Phase::Booting;
     for _ in 0..600 {
         wifi.carrier();
@@ -2804,7 +2805,7 @@ fn a_quiet_switch_takes_the_link_with_it_and_lasts_until_the_ap_is_heard_again()
     assert_eq!(disables(&device), 1, "firmware's held frames stop for it");
     // Down, reconfigured on its new PHY, and up.
     let links = links_since(&device, announced);
-    assert_eq!(links, [(2, 1, 1), (2, 1, 0x7e), (2, 1, 1)], "{links:?}");
+    assert_eq!(links, [(2, 1, 1), (2, 1, 0xfe), (2, 1, 1)], "{links:?}");
     assert!(wifi.carrier());
     assert!(wifi.radio().silent(), "until the AP is heard");
     device.inject(wifi.radio().rom().unwrap(), &other_beacon([60, 60]));

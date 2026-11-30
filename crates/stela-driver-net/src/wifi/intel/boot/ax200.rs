@@ -110,7 +110,11 @@ impl<'a, Q: BootIo, B: BiosIo> LariRadio<'a, Q, B> {
         self,
         options: Ax200SetupOptions,
     ) -> Result<Ax200Setup<'a, Q, B>, Box<Self>> {
-        if self.phase() != LariPhase::RxQueueConfigurationRequired
+        let profile = &self.radio.initialized.boot.profile;
+        // Other families keep the refusal they had: only PR #48's CNVi
+        // bring-up (`identity::cnvi_bring_up`) goes on past AX200's setup.
+        if (profile.family() != Family::Ax200 && !profile.cnvi_bring_up())
+            || self.phase() != LariPhase::RxQueueConfigurationRequired
             || self.radio.initialized.boot.state != State::PnvmObserved
             || options.clock.ticks_per_microsecond == 0
             || !(1..=60_000_000).contains(&options.command_timeout_us)

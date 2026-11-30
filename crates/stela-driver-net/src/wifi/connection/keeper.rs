@@ -2134,15 +2134,7 @@ impl<R: Radio> Link for Keeper<R> {
         }
     }
     fn diagnostic(&mut self) -> Option<String> {
-        let radio = self.link.diagnostic();
-        match (radio, &self.lost, self.notices.back()) {
-            (None, None, None) => None,
-            (Some(radio), None, None) => Some(radio),
-            (radio, lost, notice) => Some(format!(
-                "{} lost={lost:?} notice={notice:?}",
-                radio.as_deref().unwrap_or("none")
-            )),
-        }
+        self.link.diagnostic()
     }
     fn slowest_step(&mut self) -> Option<(&'static str, u64)> {
         self.slowest.take()

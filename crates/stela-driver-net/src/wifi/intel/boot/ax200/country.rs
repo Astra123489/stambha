@@ -248,6 +248,19 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo> Ax200Country<'_, Q, B, O> {
         }
         result
     }
+    /// Whether this function takes PR #48's CNVi bring-up.
+    fn cnvi_bring_up(&self) -> bool {
+        self.board
+            .scan
+            .mcc
+            .setup
+            .lari
+            .radio
+            .initialized
+            .boot
+            .profile
+            .cnvi_bring_up()
+    }
     unsafe fn advance_inner(
         &mut self,
         source: &dyn PageSource,
@@ -258,20 +271,24 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo> Ax200Country<'_, Q, B, O> {
         if self.phase == Ax200CountryPhase::NotStarted {
             let selection = self.os.country().map_err(Ax200CountryError::Platform)?;
             let selected = selection.country.alpha2();
+            self.request = Some(mcc::Request {
+                country: selected,
+                source: OS_MCC_SOURCE,
+            });
             self.selection = Some(selection);
             self.check_selection()?;
-            if let Some(existing) = self.board.profiles().last().cloned()
+            // The CNVi bring-up adopts the firmware's own answer for the
+            // selected country instead of asking again (PR #48).
+            if self.cnvi_bring_up()
+                && let Some(existing) = self.board.profiles().last().cloned()
                 && existing.country == selected
             {
+                self.request = None;
                 self.profile = Some(existing);
                 self.channels = self.board.scan.mcc.channels().to_vec();
                 self.phase = Ax200CountryPhase::MacContextRequired;
                 return Ok(self.phase);
             }
-            self.request = Some(mcc::Request {
-                country: selected,
-                source: OS_MCC_SOURCE,
-            });
             let fw = &self
                 .board
                 .scan
@@ -400,7 +417,10 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo> Ax200Country<'_, Q, B, O> {
                         returned: profile.country,
                     });
                 }
-                let world_fallback = requested == *b"00" && profile.status == 4;
+                // MCC_RESP_ILLEGAL for the world domain, which the CNVi
+                // bring-up takes as the firmware's own (PR #48).
+                let world_fallback =
+                    self.cnvi_bring_up() && requested == *b"00" && profile.status == 4;
                 if !matches!(profile.status, 0 | 1) && !world_fallback {
                     return Err(Ax200CountryError::Rejected(profile.status));
                 }

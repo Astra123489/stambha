@@ -41,12 +41,15 @@ const NAMED_REQUESTS: &[Request] = &[
 /// The reads of one Intel Wi-Fi function.
 #[derive(Clone)]
 pub struct NativeBios {
-    /// Whether the function had an ACPI companion during probe; `false` when
-    /// the namespace has none, which iwlwifi reads as every method absent.
-    has_companion: bool,
-    /// Whether an ACPI namespace served the companion during probe.
+    /// The function's ACPI companion; `None` when the namespace has none,
+    /// which iwlwifi reads as every method absent.
+    companion: Option<Handle<'static>>,
+    /// Whether an ACPI namespace serves the companion at all.
     namespace: bool,
-    cached: Vec<(Request, Result<Object, IoError>)>,
+    /// What probe read of the companion for PR #48's CNVi bring-up
+    /// (`identity::cnvi_bring_up`), served in place of later reads; `None`
+    /// for every other function, which reads its companion as it asks.
+    cached: Option<Vec<(Request, Result<Object, IoError>)>>,
     firmware: &'static dyn Provider,
     observations: Observations,
 }
@@ -54,24 +57,26 @@ pub struct NativeBios {
 impl NativeBios {
     /// # Safety
     /// `companion` is the ACPI device whose `_ADR` names this exact function
-    /// under its bridges, from a live ACPICA continuation during probe.
-    /// `firmware` and `observations` are the boot's captured catalog
-    /// and the observations boot made while reading these variables.
+    /// under its bridges, from a session that stays live while the radio
+    /// runs; with `cnvi`, from a live ACPICA continuation during probe, whose
+    /// reads it takes now. `firmware` and `observations` are the boot's
+    /// captured catalog and the observations boot made while reading these
+    /// variables.
     pub unsafe fn new(
         session: Option<&'static acpi::Session>,
         companion: Option<Handle<'static>>,
         firmware: &'static dyn Provider,
         observations: Observations,
+        cnvi: bool,
     ) -> Self {
         let namespace = session.is_some_and(acpi::Session::namespace_available);
-        let has_companion = companion.is_some();
-        let cached = if namespace && let Some(companion) = companion {
-            prefetch(|request| evaluate_live(companion, request))
-        } else {
-            Vec::new()
-        };
+        let cached = (cnvi && namespace).then(|| {
+            companion.map_or_else(Vec::new, |companion| {
+                prefetch(|request| evaluate_live(companion, request))
+            })
+        });
         Self {
-            has_companion,
+            companion,
             namespace,
             cached,
             firmware,
@@ -172,14 +177,17 @@ unsafe impl BiosIo for NativeBios {
         if !self.namespace {
             return Err(IoError::Unavailable);
         }
-        if !self.has_companion {
+        let Some(companion) = self.companion else {
             return Err(IoError::NotFound);
-        }
+        };
         method(request)?;
-        self.cached
-            .iter()
-            .find(|(cached_request, _)| *cached_request == request)
-            .map_or(Err(IoError::NotFound), |(_, result)| result.clone())
+        match &self.cached {
+            Some(cached) => cached
+                .iter()
+                .find(|(cached_request, _)| *cached_request == request)
+                .map_or(Err(IoError::NotFound), |(_, result)| result.clone()),
+            None => evaluate_live(companion, request),
+        }
     }
 
     fn variable(&mut self, variable: Variable) -> Result<Vec<u8>, IoError> {

@@ -705,6 +705,17 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
         }
     }
 
+    /// Test hook: a station over a model of another device, before its ROM
+    /// boot ends, as PR #48's CNVi bring-up's.
+    #[cfg(test)]
+    pub(crate) fn assume_cnvi_bring_up(&mut self) {
+        self.restart.profile = self.restart.profile.clone().assume_cnvi_bring_up();
+        match &mut self.stage {
+            Stage::Rom(boot) => boot.assume_cnvi_bring_up(),
+            _ => panic!("a station past its ROM boot"),
+        }
+    }
+
     fn expired(&self) -> bool {
         self.deadline.as_ref().is_some_and(Deadline::passed)
     }
@@ -852,7 +863,9 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
                     // the lease, and no other path publishes to this function.
                     match unsafe { mac.begin_scan() } {
                         Ok(mut scan) => {
-                            scan.defer_country_updates();
+                            if self.restart.profile.cnvi_bring_up() {
+                                scan.defer_country_updates();
+                            }
                             self.client.channels = scan.regulated_channels();
                             self.chains = scan.chains();
                             self.eht = scan.eht_limits();
@@ -894,10 +907,15 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
                                 id: affiliation.link_id,
                             })
                         });
-                        let beacon_interval = self
-                            .selected
-                            .as_ref()
-                            .map_or(0, |selected| selected.bss.beacon_interval);
+                        // Link activation's beacon interval, which other
+                        // devices leave zero as before (PR #48).
+                        let beacon_interval = match self.restart.profile.cnvi_bring_up() {
+                            true => self
+                                .selected
+                                .as_ref()
+                                .map_or(0, |selected| selected.bss.beacon_interval),
+                            false => 0,
+                        };
                         // SAFETY: the same regulatory service and requester remain.
                         match unsafe { power.begin_mld_link(link, beacon_interval) } {
                             Ok(link) => Ok(Stage::Link(Box::new(link))),

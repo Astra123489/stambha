@@ -147,6 +147,7 @@ pub unsafe fn attach<Q: BootIo, B: BiosIo>(
         &mut io,
         family,
         identity::bisr_workaround(pci.device),
+        identity::cnvi_bring_up(pci.device),
         ManagementSession::NotConnected,
     )
     .map_err(AttachError::Power)?;
@@ -170,6 +171,7 @@ pub unsafe fn attach<Q: BootIo, B: BiosIo>(
     {
         profile = profile.with_system_vendor(&vendor);
     }
+    let cnvi = profile.cnvi_bring_up();
     // SAFETY: the caller's contract is RomBoot's.
     let boot = unsafe {
         start(
@@ -183,11 +185,15 @@ pub unsafe fn attach<Q: BootIo, B: BiosIo>(
             inputs.pages,
         )
     }?;
-    // Wait until ALIVE + PNVM + NVM_GET_INFO complete so `Link::mac()`
-    // returns the real station MAC address immediately after `attach()`.
+    // On the CNVi bring-up alone, wait until ALIVE + PNVM + NVM_GET_INFO
+    // complete so `Link::mac()` returns the real station MAC address
+    // immediately after `attach()`; every other device starts as before.
     let clock = inputs.clock;
     // SAFETY: forwarded from the caller.
     let mut station = unsafe { Wifi::new(boot, inputs) };
+    if !cnvi {
+        return Ok(station);
+    }
     wait_for_address(clock, ADDRESS_TIMEOUT_US, || {
         let wifi = station.radio_mut();
         let phase = wifi.poll();

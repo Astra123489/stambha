@@ -530,6 +530,7 @@ fn the_early_access_reads_what_the_csrs_do_not_say() {
         &mut model,
         Family::Bz,
         false,
+        false,
         ManagementSession::NotConnected,
     )
     .unwrap();
