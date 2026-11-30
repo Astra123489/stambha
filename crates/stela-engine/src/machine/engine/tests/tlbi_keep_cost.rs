@@ -244,7 +244,7 @@ fn tlbi_keep_cost() {
 /// `PATH_EVERY`, default 10, 0 for none; `PATH_KEEP`, 1 for `--tlbi-keep`;
 /// `PATH_VARIANTS`, the variants numbered before the fetches', default 16).
 #[test]
-#[ignore = "a host timing, run by hand"]
+#[ignore = "manual: opt-in"]
 fn fetch_path_cost() {
     let rounds = number("PATH_ROUNDS", 4000) as u64;
     let every = number("PATH_EVERY", 10) as u64;

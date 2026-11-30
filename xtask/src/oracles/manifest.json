@@ -5087,6 +5087,38 @@
   },
   {
     "package": "stela-engine",
+    "test": "fetch_path_cost",
+    "source": "crates/stela-engine/src/machine/engine/tests/tlbi_keep_cost.rs",
+    "kind": "manual",
+    "inputs": [],
+    "reason": "host timing of a fetch's path through the variant memo and recent contexts; run by hand in release; run on request"
+  },
+  {
+    "package": "stela-engine",
+    "test": "finder_window_replay_by_parts_and_nursery",
+    "source": "crates/stela-engine/src/machine/engine/board/replay.rs",
+    "kind": "manual",
+    "inputs": [],
+    "reason": "prints the Finder window replay's pools under ring part counts and nursery shares; run on request"
+  },
+  {
+    "package": "stela-engine",
+    "test": "two_slides_replay_apart_and_shared",
+    "source": "crates/stela-engine/src/machine/engine/board/replay.rs",
+    "kind": "manual",
+    "inputs": [],
+    "reason": "prints the Finder window replay at two slides, installed apart or shared; run on request"
+  },
+  {
+    "package": "stela-engine",
+    "test": "kept_forms_replay_of_the_finder_window",
+    "source": "crates/stela-engine/src/machine/engine/rebase/replay.rs",
+    "kind": "manual",
+    "inputs": [],
+    "reason": "prints the kept-forms replay of the Finder window under both policies; run on request"
+  },
+  {
+    "package": "stela-engine",
     "test": "tier2_against_tier1_in_ticks_per_instruction",
     "source": "crates/stela-engine/tests/tier2_bench.rs",
     "kind": "manual",
