@@ -757,10 +757,10 @@ pub(crate) fn functions_of(
                     break;
                 };
                 let mut furthest = end;
-                for (index, word) in slice.chunks_exact(4).enumerate() {
+                for (index, word) in slice.as_chunks::<4>().0.iter().enumerate() {
                     if let Some(target) = forward_branch_target(
                         address + (index * 4) as u64,
-                        u32::from_le_bytes(word.try_into().expect("4 bytes")),
+                        u32::from_le_bytes(*word),
                     ) && target >= end
                         && target < max_end
                     {
