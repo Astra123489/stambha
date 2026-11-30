@@ -11,8 +11,11 @@
 //! a processor spinning forever ([`crate::bounded_spin`]).
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// How long a posted call may wait for a task to take it.
-pub const WITHDRAW_MS: u64 = 300;
+/// How long a posted call may wait for a task to take it: 400 ms, still
+/// under XNU's half second. At 300 ms, the boot processor's GPU pump held
+/// for 350 to 364 ms on a UHD 630 and an Iris Xe withdrew a GPU call that
+/// was about to be taken, and WindowServer crashed (stambha issue #52).
+pub const WITHDRAW_MS: u64 = 400;
 /// How long a posted call a task performs may run before the boot stops:
 /// past the slowest reset a kernel driver gives a hung GPU, so that the
 /// driver's reset ends the call, which fails, the device is lost and
