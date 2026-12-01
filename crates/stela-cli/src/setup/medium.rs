@@ -647,7 +647,10 @@ pub(super) fn write(options: WriteOptions<'_>) -> Result<Written> {
     let mut piece_blocks = Vec::new();
     let mut written = Written::default();
     let mut offset = 0;
-    let progress = crate::progress::Phase::bytes("Copying macOS to the stick", total * 2);
+    // Every byte is written and then read back; the bar counts both passes
+    // but shows the image's own size, which is what lands on the stick.
+    let progress =
+        crate::progress::Phase::passes("Copying macOS to the stick and checking it", total, 2);
     for (index, &size) in sizes.iter().enumerate() {
         let name = piece_name(index);
         let path = directory.join(&name);
