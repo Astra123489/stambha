@@ -685,6 +685,23 @@ fn the_bluetooth_lend_round_trips_and_is_off_by_default() {
     assert_eq!(options.to_string(), line);
 }
 
+/// The guest's USB speaker is off unless asked for, and `--audio-check`,
+/// whose name starts the same, is a different option.
+#[test]
+fn audio_round_trips_and_is_off_by_default() {
+    assert!(!System::default().audio);
+    assert!(!round_trip("--system --input").audio);
+    assert!(!System::default().to_string().contains(AUDIO));
+    let line = format!("--system --storage {DISK} --input {AUDIO}");
+    let options = round_trip(&line);
+    assert!(options.audio && options.audio_check.is_none());
+    assert_eq!(options.to_string(), line);
+    assert_eq!(
+        System::parse("--system --audio --input --audio"),
+        Err(Error::DuplicateAudio)
+    );
+}
+
 #[test]
 fn hle_flags_round_trip_and_refuse_unknown_ids() {
     use stela_engine::hle::Id;

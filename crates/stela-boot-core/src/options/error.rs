@@ -140,6 +140,7 @@ pub enum Error {
     AmxNative,
     DuplicateAmxNative,
     DuplicateHle,
+    DuplicateAudio,
     HleId,
     Constraint(Constraint),
     Target {
@@ -316,6 +317,7 @@ impl Error {
             }
             Self::DuplicateAmxNative => "duplicate --amx-native",
             Self::DuplicateHle => "--hle and --hle-off each occur once",
+            Self::DuplicateAudio => "--audio occurs once",
             Self::HleId => {
                 "--hle-off needs distinct routines separated by commas: memmove, bzero, memset, memcmp or strlen"
             }

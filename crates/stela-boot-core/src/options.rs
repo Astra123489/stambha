@@ -135,6 +135,10 @@ pub const WIFI_PREFER: &str = "--wifi-prefer";
 pub const USB4_APPROVE: &str = "--usb4-approve";
 pub const BLUETOOTH_TRACE: &str = "--bluetooth-trace";
 pub const BLUETOOTH_LEND: &str = "--bluetooth-lend";
+/// Cables a USB Audio Class 2.0 speaker to the guest's native hub and plays
+/// what macOS sends it on the host's speakers when a host output started
+/// ([`crate::guest_audio`]).
+pub const AUDIO: &str = "--audio";
 /// The ESP file `--wifi` reads its key from without `--wifi-key`.
 pub const DEFAULT_WIFI_KEY: &str = "\\EFI\\stela\\wifi.key";
 /// The saved networks a boot with `--wifi` also joins when its network is
@@ -768,6 +772,10 @@ pub struct System {
     /// when the host's fails or stalls (`--bluetooth-lend`). Without it the
     /// guest gets the model alone.
     pub bluetooth_lend: bool,
+    /// Give the guest a USB speaker on the native hub's last port and hand
+    /// its sound to the host's audio output (`--audio`, [`AUDIO`]). Without
+    /// it the guest's USB devices are exactly as they were.
+    pub audio: bool,
     /// Explicit native executors and guest PEs (`--native-cores N`), one per
     /// logical processor; SMT siblings count after every physical core.
     pub native_cores: Option<usize>,
@@ -1000,6 +1008,7 @@ impl Default for System {
             trackpad: None,
             bluetooth_trace: false,
             bluetooth_lend: false,
+            audio: false,
             native_cores: None,
             guest_pes: None,
             code_window: None,
@@ -1637,6 +1646,7 @@ impl fmt::Display for System {
         line.value(TRACKPAD, self.trackpad.map(GuestTrackpad::name))?;
         line.flag(BLUETOOTH_LEND, self.bluetooth_lend)?;
         line.flag(BLUETOOTH_TRACE, self.bluetooth_trace)?;
+        line.flag(AUDIO, self.audio)?;
         line.flag("--idle-skip", self.idle_skip)?;
         line.flag("--survey", self.survey)?;
         line.flag("--sep-observe", self.sep_observe)?;

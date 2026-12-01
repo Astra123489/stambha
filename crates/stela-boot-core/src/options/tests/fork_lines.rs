@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 17] {
+fn forks() -> [Fork; 18] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -258,6 +258,12 @@ fn forks() -> [Fork; 17] {
             ],
             duplicate: Some(Error::DuplicateI915Guc),
         },
+        Fork {
+            valid: &["--audio"],
+            set: |o, _| o.audio = true,
+            bad: &[],
+            duplicate: Some(Error::DuplicateAudio),
+        },
     ]
 }
 
@@ -309,6 +315,8 @@ fn setup_lines_and_the_stick_s_choices_mean_what_they_meant() {
         assert!(options.host_cursor.is_none() && !options.host_cursor());
         assert_eq!(options.i915_guc, None);
         assert_eq!(options.i915_guc(), crate::intel_guc::Setting::Auto);
+        // No line setup or the stick writes gives the guest a speaker.
+        assert!(!options.audio);
     }
 }
 

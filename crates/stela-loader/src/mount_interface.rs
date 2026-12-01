@@ -79,6 +79,8 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// line setup writes holds it.
 /// So does the fork's `--i915-guc auto|off`, a hand-written override that
 /// starts i915 without its GuC: no line setup writes holds it.
+/// So does the fork's `--audio`, a hand-written opt-in that gives the guest
+/// a USB speaker on its native hub: no line setup writes holds it.
 pub const OPTIONS_REVISION: u32 = 13;
 
 /// The startup choices, beside `stela.cfg` on the ESP.
