@@ -234,17 +234,20 @@ fn root_bridges() -> Vec<(u16, core::ops::RangeInclusive<u8>)> {
 /// functions.
 const CENSUS_LINES: usize = 256;
 
-/// MediaTek PCI vendor ID and MT7925 device IDs (`mt7925e_device_table`).
+/// MediaTek PCI vendor ID and the MT7925 (`mt7925e_device_table`) and
+/// MT7922 (`mt7921e`'s table) device IDs whose rings need the larger low
+/// DMA pool. On a MECHREVO laptop's MT7922 (#57) the 16 MiB pool failed
+/// `Ring(Memory(OutOfMemory))` as an MT7925's did.
 const MEDIATEK: u16 = 0x14c3;
-const MT7925_DEVICES: [u16; 2] = [0x7925, 0x0717];
+const MT792X_DEVICES: [u16; 4] = [0x7925, 0x0717, 0x7922, 0x0616];
 
-/// Whether the firmware PCI census saw an MT7925 Wi-Fi controller, which
-/// needs a larger 32-bit passthrough DMA pool below 4 GiB.
-static MT7925_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Whether the firmware PCI census saw an MT7925 or MT7922 Wi-Fi
+/// controller, which needs a larger 32-bit passthrough DMA pool below 4 GiB.
+static MT792X_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Whether the PCI census observed an MT7925 (`14c3:7925` or `14c3:0717`).
-pub(crate) fn mt7925_present() -> bool {
-    MT7925_PRESENT.load(core::sync::atomic::Ordering::Relaxed)
+/// Whether the PCI census observed one of [`MT792X_DEVICES`].
+pub(crate) fn mt792x_present() -> bool {
+    MT792X_PRESENT.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// One `HOST PCI` line for each function the firmware lists, with what the
@@ -258,9 +261,9 @@ fn report_census(functions: &[crate::pci_io::FunctionObservation]) {
     }
     if functions.iter().any(|function| {
         let identity = function.identity();
-        identity.vendor == MEDIATEK && MT7925_DEVICES.contains(&identity.device)
+        identity.vendor == MEDIATEK && MT792X_DEVICES.contains(&identity.device)
     }) {
-        MT7925_PRESENT.store(true, core::sync::atomic::Ordering::Relaxed);
+        MT792X_PRESENT.store(true, core::sync::atomic::Ordering::Relaxed);
     }
     let displays: Vec<_> = functions
         .iter()
