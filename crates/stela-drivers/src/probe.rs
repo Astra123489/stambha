@@ -1705,7 +1705,7 @@ unsafe fn intel_wifi(
                 companion,
                 firmware,
                 observations,
-                net::wifi::intel::identity::cnvi_bring_up(device),
+                net::wifi::intel::identity::bring_up(device, net::wifi::intel::identity::wide()),
             )
         };
         let inputs = net::wifi::intel::link::Inputs {
