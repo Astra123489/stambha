@@ -1194,7 +1194,7 @@ fn load(
         crate::stop_record::refuse_after_exit();
         output::arguments(format_args!(
             "FIRMWARE VARIABLE SERVICE not called after the exit in this boot: the firmware's \
-             map at its exit lists runtime regions Stela's tables do not map, named above\n"
+             map at its exit lists runtime regions Stambha's tables do not map, named above\n"
         ));
     }
     // The lines since the firmware's log closed, which no log stored, for

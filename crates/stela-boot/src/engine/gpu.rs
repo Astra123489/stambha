@@ -951,7 +951,7 @@ impl function::Host for Device {
                     // A driver that needs every vector (xe asks for exactly
                     // the table's entries) then fails with -ENOSPC.
                     output::arguments(format_args!(
-                        "GPU MSI-X: {wanted} vectors asked, {free} of Stela's {} interrupt lines \
+                        "GPU MSI-X: {wanted} vectors asked, {free} of Stambha's {} interrupt lines \
                          for Linux left, so {count} given\n",
                         stela_linux::service::LINES
                     ));

@@ -69,7 +69,7 @@ pub fn open() -> Option<Guid> {
         Ok(None) => {
             output::arguments(format_args!(
                 "BOOT LOG FILE kept only until the firmware exits: the firmware's path to \
-                 Stela's volume names no GPT partition, which Stela's drivers find it by\n"
+                 Stambha's volume names no GPT partition, which Stambha's drivers find it by\n"
             ));
             status::done(&format!("{BOOT_LOG_FILE}, until the firmware exits"));
             None

@@ -247,7 +247,7 @@ pub fn find(image: &[u8]) -> Option<Interface> {
 pub fn mismatch(expected: Interface, found: Option<Interface>) -> Option<String> {
     let Some(found) = found else {
         return Some(
-            "it carries no Stela mount interface marker, so it predates this stela or is not \
+            "it carries no Stambha mount interface marker, so it predates this stambha or is not \
              stela.efi"
                 .into(),
         );
@@ -497,7 +497,11 @@ mod tests {
         assert!(reason.contains("boot-bundle schema"), "{reason}");
         image.extend_from_slice(&marker(other));
         assert_eq!(find(&image), None);
-        assert!(mismatch(CURRENT, find(b"MZ")).unwrap().contains("no Stela"));
+        assert!(
+            mismatch(CURRENT, find(b"MZ"))
+                .unwrap()
+                .contains("no Stambha")
+        );
         // A truncated marker is no marker.
         assert_eq!(find(&marker(CURRENT)[..MARKER_BYTES - 1]), None);
     }

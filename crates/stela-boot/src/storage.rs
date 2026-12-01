@@ -327,10 +327,10 @@ fn report_census(functions: &[crate::pci_io::FunctionObservation]) {
                 functions.len()
             )),
             NvidiaNotice::NotDriven => output::arguments(format_args!(
-                "UNSUPPORTED host GPU: no NVIDIA display controller here is of a chip Stela drives: {nvidia:04x?}\n"
+                "UNSUPPORTED host GPU: no NVIDIA display controller here is of a chip Stambha drives: {nvidia:04x?}\n"
             )),
             NvidiaNotice::NotYet => output::arguments(format_args!(
-                "HOST GPU: no NVIDIA display controller of a chip Stela drives among {} PCI \
+                "HOST GPU: no NVIDIA display controller of a chip Stambha drives among {} PCI \
                  functions yet (NVIDIA devices {nvidia:04x?}); {} PCI ports show nothing below \
                  them, and each whose power ACPI reports off is powered on after the firmware's \
                  exit\n",
@@ -685,7 +685,7 @@ pub fn install_caution() -> Option<stela_boot_core::install_caution::Caution> {
     let caution = stela_boot_core::install_caution::Caution::new(notice, other);
     if caution.is_some() {
         output::arguments(format_args!(
-            "INSTALL CAUTION {notice:?}: no graphics card Stela drives among {} PCI functions; \
+            "INSTALL CAUTION {notice:?}: no graphics card Stambha drives among {} PCI functions; \
              Install macOS asks before its disk picker\n",
             functions.len()
         ));

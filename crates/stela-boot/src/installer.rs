@@ -59,8 +59,11 @@ const MIN_BYTES: u64 = disk_plan::MIN_BYTES;
 const _: () = assert!(MIN_BYTES == gpt::DEFAULT_MIN_APPLE_BYTES + machine_state::MINIMUM_BYTES);
 /// The messages name the system's minimum, in decimal GB as disks are sold.
 const _: () = assert!(gpt::DEFAULT_MIN_APPLE_BYTES == 60 * GB);
-/// The new partition's GPT name.
+/// The new partition's GPT name, which partitions made before the rename
+/// carry too, so it stays as it was (`disk_writes` writes the same).
 const NAME: &str = "Stela macOS";
+/// What the picker calls a macOS partition.
+const LABEL: &str = "Stambha macOS";
 
 /// One disk of this PC.
 struct Disk {
@@ -560,7 +563,7 @@ impl Picker {
 fn log(plan: &Plan, how: &str) {
     output::arguments(format_args!(
         "INSTALLER plan for {}:{} ({how}, {}) first_lba={} blocks={} table_writes={}: nothing is \
-         written now; Stela's drivers {} after the firmware has exited\n",
+         written now; Stambha's drivers {} after the firmware has exited\n",
         stela_contracts::masked::Tail(&plan.serial),
         plan.partition.guid,
         match plan.mode {
@@ -755,7 +758,7 @@ pub fn installed() -> Vec<String> {
 fn kind(partition: &gpt::Partition) -> (&'static str, u32) {
     if let Some(role) = partition.role() {
         return match role {
-            Role::AppleRegion => (NAME, ui::BLUE),
+            Role::AppleRegion => (LABEL, ui::BLUE),
             Role::Esp => ("EFI System", 0x7d818b),
             role => (role.name(), OTHER),
         };

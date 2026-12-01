@@ -78,13 +78,13 @@ impl core::fmt::Display for Recovery {
             Self::Unknown => f.write_str("unknown: the port above it is not read"),
             Self::PortGone => f.write_str(
                 "none from here: the port above it does not answer either, so the power or the \
-                 platform took the whole link, which no reset Stela can make reaches",
+                 platform took the whole link, which no reset Stambha can make reaches",
             ),
             Self::BusReset { port, link_up } => write!(
                 f,
                 "possible by a secondary bus reset through port {port} ({}) and a new start of \
                  its driver and its GPU firmware, as Linux's AER recovery resets a bus (nouveau \
-                 has no error handler, so Linux does not restart it); Stela does not try it and \
+                 has no error handler, so Linux does not restart it); Stambha does not try it and \
                  the session ends",
                 link(*link_up)
             ),

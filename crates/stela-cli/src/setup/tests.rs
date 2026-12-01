@@ -667,7 +667,10 @@ fn setup_rejects_efi_interface_mismatch() {
     let error = setup(&environment(&f.host), command(&f, &f.esp))
         .unwrap_err()
         .to_string();
-    assert!(error.contains("no Stela mount interface marker"), "{error}");
+    assert!(
+        error.contains("no Stambha mount interface marker"),
+        "{error}"
+    );
     let other = mount_interface::Interface {
         options_revision: mount_interface::OPTIONS_REVISION + 1,
         ..mount_interface::CURRENT

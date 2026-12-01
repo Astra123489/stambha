@@ -563,7 +563,7 @@ impl Selection {
         self.unknown.iter().map(|why| {
             format!(
                 "HOST FIRMWARE BUNDLE NO RECIPE for the display device at {why}: its firmware \
-                 is not in Stela's catalog\n"
+                 is not in Stambha's catalog\n"
             )
         })
     }
@@ -759,7 +759,7 @@ pub fn select_for(functions: &[Pci], ports: Ports) -> Selection {
             ports,
             &driven,
             &format!(
-                "a GPU that may answer only after Stela powers one of {empty} PCI ports with \
+                "a GPU that may answer only after Stambha powers one of {empty} PCI ports with \
                  nothing below them"
             ),
         );

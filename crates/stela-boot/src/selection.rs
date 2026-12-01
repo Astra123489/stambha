@@ -481,7 +481,7 @@ fn select(
                 .collect(),
         });
         output::arguments(format_args!(
-            "NVRAM consumed {} for bank {written}, which Stela's drivers save after the \
+            "NVRAM consumed {} for bank {written}, which Stambha's drivers save after the \
              firmware has exited\n",
             selection
                 .consumed

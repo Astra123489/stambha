@@ -469,7 +469,7 @@ impl fmt::Display for ContainmentError {
                         observed,
                         ..
                     } if (expected ^ observed) & u32::from(COMMAND_MASTER) != 0 => f.write_str(
-                        "; the function keeps bus mastering on, so Stela cannot hold it stopped",
+                        "; the function keeps bus mastering on, so Stambha cannot hold it stopped",
                     ),
                     ConfigFailure::Readback {
                         offset: COMMAND, ..
@@ -499,7 +499,7 @@ impl fmt::Display for ContainmentError {
             Cause::Claim(cause) => {
                 write!(f, "{cause}")?;
                 if let ConfigEffect::WriteMayHaveApplied { offset, .. } = self.effect {
-                    write!(f, " after Stela wrote its register {offset:#x}")?;
+                    write!(f, " after Stambha wrote its register {offset:#x}")?;
                 }
                 Ok(())
             }

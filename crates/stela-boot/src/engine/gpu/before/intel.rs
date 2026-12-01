@@ -57,7 +57,7 @@ pub(super) static INTEL: Before = Before {
             (false, true) if gpu::xe::force_probed(adapter.device) => {
                 output::arguments(format_args!(
                     "GPU {address}: xe binds {platform} only by Linux's force probe, which \
-                     Stela sets for every device of xe's table: upstream Linux calls xe \
+                     Stambha sets for every device of xe's table: upstream Linux calls xe \
                      experimental on it\n"
                 ))
             }
@@ -159,11 +159,11 @@ impl Drivers {
         let left_out = controllers.into_iter().flat_map(|files| {
             [
                 (files.huc.is_some() || i915)
-                    .then_some("media controller (HuC): Stela runs no video engine"),
+                    .then_some("media controller (HuC): Stambha runs no video engine"),
                 files
                     .gsc
                     .filter(|_| kept.is_none())
-                    .map(|_| "security controller (GSC): Stela runs no content protection"),
+                    .map(|_| "security controller (GSC): Stambha runs no content protection"),
             ]
         });
         for engine in left_out.flatten() {
