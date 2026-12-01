@@ -1021,6 +1021,67 @@ fn heaps_refuse_what_a_macs_refuse() {
     }
 }
 
+/// The emptiest heaps 0.6.2 testers' logs name as refused (`GPU HEAP NIL`,
+/// on UHD 630, Iris Xe, Radeon 860M and RTX 3080 and 5070 hosts, most in
+/// iconservicesagent): `heap=524288 resources=1 used=0 largest=524288
+/// asked=526336@0x80 texture Rgba16Float 242x242x1 ... usage=0x5`, and 64
+/// KiB heaps asked for 65,792 bytes. `asked` is the answer
+/// `heapTextureSizeAndAlignWithDescriptor:` gives the guest for that
+/// descriptor, and what the heap counts the texture as, so the guest and
+/// the heap do not disagree: a drawn 242x242 half-float texture pads to
+/// whole 64x32 tiles, 256x256 (512 KiB), and its compression metadata adds
+/// 2 KiB, as the M1 Pro measured ([`crate::metal::heap::apple_texture`]),
+/// whose rule `heaps_refuse_what_a_macs_refuse` pins for these heaps. A
+/// Mac's heap of the uncompressed size refuses it the same way; a heap of
+/// the answered size holds it.
+#[test]
+fn the_logged_empty_heap_refusals_are_a_macs() {
+    let drawn = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+    // Heap size, width, height and the answer the log printed as `asked`.
+    let cases: [(u64, u64, u64, u64); 4] = [
+        (524_288, 242, 242, 526_336),
+        (524_288, 240, 240, 526_336),
+        (65_536, 112, 56, 65_792),
+        (65_536, 66, 36, 65_792),
+    ];
+    let mut device = device();
+    let heap = |device: &mut TestDevice, size| {
+        device
+            .new_heap(&HeapDescriptor {
+                size,
+                options: options(StorageMode::Private),
+                heap_type: HeapType::Automatic,
+                sparse_page_size: SparsePageSize::Size64,
+            })
+            .unwrap()
+    };
+    for (size, width, height, asked) in cases {
+        let mut descriptor = texture(PixelFormat::Rgba16Float, drawn);
+        (descriptor.width, descriptor.height) = (width, height);
+        let label = alloc::format!("{width}x{height} in {size}");
+        assert_eq!(
+            device.heap_texture_size_and_align(&descriptor).unwrap(),
+            SizeAndAlign {
+                size: asked,
+                align: 128
+            },
+            "{label}"
+        );
+        let exact = heap(&mut device, size);
+        assert_eq!(device.heap_usage(exact, 128).unwrap(), (0, size), "{label}");
+        assert_eq!(
+            device.new_heap_texture(exact, &descriptor, None),
+            Err(Error::HeapFull),
+            "{label}"
+        );
+        let answered = heap(&mut device, asked);
+        assert!(
+            device.new_heap_texture(answered, &descriptor, None).is_ok(),
+            "{label}"
+        );
+    }
+}
+
 /// A full automatic heap answers nil as Metal does, which is no shortage
 /// of device memory.
 #[test]
