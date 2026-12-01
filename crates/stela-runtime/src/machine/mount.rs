@@ -755,9 +755,24 @@ fn add_usbs(
         let id = devices.add_usb(controller, darts.native(controller.iommu, 0)?)?;
         // The native keyboard and pointer plug into the last connector
         // (J473AP usb-drd1), the Mac being the downstream-facing port.
-        let hub = input || !usb.disks.is_empty() || usb.network.is_some();
+        let hub = input || !usb.disks.is_empty() || usb.network.is_some() || usb.audio;
         if hub && index + 1 == usbs && index != 0 {
             let disks = usb.disks.len();
+            // The speaker never costs the boot: with the hub's ports taken
+            // it stays off the hub, said once.
+            let others = 1
+                + usize::from(usb.network.is_some_and(|mac| mac.is_valid()))
+                + usize::from(usb.bluetooth.is_some())
+                + usize::from(usb.trackpad.is_some())
+                + disks;
+            if usb.audio && others >= stela_soc::usb::hub::MAX_PORTS {
+                usb.audio = false;
+                log(format_args!(
+                    "AUDIO guest USB speaker not attached: the native hub's {} ports are taken\n",
+                    stela_soc::usb::hub::MAX_PORTS
+                ));
+            }
+            let audio = usb.audio;
             // Whether a network adapter is attached, never its station
             // address: logs are shared, and an address printed as decimal
             // bytes escapes the usual masking.
@@ -777,6 +792,15 @@ fn add_usbs(
                  network={network}{trackpad}\n",
                 controller.port
             ));
+            if audio {
+                // `--audio`: the hub's last port.
+                log(format_args!(
+                    "AUDIO guest USB speaker attached to USB-C port {}: USB Audio Class 2.0, \
+                     {} Hz stereo, 16 or 24-bit\n",
+                    controller.port,
+                    stela_soc::usb::audio::RATE
+                ));
+            }
         }
         // The first controller (J473AP usb-drd0, the back-left connector) is
         // the one a restore host or the native client uses; the others are

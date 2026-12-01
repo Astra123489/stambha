@@ -1912,7 +1912,8 @@ pub unsafe fn open(
         }
     }
     // HD Audio controllers stay attached for the boot; no guest audio device
-    // consumes them yet.
+    // consumes them yet (`--audio` says so, by their count).
+    super::audio::hda_controllers(devices.hda_hosts.len());
     Vec::leak(core::mem::take(&mut devices.hda_hosts));
     // A USB device can connect, train its link and answer its first
     // commands after its controller's start looked at the ports: the

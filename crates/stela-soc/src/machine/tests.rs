@@ -4426,6 +4426,7 @@ fn a_gate_store_is_served_in_its_own_pes_step() {
     assert_eq!(*service.0.lock().unwrap(), [(1, 0x1234)]);
 }
 
+mod audio;
 mod data_integration;
 mod passive;
 mod pc_sampler;

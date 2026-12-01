@@ -163,9 +163,9 @@ impl AppleDevices {
     /// HPM reports the attach and the controller's host personality finds
     /// the hub on its USB2 port. The keyboard and pointer sit on the hub's
     /// first port, and `cables` names the USB Ethernet adapter, Bluetooth
-    /// controller, mass storage devices and trackpad on the next ones. The
-    /// trackpad's serial number is the board's, from its ECID, as the
-    /// Bluetooth model's address is. A build without the trackpad model
+    /// controller, mass storage devices, trackpad and speaker on the next
+    /// ones. The trackpad's serial number is the board's, from its ECID, as
+    /// the Bluetooth model's address is. A build without the trackpad model
     /// (stela-soc's `trackpad` feature) refuses one.
     pub fn attach_input(&mut self, connector: u32, cables: UsbCables) -> Result<()> {
         let UsbCables {
@@ -174,6 +174,7 @@ impl AppleDevices {
             bluetooth,
             system_control,
             trackpad,
+            audio,
         } = cables;
         // An address that is not a usable unicast one, as a Wi-Fi chip
         // whose firmware has not named its own yet has, places no USB
@@ -189,7 +190,8 @@ impl AppleDevices {
         }
         let extras = usize::from(network.is_some())
             + usize::from(bluetooth.is_some())
-            + usize::from(trackpad.is_some());
+            + usize::from(trackpad.is_some())
+            + usize::from(audio);
         if 1 + extras + disks.len() > hub::MAX_PORTS {
             return Err(refuse!("the native hub has seven ports"));
         }
@@ -217,6 +219,7 @@ impl AppleDevices {
             network,
             bluetooth: bluetooth.map(|kind| bluetooth_function(kind, self.ecid)),
             disks,
+            audio: audio.then(Audio::new),
             touch_dropped: 0,
         };
         master.peripheral = Some(Hub::new(attachments, "0001")?);
@@ -248,6 +251,26 @@ impl AppleDevices {
     pub fn network_deliver_owned(&mut self, frame: Vec<u8>) -> Result<()> {
         self.usb_network()?.deliver_owned(frame);
         Ok(())
+    }
+
+    fn usb_audio(&mut self) -> Option<&mut Audio> {
+        self.usb_masters
+            .iter_mut()
+            .find_map(|master| master.peripheral.as_mut()?.ports.audio.as_mut())
+    }
+
+    /// Moves up to `out.len()` frames the guest sent its USB speaker to
+    /// `out`, mute and volume applied ([`Audio::take`]); the number moved,
+    /// 0 without a speaker.
+    pub fn audio_take(&mut self, out: &mut [[i32; crate::usb::audio::CHANNELS]]) -> usize {
+        self.usb_audio().map_or(0, |audio| audio.take(out))
+    }
+
+    /// The guest's USB speaker's stream, controls and counters, and the
+    /// frames it holds for the host; `None` without a speaker.
+    pub fn audio_status(&mut self) -> Option<(UsbAudioStatus, usize)> {
+        let audio = self.usb_audio()?;
+        Some((audio.status(), audio.queued()))
     }
 
     fn usb_bluetooth(&mut self) -> Option<&mut Hci> {

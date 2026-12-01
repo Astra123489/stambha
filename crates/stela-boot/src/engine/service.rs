@@ -31,7 +31,8 @@
 //! waited; a wait that began before the part is the turn's, in one
 //! `HOST SERVICE LATE` line.
 use super::{
-    bluetooth, host, input, install_progress, network, nor, output, parallel, power, restore, usb,
+    audio, bluetooth, host, input, install_progress, network, nor, output, parallel, power,
+    restore, usb,
 };
 use alloc::{format, string::String};
 use core::{
@@ -129,6 +130,7 @@ pub(super) struct Service {
     input: Option<input::HostInput>,
     usb: Option<usb::HostUsb>,
     bluetooth: Option<bluetooth::HostBluetooth>,
+    audio: Option<audio::GuestAudio>,
     network: Option<network::GuestNetwork>,
     nor: Option<nor::HostNor>,
     power: power::HostPowerControl,
@@ -152,6 +154,8 @@ pub(super) struct Peripherals {
     pub input: Option<input::HostInput>,
     pub usb: Option<usb::HostUsb>,
     pub bluetooth: Option<bluetooth::HostBluetooth>,
+    /// The guest's USB speaker (`--audio`).
+    pub audio: Option<audio::GuestAudio>,
 }
 
 impl Service {
@@ -162,6 +166,7 @@ impl Service {
             input,
             usb,
             bluetooth,
+            audio,
         }: Peripherals,
         network: Option<network::GuestNetwork>,
         nor: Option<nor::HostNor>,
@@ -177,6 +182,7 @@ impl Service {
             input,
             usb,
             bluetooth,
+            audio,
             network,
             nor,
             power,
@@ -251,6 +257,7 @@ impl Service {
             input,
             usb,
             bluetooth,
+            audio,
             network,
             nor,
             power,
@@ -458,6 +465,11 @@ impl Service {
             }
             lap.part(Part::Bluetooth);
         }
+        // The guest's speaker calls no host driver: it runs each turn, at
+        // most every few milliseconds, outside the parts' order.
+        if let Some(audio) = audio.as_mut() {
+            audio.serve(devices, stamp);
+        }
         if due(NOR, true, &mut turn) {
             let mut drivers = String::new();
             if let Some(nor) = nor {
@@ -534,6 +546,9 @@ impl Service {
                 None => network::report_absent(),
             }
             power.disks().report(*tsc_hz);
+            if let Some(audio) = audio.as_mut() {
+                audio.report();
+            }
             *reported = stamp;
         }
         lap.end_turn(now);

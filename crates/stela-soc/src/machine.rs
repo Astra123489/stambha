@@ -23,6 +23,7 @@ pub use crate::pmu::{RtcAnchor, RtcEpoch};
 use crate::usb::trackpad::Trackpad;
 use crate::usb::{
     Function, Speed,
+    audio::Audio,
     ecm::Ecm,
     hci::Hci,
     hid::Peripheral,
@@ -32,6 +33,7 @@ use crate::usb::{
     trackpad,
 };
 pub use crate::usb::{
+    audio::Status as UsbAudioStatus,
     ecm::Counters as UsbNetworkCounters,
     hci::{
         Counters as UsbBluetoothCounters, Outbound, Traced as UsbBluetoothTrace,
@@ -404,6 +406,10 @@ pub struct UsbCables {
     /// hub's last port at full speed; refused by a build without
     /// stela-soc's `trackpad` feature.
     pub trackpad: Option<trackpad::Config>,
+    /// A USB Audio Class 2.0 speaker (`crate::usb::audio`), on the hub's
+    /// last port, after the trackpad, so every other function keeps the
+    /// port it has without it (`--audio`).
+    pub audio: bool,
 }
 
 /// The USB Bluetooth controller on the native hub.
@@ -423,18 +429,23 @@ pub enum UsbBluetooth {
 
 impl UsbCables {
     /// The disks the hub has ports for beside the keyboard and pointer and,
-    /// with `network`, `bluetooth` and `trackpad`, the Ethernet adapter,
-    /// Bluetooth controller and trackpad.
-    pub const fn disk_ports(network: bool, bluetooth: bool, trackpad: bool) -> usize {
-        hub::MAX_PORTS - 1 - network as usize - bluetooth as usize - trackpad as usize
+    /// with `network`, `bluetooth`, `trackpad` and `audio`, the Ethernet
+    /// adapter, Bluetooth controller, trackpad and speaker.
+    pub const fn disk_ports(network: bool, bluetooth: bool, trackpad: bool, audio: bool) -> usize {
+        hub::MAX_PORTS
+            - 1
+            - network as usize
+            - bluetooth as usize
+            - trackpad as usize
+            - audio as usize
     }
 }
 
 /// The functions on the native hub's ports: the keyboard and pointer on
 /// port 1, then the Ethernet adapter and Bluetooth controller when there
 /// are any, then one mass storage device per host disk, then the trackpad
-/// when there is one, last so the others keep the ports they have without
-/// it.
+/// when there is one, then the speaker when there is one, each last so the
+/// others keep the ports they have without it.
 struct Attachments {
     input: Peripheral,
     /// Only a build with the trackpad model has one to cable.
@@ -443,11 +454,19 @@ struct Attachments {
     network: Option<Ecm>,
     bluetooth: Option<Hci>,
     disks: Vec<MassStorage>,
+    audio: Option<Audio>,
     /// Touch frames that came with no trackpad to take them.
     touch_dropped: u64,
 }
 
 impl Attachments {
+    /// The trackpad's port, from 0: the last but the speaker's.
+    fn trackpad_port(&self) -> Option<usize> {
+        use hub::Ports;
+        self.has_trackpad()
+            .then(|| self.count() - 1 - usize::from(self.audio.is_some()))
+    }
+
     /// Whether a trackpad is cabled.
     #[cfg(any(feature = "trackpad", test))]
     fn has_trackpad(&self) -> bool {
@@ -477,11 +496,13 @@ impl hub::Ports for Attachments {
             + usize::from(self.network.is_some())
             + usize::from(self.bluetooth.is_some())
             + self.disks.len()
+            + usize::from(self.audio.is_some())
     }
     fn speed(&self, port: usize) -> Speed {
         // The keyboard and pointer and the trackpad are full-speed HID
-        // functions behind the hub's transaction translator.
-        if port == 0 || (self.has_trackpad() && port + 1 == self.count()) {
+        // functions behind the hub's transaction translator; the speaker
+        // streams at high speed.
+        if port == 0 || self.trackpad_port() == Some(port) {
             Speed::Full
         } else {
             Speed::High
@@ -496,11 +517,13 @@ impl hub::Ports for Attachments {
         let network = self.network.iter_mut().map(|f| f as &mut dyn Function);
         let bluetooth = self.bluetooth.iter_mut().map(|f| f as &mut dyn Function);
         let disks = self.disks.iter_mut().map(|f| f as &mut dyn Function);
+        let audio = self.audio.iter_mut().map(|f| f as &mut dyn Function);
         let mut functions = input
             .chain(network)
             .chain(bluetooth)
             .chain(disks)
-            .chain(trackpad);
+            .chain(trackpad)
+            .chain(audio);
         functions.nth(port).expect("a port of the hub's count")
     }
     fn function_ref(&self, port: usize) -> &dyn Function {
@@ -512,11 +535,13 @@ impl hub::Ports for Attachments {
         let network = self.network.iter().map(|f| f as &dyn Function);
         let bluetooth = self.bluetooth.iter().map(|f| f as &dyn Function);
         let disks = self.disks.iter().map(|f| f as &dyn Function);
+        let audio = self.audio.iter().map(|f| f as &dyn Function);
         let mut functions = input
             .chain(network)
             .chain(bluetooth)
             .chain(disks)
-            .chain(trackpad);
+            .chain(trackpad)
+            .chain(audio);
         functions.nth(port).expect("a port of the hub's count")
     }
 }

@@ -1983,6 +1983,7 @@ fn place_devices(
                 bluetooth: placement.guest_bluetooth,
                 system_control: options.lid_sleep,
                 trackpad: placement.guest_trackpad,
+                audio: options.audio,
             },
             scanout,
             firmware: &firmware,
@@ -3438,6 +3439,7 @@ fn take_laptop_features(
                 options.guest_network,
                 options.input,
                 true,
+                options.audio,
             ),
     };
     let plan = laptop::plan(options, facts);
@@ -3538,6 +3540,7 @@ fn start_devices(
                     options.guest_network,
                     options.input,
                     options.guest_trackpad().is_some(),
+                    options.audio,
                 )
                 .saturating_sub(owned_usb.len())
             });

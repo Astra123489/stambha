@@ -17,6 +17,7 @@ mod start;
 pub(crate) use start::entry;
 mod aml;
 mod amx_profile;
+mod audio;
 mod battery;
 mod bluetooth;
 mod boot_image;
@@ -1449,6 +1450,7 @@ fn run_machine<H: Host>(
             input: host_input,
             usb: host_usb,
             bluetooth: host_bluetooth,
+            audio: options.audio.then(audio::GuestAudio::new),
         },
         guest_network,
         host_nor,
