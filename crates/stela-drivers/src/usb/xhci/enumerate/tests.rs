@@ -644,13 +644,38 @@ fn a_superspeed_device_never_uses_bsr_and_the_failure_names_the_scheme() {
     let mut failures = Vec::new();
     assert!(controller.enumerate(&mut dma, &mut failures).is_empty());
     let model = model.borrow();
-    // Tries 1-3 stop before Address Device here: the failed SuperSpeed
-    // try leaves its upstream current reserved. No try sets BSR.
-    assert!(!model.address_commands.is_empty());
+    // Every try is addressed, none with BSR.
+    assert_eq!(model.address_commands.len(), PORT_INIT_TRIES);
     assert!(model.address_commands.iter().all(|c| !c.1));
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(
         failures[0].0.ends_with("(last of 4 tries, old scheme)"),
         "{failures:?}"
     );
+}
+
+/// A USB 3 root port enables by itself once its link trains, so the first
+/// try sends no reset. A try that failed left the device's slot disabled
+/// and its upstream current reserved; each later try hot-resets the port,
+/// as Linux `hub_port_init` resets the port before every try, which also
+/// retires that reservation. Without it, a SuperSpeed device that failed
+/// once was never addressed again ("USB port still has an unretired current
+/// owner"). A USB 2 port is reset before every try already.
+#[test]
+fn a_root_device_that_fails_its_first_try_is_reset_and_enumerated_on_the_next() {
+    for speed in [SUPER_SPEED, HIGH_SPEED, FULL_SPEED] {
+        let mut node = hub::model::Node::leaf(speed);
+        node.failed_full_descriptors = 1;
+        let nodes = BTreeMap::from([(0, node)]);
+        let mut dma = TestRegion::new(256 * 1024 * 8);
+        let (mut controller, model) = hub::tests::controller(&mut dma, 32, nodes);
+        let mut failures = Vec::new();
+        let devices = controller.enumerate(&mut dma, &mut failures);
+        assert!(failures.is_empty(), "{speed}: {failures:?}");
+        assert_eq!(devices.len(), 1, "{speed}");
+        assert_eq!(devices[0].speed, speed);
+        let model = model.borrow();
+        assert_eq!(model.address_commands.len(), 2, "{speed}");
+        assert!(model.address_commands.iter().all(|c| !c.1), "{speed}");
+    }
 }
