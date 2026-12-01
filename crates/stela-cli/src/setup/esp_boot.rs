@@ -358,6 +358,9 @@ mod platform {
         }
 
         pub(super) fn read(name: &str) -> Result<Option<Vec<u8>>> {
+            // Reading a firmware variable needs the privilege as writing one
+            // does: without it the call fails with ERROR_PRIVILEGE_NOT_HELD.
+            privilege()?;
             let name = wide(name);
             let guid = wide(GLOBAL);
             let size = 4096u32;

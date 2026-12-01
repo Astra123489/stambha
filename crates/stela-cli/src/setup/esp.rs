@@ -202,25 +202,31 @@ pub(super) fn install(
         entry: None,
         description: description.clone(),
     };
-    let (entry, number) = match no_boot_entry {
-        true => ("not written (--no-boot-entry)".to_owned(), None),
-        false => {
-            let attached = super::esp_boot::attach(
-                &target.root,
-                &target.guid,
-                description,
-                environment.host,
-                &target.partition,
-            )?;
-            (attached.said, attached.number)
-        }
+    let attached = match no_boot_entry {
+        true => Ok(super::esp_boot::Attached {
+            said: "not written (--no-boot-entry)".to_owned(),
+            number: None,
+        }),
+        false => super::esp_boot::attach(
+            &target.root,
+            &target.guid,
+            description,
+            environment.host,
+            &target.partition,
+        ),
     };
-    record.entry = number;
+    // The record goes in whatever the entry did, so `remove` can take the
+    // files back even when the firmware refused the entry.
+    record.entry = attached.as_ref().ok().and_then(|attached| attached.number);
     efi::write_atomic(
         &target.root.join(RECORD),
         &serde_json::to_vec_pretty(&record)?,
         false,
     )?;
+    let entry = match &attached {
+        Ok(attached) => attached.said.clone(),
+        Err(error) => format!("NOT written: {error:#}"),
+    };
     let mut report = format!(
         "Stambha on {} (EFI partition {}):\n  loader         {} ({})\n  settings       {}\n  \
          boot entry     {}\n  boot log       {}\n",
@@ -236,6 +242,17 @@ pub(super) fn install(
         entry,
         log.said().unwrap_or_else(|| "as it was".to_owned()),
     );
+    // The files are in place either way: a refused entry is reported after
+    // them, not instead of them, so the caller knows what is installed and
+    // what is left to do.
+    if let Err(error) = attached {
+        bail!(
+            "the loader and its settings are on {}, but the firmware boot entry was not written: \
+             {error:#}. The files stay; add the entry by hand, or run `stambha esp remove` to \
+             take them back.\n{report}",
+            target.root.display()
+        );
+    }
     report.push_str(
         "\nThis PC now starts Stambha from its own disk. Keep the stick: it holds the macOS \
          installer and the boot bundles an install needs.\n",
