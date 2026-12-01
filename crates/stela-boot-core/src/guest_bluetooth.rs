@@ -57,6 +57,60 @@ pub fn lend_line(location: &str) -> String {
     )
 }
 
+/// Whether the log says the `scan`th LE scan of a lent controller starting
+/// and stopping: the first 16, then each power of two, so a daemon that
+/// scans again every few seconds cannot fill the log.
+pub fn logs_le_scan(scan: u64) -> bool {
+    scan <= 16 || scan.is_power_of_two()
+}
+
+/// A time in microseconds as milliseconds, to the microsecond.
+fn milliseconds(us: u32) -> String {
+    format!("{}.{:03} ms", us / 1000, us % 1000)
+}
+
+/// The line for the `scan`th LE scan the lent controller started for the
+/// guest, with its parameters.
+pub fn le_scan_on_line(
+    active: bool,
+    interval_us: u32,
+    window_us: u32,
+    duplicates_filtered: bool,
+    scan: u64,
+) -> String {
+    format!(
+        "BLUETOOTH LEND le scan on: {}, interval {}, window {}, duplicates {} (scan {scan})\n",
+        if active { "active" } else { "passive" },
+        milliseconds(interval_us),
+        milliseconds(window_us),
+        if duplicates_filtered {
+            "filtered"
+        } else {
+            "reported"
+        },
+    )
+}
+
+/// The line for the lent controller's LE scan stopping, the `scan`th the
+/// last to start.
+pub fn le_scan_off_line(scan: u64) -> String {
+    format!("BLUETOOTH LEND le scan off (scan {scan})\n")
+}
+
+/// The line for the lent controller's advertising reports so far: those
+/// the guest got, and those dropped.
+pub fn le_reports_line(forwarded: u64, dropped: u64) -> String {
+    format!("BLUETOOTH LEND le reports forwarded={forwarded} dropped={dropped}\n")
+}
+
+/// The line for the guest's LE connections refused so far.
+pub fn le_connection_refused_line(refused: u64) -> String {
+    format!(
+        "BLUETOOTH LEND le connection refused ({refused} so far): the lent controller scans \
+         but connects to nothing yet\n"
+    )
+}
+
 /// The line for a boot that gives macOS host input, by whether the host
 /// has a Bluetooth controller; `None` for a boot without host input.
 pub fn model_line(host_controller: bool, input: bool) -> Option<&'static str> {
@@ -154,5 +208,40 @@ mod tests {
         assert!(!model_line(false, true).unwrap().contains("lent"));
         assert_eq!(model_line(true, false), None);
         assert_eq!(model_line(false, false), None);
+    }
+
+    /// The LE scan lines name the scan's kind, timing and duplicate filter
+    /// in milliseconds, and the reports' counts, one line each.
+    #[test]
+    fn the_le_scan_lines_say_what_the_controller_runs_and_reports() {
+        assert_eq!(
+            le_scan_on_line(false, 300_000, 30_000, true, 1),
+            "BLUETOOTH LEND le scan on: passive, interval 300.000 ms, window 30.000 ms, \
+             duplicates filtered (scan 1)\n"
+        );
+        assert_eq!(
+            le_scan_on_line(true, 100_625, 625, false, 17),
+            "BLUETOOTH LEND le scan on: active, interval 100.625 ms, window 0.625 ms, \
+             duplicates reported (scan 17)\n"
+        );
+        assert_eq!(le_scan_off_line(3), "BLUETOOTH LEND le scan off (scan 3)\n");
+        assert_eq!(
+            le_reports_line(12, 1),
+            "BLUETOOTH LEND le reports forwarded=12 dropped=1\n"
+        );
+        let refused = le_connection_refused_line(2);
+        assert!(refused.starts_with("BLUETOOTH LEND le connection refused (2 so far)"));
+        for line in [refused, le_scan_off_line(1)] {
+            assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
+        }
+    }
+
+    /// Scans are logged one by one at first, then sparsely.
+    #[test]
+    fn le_scans_are_logged_one_by_one_then_at_powers_of_two() {
+        let logged: alloc::vec::Vec<u64> = (1..=100).filter(|&n| logs_le_scan(n)).collect();
+        let mut expected: alloc::vec::Vec<u64> = (1..=16).collect();
+        expected.extend([32, 64]);
+        assert_eq!(logged, expected);
     }
 }

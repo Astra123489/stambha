@@ -162,6 +162,74 @@ pub struct HostBluetooth {
     fell_back: bool,
     address_differs: bool,
     restarts: u64,
+    /// What the log said of the lent controller's LE scan.
+    le: LeLog,
+}
+
+/// What the log said of a lent controller's LE scan: the last scan it
+/// named, whether that scan is still on, and the reports and refused
+/// connections it counted.
+#[derive(Default)]
+struct LeLog {
+    scans: u64,
+    on: bool,
+    reports: (u64, u64),
+    refused: u64,
+}
+
+impl LeLog {
+    /// The lines for what changed in `lend`: each scan's start and stop
+    /// (all at first, then sparsely), the reports' counts each time they
+    /// doubled and at each stop logged, and refused LE connections, the
+    /// first and then at each power of two.
+    fn report(&mut self, lend: &UsbBluetoothLendCounters) {
+        use stela_boot_core::guest_bluetooth as lines;
+        if lend.le_scans > self.scans {
+            self.scans = lend.le_scans;
+            self.on = true;
+            if let Some(scan) = lend
+                .le_last_scan
+                .filter(|_| lines::logs_le_scan(self.scans))
+            {
+                output::arguments(format_args!(
+                    "{}",
+                    lines::le_scan_on_line(
+                        scan.parameters.active,
+                        scan.interval_us(),
+                        scan.window_us(),
+                        scan.duplicates_filtered,
+                        self.scans,
+                    )
+                ));
+            }
+        }
+        let reports = (lend.le_reports_forwarded, lend.le_reports_dropped);
+        let total = reports.0 + reports.1;
+        let mut said = total > 0 && total >= 2 * (self.reports.0 + self.reports.1);
+        if self.on && lend.le_scan.is_none() {
+            self.on = false;
+            if lines::logs_le_scan(self.scans) {
+                output::arguments(format_args!("{}", lines::le_scan_off_line(self.scans)));
+                said |= reports != self.reports;
+            }
+        }
+        if said {
+            self.reports = reports;
+            output::arguments(format_args!(
+                "{}",
+                lines::le_reports_line(reports.0, reports.1)
+            ));
+        }
+        if lend.le_connections_refused > self.refused {
+            self.refused = lend.le_connections_refused;
+            if self.refused.is_power_of_two() {
+                output::arguments(format_args!(
+                    "{}",
+                    lines::le_connection_refused_line(self.refused)
+                ));
+            }
+        }
+    }
 }
 
 /// The longest a USB controller's shutdown ([`UsbHci::shutdown`]) waits
@@ -258,6 +326,7 @@ impl HostBluetooth {
             fell_back: false,
             address_differs: false,
             restarts: 0,
+            le: LeLog::default(),
         })
     }
 
@@ -282,6 +351,7 @@ impl HostBluetooth {
             fell_back: false,
             address_differs: false,
             restarts: 0,
+            le: LeLog::default(),
         }
     }
 
@@ -404,6 +474,9 @@ impl HostBluetooth {
         if let Some(fallback) = fallback.filter(|_| !self.fell_back) {
             self.fell_back = true;
             output::arguments(format_args!("BLUETOOTH LEND FELL BACK {fallback}\n"));
+        }
+        if self.lent {
+            self.le.report(&lend);
         }
         if differs && !self.address_differs {
             self.address_differs = true;
