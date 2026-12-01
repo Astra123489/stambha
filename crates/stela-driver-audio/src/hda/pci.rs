@@ -324,9 +324,6 @@ impl core::fmt::Debug for Rejection {
 pub enum CapabilityRefusal {
     /// The Status register reads all ones: the function is gone.
     StatusUnreadable,
-    /// No capability list, where an identity control needs the PCIe
-    /// capability to own its register.
-    NoList,
     /// MSI-X Message Control at `offset` reads all ones.
     MsixUnreadable { offset: u16 },
     /// The PCIe capability at `offset` has no sized layout.
@@ -339,9 +336,10 @@ pub enum CapabilityRefusal {
     ControlOverlap { control: u16, offset: u16, id: u8 },
     /// Capability `id` appears again at `offset`.
     Duplicate { offset: u16, id: u8 },
-    /// The PCH snoop control needs the endpoint's PCIe capability ending
-    /// at Device Control; the PCIe capability found, if any.
-    PcieOwnerMissing { found: Option<u16> },
+    /// No PCIe capability owns the PCH snoop word at `control`, and
+    /// capability `id` at `offset`, whose body size is unknown, starts below
+    /// its end, so its body may cover it.
+    UnsizedBeforeControl { control: u16, offset: u16, id: u8 },
     /// Power management moved to `found` since preparation.
     PowerManagementMoved { found: Option<u16> },
 }
@@ -576,13 +574,15 @@ fn capabilities<C: ConfigSpace>(
     if status == u16::MAX {
         return refuse(CapabilityRefusal::StatusUnreadable);
     }
+    // Linux azx_init_pci (intel.c) writes the PCH snoop word at 0x78 on every
+    // AZX_SNOOP_TYPE_SCH identity without consulting the capability list.
+    // With no list, nothing can alias it.
     if status & regs::STATUS_CAP_LIST == 0 {
-        return if controls.contains(&PCH_SNOOP) {
-            refuse(CapabilityRefusal::NoList)
-        } else {
-            Ok(found)
-        };
+        return Ok(found);
     }
+    // A capability whose body size is unknown, listed below the end of the
+    // PCH snoop word: refused if no PCIe capability owns that word.
+    let mut unsized_below_snoop = None;
     // Capability bodies and controls are checked separately so the one owned
     // PCIe Device Control field is allowed without allowing body/body aliases.
     for entry in config.capabilities() {
@@ -612,6 +612,12 @@ fn capabilities<C: ConfigSpace>(
         };
         let start = usize::from(offset16);
         let end = start + usize::from(entry.bytes);
+        if entry.layout != Layout::Sized
+            && offset16 < SCH_HDA_DEVC + 2
+            && unsized_below_snoop.is_none()
+        {
+            unsized_below_snoop = Some((offset16, id));
+        }
         if reset_policy == ResetPolicy::IntelClockGate
             && ((start < usize::from(CGCTL + 4) && usize::from(CGCTL) < end)
                 // An unknown body's end cannot prove vendor-control ownership.
@@ -646,10 +652,20 @@ fn capabilities<C: ConfigSpace>(
             *slot = Some(offset16);
         }
     }
-    // PCH78 is Device Control, so require its known endpoint owner.
-    // Missing/unknown capabilities do not authorize writing an ambiguous body.
-    if controls.contains(&PCH_SNOOP) && found.pcie != Some(SCH_HDA_DEVC - 8) {
-        return refuse(CapabilityRefusal::PcieOwnerMissing { found: found.pcie });
+    // Linux writes PCH 0x78 whether or not a PCIe capability owns it: Intel's
+    // 00:1f.3 HD Audio (Skylake PCH onward) lists only PM and MSI. The walk
+    // above already refused every sized body over 0x78..0x7a. Without the
+    // PCIe owner, a body whose size is unknown and that starts below 0x7a
+    // could still cover the word, so that one alone is refused.
+    if controls.contains(&PCH_SNOOP)
+        && found.pcie != Some(SCH_HDA_DEVC - 8)
+        && let Some((offset, id)) = unsized_below_snoop
+    {
+        return refuse(CapabilityRefusal::UnsizedBeforeControl {
+            control: SCH_HDA_DEVC,
+            offset,
+            id,
+        });
     }
     Ok(found)
 }
