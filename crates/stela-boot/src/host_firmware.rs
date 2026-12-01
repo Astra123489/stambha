@@ -233,8 +233,7 @@ pub fn read(root: &mut Directory) -> Result<Resources> {
     let mut regions = alloc::vec::Vec::new();
     for image in parsed.iter().flat_map(|parsed| &parsed.images) {
         let path = format!("{}/{}", manifest::DIRECTORY, image.path);
-        let file =
-            open(root, &path)?.ok_or(refuse!(
+        let file = open(root, &path)?.ok_or(refuse!(
             "host firmware manifest names a file missing from this USB: on a computer with \
              internet, plug in this USB and run `stambha repair`"
         ))?;
