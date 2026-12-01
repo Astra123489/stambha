@@ -380,7 +380,7 @@ impl HostNetwork {
         // path out, so it is dropped in the loader's root.
         let mut next = 0;
         while next < links.devices.len() {
-            let link = RootLink::new(
+            let mut link = RootLink::new(
                 links.devices.remove(next),
                 links.root,
                 // The network joined first, whose name failures say.
@@ -389,6 +389,14 @@ impl HostNetwork {
             let driver = link.device.driver();
             let wireless = link.device.wireless();
             let location = String::from(link.device.location());
+            // The stack takes the station address once, when it is made: a
+            // Wi-Fi chip names its own only once its firmware runs.
+            if wireless && !station_address(&mut link, "NETWORK") {
+                failures.push(format!("{location}: no station address."));
+                links.devices.insert(next, link.into_device());
+                next += 1;
+                continue;
+            }
             let frames = Rc::clone(&link.frames);
             output::arguments(format_args!(
                 "NETWORK candidate driver={driver} adapter={location} mac={}\n",
@@ -1018,41 +1026,67 @@ pub(super) fn set_receive_core(apic: u64) {
 /// the devices' lock: the rest wait in the adapter's ring.
 const RECEIVE_BURST: usize = 256;
 
-/// How long a Wi-Fi chip chosen for the guest network may take to name its
-/// station address: Intel's reads it from its NVM once its firmware is
-/// alive (2 s at most), which polling its link drives.
+/// How long a Wi-Fi chip chosen for a network may take to name its station
+/// address: Intel's reads it from its NVM once its firmware is alive (2 s
+/// at most), which polling its link drives.
 const STATION_WAIT_MILLIS: u64 = 10_000;
 
-/// Whether `link` has a usable unicast station address for the guest's USB
-/// Ethernet adapter, a Wi-Fi chip's link being driven up to
-/// [`STATION_WAIT_MILLIS`] for one. On a laptop with no cable and a Wi-Fi
-/// network configured, 0.6.1 gave macOS an Intel AX200's all-zero address,
-/// read before its firmware ran, and stopped at "Setting up the Mac's
-/// hardware" ("the USB Ethernet address must be a unicast address").
-fn station_address(link: &mut RootLink) -> bool {
+/// How often the station-address wait asks the adapter for its diagnostic,
+/// whose bring-up phase ends the wait early once it failed.
+const STATION_DIAGNOSTIC_MILLIS: u64 = 100;
+
+/// Whether `link` has a usable unicast station address, a Wi-Fi chip's link
+/// being driven up to [`STATION_WAIT_MILLIS`] for one, and stopped early
+/// once its bring-up says it failed; `who` begins each line it logs
+/// ("NETWORK" or "GUEST NETWORK"). The wait is here, where a network takes
+/// the adapter, not in its driver's attach, so starting the PC's devices
+/// never waits on a Wi-Fi chip's firmware (rqffael, PR #48). On a laptop
+/// with no cable and a Wi-Fi network configured, 0.6.1 gave macOS an Intel
+/// AX200's all-zero address, read before its firmware ran, and stopped at
+/// "Setting up the Mac's hardware" ("the USB Ethernet address must be a
+/// unicast address"); the host network's stack takes the address once, when
+/// it is made, so it waits too.
+fn station_address(link: &mut RootLink, who: &str) -> bool {
     if link.mac().is_valid() {
         return true;
     }
     let start = output::now();
     if link.device.wireless() {
+        let mut asked = start;
         while output::millis_since(start) < STATION_WAIT_MILLIS {
             let _ = link.carrier_now();
             if link.mac().is_valid() {
                 output::arguments(format_args!(
-                    "GUEST NETWORK adapter {} named its station address after {} ms\n",
+                    "{who} adapter {} named its station address after {} ms\n",
                     link.device.location(),
                     output::millis_since(start)
                 ));
                 return true;
             }
+            if output::millis_since(asked) >= STATION_DIAGNOSTIC_MILLIS {
+                asked = output::now();
+                if link
+                    .diagnostic_now()
+                    .flatten()
+                    .is_some_and(|state| state.contains("phase=Failed"))
+                {
+                    break;
+                }
+            }
             core::hint::spin_loop();
         }
     }
     output::arguments(format_args!(
-        "GUEST NETWORK adapter {} has no usable station address after {} ms: not given to macOS\n",
+        "{who} adapter {} has no usable station address after {} ms: not used\n",
         link.device.location(),
         output::millis_since(start)
     ));
+    if let Some(state) = Link::diagnostic(link) {
+        output::arguments(format_args!(
+            "{who} adapter {} state: {state}\n",
+            link.device.location()
+        ));
+    }
     false
 }
 
@@ -1101,7 +1135,7 @@ impl GuestNetwork {
                 ));
             };
             let mut link = RootLink::new(links.devices.remove(index), links.root, ssid);
-            if station_address(&mut link) {
+            if station_address(&mut link, "GUEST NETWORK") {
                 break link;
             }
             links.devices.insert(index, link.into_device());
