@@ -226,7 +226,7 @@ fn failed_interrupt_reads_rejected() {
             assert_eq!(
                 result.as_ref().err().copied(),
                 Some(if after_preflight {
-                    AttachError::ConfigurationRejected
+                    Rejection::read(Site::InterruptUnreadable, offset + 2, u16::MAX)
                 } else if offset == 0x60 {
                     AttachError::PciCapability(crate::bus::pci::CapabilityError::FailedRead {
                         offset: 0x62,

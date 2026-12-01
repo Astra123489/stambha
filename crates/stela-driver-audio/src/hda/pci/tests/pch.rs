@@ -214,7 +214,12 @@ fn snoop_failure_stops_at_the_failed_control() {
         }
         assert_eq!(
             prepare_model(&mut function, &timer, bar).unwrap_err(),
-            AttachError::ConfigurationRejected
+            match variant {
+                0 => Rejection::read(Site::ControlUnreadable, SCH_HDA_DEVC, u16::MAX),
+                // DEVC 0x7a55 with No Snoop clear is 0x7255.
+                1 => Rejection::wrote(Site::ControlNotAccepted, SCH_HDA_DEVC, 0x7255u16, 0x7a55),
+                _ => Rejection::wrote(Site::ControlNotAccepted, SCH_HDA_DEVC, 0x7255u16, u16::MAX),
+            }
         );
         let config = function.config();
         assert_eq!(

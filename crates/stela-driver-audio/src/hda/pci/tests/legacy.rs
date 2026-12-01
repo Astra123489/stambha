@@ -237,7 +237,7 @@ fn final_enable_failure_keeps_the_published_prefix_without_cleanup() {
     function.config().fail_after_enable = true;
     assert_eq!(
         prepare_model(&mut function, &timer, bar).unwrap_err(),
-        AttachError::ConfigurationRejected
+        Rejection::wrote(Site::CommandNotAccepted, regs::COMMAND, 0x0406u16, u16::MAX)
     );
     let config = function.config();
     assert!(
@@ -280,7 +280,7 @@ fn rejected_decode_stops_preparation() {
     function.config().reject_command = true;
     assert_eq!(
         prepare_model(&mut function, &timer, bar).unwrap_err(),
-        AttachError::ConfigurationRejected
+        Rejection::wrote(Site::DecodeNotCleared, regs::COMMAND, 0x0400u16, 0x0406)
     );
     assert!(
         function
@@ -309,10 +309,11 @@ fn rejected_controls_disable_mastering() {
         let result = prepare_model(&mut function, &timer, bar).unwrap_err();
         assert_eq!(
             result,
-            if failure == 0 {
-                AttachError::PowerTransition
-            } else {
-                AttachError::ConfigurationRejected
+            match failure {
+                0 => AttachError::PowerTransition,
+                // TCSEL keeps 0xf7 where 0xf0 was written.
+                1 => Rejection::wrote(Site::ControlNotAccepted, TCSEL, 0xf0u8, 0xf7),
+                _ => Rejection::wrote(Site::CommandNotAccepted, regs::COMMAND, 0x0406u16, 0x0400),
             }
         );
         assert_eq!(

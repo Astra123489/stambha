@@ -116,12 +116,18 @@ impl Control {
             } => {
                 let previous = config.read8(offset)?;
                 if previous == u8::MAX {
-                    return Err(AttachError::ConfigurationRejected);
+                    return Err(Rejection::read(Site::ControlUnreadable, offset, previous));
                 }
                 let next = previous & !mask | value;
                 config.write8(offset, next)?;
-                if config.read8(offset)? != next {
-                    return Err(AttachError::ConfigurationRejected);
+                let observed = config.read8(offset)?;
+                if observed != next {
+                    return Err(Rejection::wrote(
+                        Site::ControlNotAccepted,
+                        offset,
+                        next,
+                        observed,
+                    ));
                 }
             }
             Self::Word {
@@ -131,7 +137,7 @@ impl Control {
             } => {
                 let previous = config.read16(offset)?;
                 if previous == u16::MAX {
-                    return Err(AttachError::ConfigurationRejected);
+                    return Err(Rejection::read(Site::ControlUnreadable, offset, previous));
                 }
                 let next = previous & !mask | value;
                 if next == previous {
@@ -140,7 +146,12 @@ impl Control {
                 config.write16(offset, next)?;
                 let observed = config.read16(offset)?;
                 if observed == u16::MAX || observed != next {
-                    return Err(AttachError::ConfigurationRejected);
+                    return Err(Rejection::wrote(
+                        Site::ControlNotAccepted,
+                        offset,
+                        next,
+                        observed,
+                    ));
                 }
             }
         }
@@ -230,11 +241,81 @@ pub enum AttachError {
     InvalidCapabilities(CapabilityRefusal),
     MappedPreflightRequired,
     PowerNotReady,
-    ActiveDma { offset: usize },
+    ActiveDma {
+        offset: usize,
+    },
     MmioPreflight(crate::Error),
     UnsupportedPowerManagement,
     PowerTransition,
-    ConfigurationRejected,
+    /// A configuration register refused a step; which one, and what it held.
+    ConfigurationRejected(Rejection),
+}
+
+/// The configuration step a function refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Site {
+    /// A BAR read all ones before decode was changed.
+    BarUnreadable,
+    /// The Command register read all ones.
+    CommandUnreadable,
+    /// Clearing Memory and Bus Master decode did not stick.
+    DecodeNotCleared,
+    /// The Intel clock-gating register read all ones.
+    ClockGateUnreadable,
+    /// An identity snoop/TCSEL control read all ones before its write.
+    ControlUnreadable,
+    /// An identity snoop/TCSEL control read back other than written.
+    ControlNotAccepted,
+    /// MSI or MSI-X Message Control read all ones.
+    InterruptUnreadable,
+    /// MSI or MSI-X enable did not clear.
+    InterruptNotDisabled,
+    /// The final Memory/Bus Master/INTx-disable Command did not stick.
+    CommandNotAccepted,
+    /// Bus mastering was asked of a function whose Command lacks Memory
+    /// decode or INTx disable.
+    BusMasterPrecondition,
+    /// The Bus Master change did not read back as written.
+    BusMasterNotAccepted,
+}
+
+/// A refused configuration step with the register offset, the value written
+/// (when the step wrote one) and the value read, printed in hex.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Rejection {
+    pub site: Site,
+    pub offset: u16,
+    pub wrote: Option<u32>,
+    pub read: u32,
+}
+
+impl Rejection {
+    pub(crate) fn read(site: Site, offset: u16, read: impl Into<u32>) -> AttachError {
+        AttachError::ConfigurationRejected(Self {
+            site,
+            offset,
+            wrote: None,
+            read: read.into(),
+        })
+    }
+    pub(crate) fn wrote<V: Into<u32>>(site: Site, offset: u16, wrote: V, read: V) -> AttachError {
+        AttachError::ConfigurationRejected(Self {
+            site,
+            offset,
+            wrote: Some(wrote.into()),
+            read: read.into(),
+        })
+    }
+}
+
+impl core::fmt::Debug for Rejection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:?} at {:#04x}", self.site, self.offset)?;
+        if let Some(wrote) = self.wrote {
+            write!(f, " wrote {wrote:#x}")?;
+        }
+        write!(f, " read {:#x}", self.read)
+    }
 }
 
 /// Which capability check refused the function, with the offsets and IDs
@@ -712,7 +793,7 @@ unsafe fn prepare_mapped<'a, C: ConfigSpace, R: Registers>(
         }
     }
     if selected.reset_policy == ResetPolicy::IntelClockGate && config.read32(CGCTL)? == u32::MAX {
-        return Err(AttachError::ConfigurationRejected);
+        return Err(Rejection::read(Site::ClockGateUnreadable, CGCTL, u32::MAX));
     }
     let (major, minor) = (registers.read8(VMAJ), registers.read8(VMIN));
     if major != 1 || minor != 0 {
@@ -889,18 +970,32 @@ unsafe fn prepare_inner<C: ConfigSpace>(
     for (index, bar) in bars.iter_mut().enumerate() {
         *bar = config.read32(regs::BASE_ADDRESS_0 + index as u16 * 4)?;
     }
-    if bars.contains(&u32::MAX) {
-        return Err(AttachError::ConfigurationRejected);
+    if let Some(index) = bars.iter().position(|bar| *bar == u32::MAX) {
+        return Err(Rejection::read(
+            Site::BarUnreadable,
+            regs::BASE_ADDRESS_0 + index as u16 * 4,
+            u32::MAX,
+        ));
     }
     let command = config.read16(regs::COMMAND)?;
     if command == u16::MAX {
-        return Err(AttachError::ConfigurationRejected);
+        return Err(Rejection::read(
+            Site::CommandUnreadable,
+            regs::COMMAND,
+            command,
+        ));
     }
     let command = command & !(regs::COMMAND_MEMORY | regs::COMMAND_MASTER);
     config.write16(regs::COMMAND, command | regs::COMMAND_INTX_DISABLE)?;
     let result = (|| {
-        if config.read16(regs::COMMAND)? & (regs::COMMAND_MEMORY | regs::COMMAND_MASTER) != 0 {
-            return Err(AttachError::ConfigurationRejected);
+        let cleared = config.read16(regs::COMMAND)?;
+        if cleared & (regs::COMMAND_MEMORY | regs::COMMAND_MASTER) != 0 {
+            return Err(Rejection::wrote(
+                Site::DecodeNotCleared,
+                regs::COMMAND,
+                command | regs::COMMAND_INTX_DISABLE,
+                cleared,
+            ));
         }
         if let Some((offset, _, value)) = pmcsr {
             let state = value & PM_STATE;
@@ -936,11 +1031,21 @@ unsafe fn prepare_inner<C: ConfigSpace>(
             if let Some(offset) = offset {
                 let previous = config.read16(offset + 2)?;
                 if previous == u16::MAX {
-                    return Err(AttachError::ConfigurationRejected);
+                    return Err(Rejection::read(
+                        Site::InterruptUnreadable,
+                        offset + 2,
+                        previous,
+                    ));
                 }
                 config.write16(offset + 2, previous & !enable)?;
-                if config.read16(offset + 2)? & enable != 0 {
-                    return Err(AttachError::ConfigurationRejected);
+                let observed = config.read16(offset + 2)?;
+                if observed & enable != 0 {
+                    return Err(Rejection::wrote(
+                        Site::InterruptNotDisabled,
+                        offset + 2,
+                        previous & !enable,
+                        observed,
+                    ));
                 }
             }
         }
@@ -959,7 +1064,12 @@ unsafe fn prepare_inner<C: ConfigSpace>(
                 != enabled
                     & (regs::COMMAND_MEMORY | regs::COMMAND_MASTER | regs::COMMAND_INTX_DISABLE)
         {
-            return Err(AttachError::ConfigurationRejected);
+            return Err(Rejection::wrote(
+                Site::CommandNotAccepted,
+                regs::COMMAND,
+                enabled,
+                readback,
+            ));
         }
         Ok(Prepared {
             identity: selected,

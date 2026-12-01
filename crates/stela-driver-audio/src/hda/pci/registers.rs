@@ -6,7 +6,7 @@
 //!                     PeiSen Hou <pshou@realtek.com.tw>
 use super::{
     AttachError, CGCTL, CGCTL_MISCBDCGE, CLASS, Config, Identity, MmioRegisters, Prepared,
-    Registers, ResetPolicy, bar_matches,
+    Registers, Rejection, ResetPolicy, Site, bar_matches,
 };
 use crate::bus::pci::regs;
 use crate::{
@@ -193,11 +193,17 @@ impl<R, C: ConfigSpace, F: DerefMut<Target = Function<C>>> PciRegisters<R, F> {
         }
         let config = self.function.config();
         let old = config.read16(regs::COMMAND)?;
-        if old == u16::MAX
-            || old & (regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE)
-                != regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE
+        if old == u16::MAX {
+            return Err(Rejection::read(Site::CommandUnreadable, regs::COMMAND, old));
+        }
+        if old & (regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE)
+            != regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE
         {
-            return Err(AttachError::ConfigurationRejected);
+            return Err(Rejection::read(
+                Site::BusMasterPrecondition,
+                regs::COMMAND,
+                old,
+            ));
         }
         let wanted = if enabled {
             old | regs::COMMAND_MASTER
@@ -205,8 +211,14 @@ impl<R, C: ConfigSpace, F: DerefMut<Target = Function<C>>> PciRegisters<R, F> {
             old & !regs::COMMAND_MASTER
         };
         config.write16(regs::COMMAND, wanted)?;
-        if config.read16(regs::COMMAND)? != wanted {
-            return Err(AttachError::ConfigurationRejected);
+        let observed = config.read16(regs::COMMAND)?;
+        if observed != wanted {
+            return Err(Rejection::wrote(
+                Site::BusMasterNotAccepted,
+                regs::COMMAND,
+                wanted,
+                observed,
+            ));
         }
         Ok(())
     }
