@@ -1544,7 +1544,8 @@ fn select_mediatek_bluetooth(request: &Request) -> Option<&'static Recipe> {
 /// The Realtek USB Bluetooth driver's request
 /// (`stela_drivers::usb::bluetooth::realtek::Identity`): its USB label, and
 /// a revision label whose stock-ROM readings name the chip. Only the
-/// RTL8852CU's (hci 0x0c/0x000c, lmp_subver 0x8852, key 0) are pinned:
+/// RTL8852CU's (hci 0x0c/0x000c, lmp_subver 0x8852, key 0, any register
+/// subversion but 0x8822) are pinned:
 /// `_v2.bin` under the EPATCH v2 driver, `.bin` under the v1 driver, and
 /// under either its config, which binds the file WHENCE links it to. The
 /// driver selects the ROM's patch from the file itself.
@@ -1570,10 +1571,17 @@ fn select_realtek_bluetooth(request: &Request) -> Option<&'static Recipe> {
     let key = security
         .strip_prefix("security-00-")
         .filter(|second| hex_field(second, 2));
+    // btrtl acts on the RTL_CHIP_SUBVER register only when it reads 0x8822
+    // (btrtl.c:1089-1108), when a revision follows it; Read Local Version
+    // names the chip. An RTL8852CE combo reads 0xbeef there.
+    let register = register
+        .strip_prefix("register-")
+        .and_then(|register| register.strip_suffix("-none"))
+        .filter(|subversion| hex_field(subversion, 4) && *subversion != "8822");
     if label != container
         || hci != "hci-0c-000c"
         || manufacturer != "manufacturer-005d"
-        || register != "register-8852-none"
+        || register.is_none()
         || lmp.is_none()
         || rom.is_none()
         || key.is_none()
