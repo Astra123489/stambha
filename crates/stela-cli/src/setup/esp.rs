@@ -160,7 +160,7 @@ pub(super) fn install(
     else {
         bail!("not an install");
     };
-    let target = target(environment.host, esp)?;
+    let target = target(environment.host, &volume_path(esp))?;
     let loader = loader(environment, image.as_deref())?;
     let settings = settings(environment.host, from.as_deref(), options.as_deref())?;
     // The write is atomic: the new loader is written beside the one it
@@ -270,7 +270,7 @@ pub(super) fn remove(
     let super::Action::EspRemove { boot_entry } = action else {
         bail!("not a removal");
     };
-    let target = target(environment.host, esp)?;
+    let target = target(environment.host, &volume_path(esp))?;
     let path = target.root.join(RECORD);
     let record: Record = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -388,6 +388,17 @@ fn fits(free: u64, loader: u64) -> bool {
     free >= loader + (4 << 20)
 }
 
+/// A volume a user typed, with a bare drive letter given its root. `E:` alone
+/// names the volume only through that drive's current directory, which need
+/// not exist, so `E:` is not a directory where `E:\` is.
+fn volume_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.len() == 2 && text.ends_with(':') {
+        true => PathBuf::from(format!("{text}\\")),
+        false => path.to_owned(),
+    }
+}
+
 /// How a partition's type reads in a message: a plain name for the types a
 /// PC's disks hold, else the host's own word for it, which Windows gives as
 /// the type's GUID.
@@ -464,7 +475,7 @@ fn settings(
     let mut files: Vec<(&'static str, Vec<u8>)> = Vec::new();
     match (from, options) {
         (Some(from), _) => {
-            let source = super::locate_esp(host, from)?;
+            let source = super::locate_esp(host, &volume_path(from))?;
             let read = |name: &str| -> Result<Vec<u8>> {
                 let path = source.join(name);
                 std::fs::read(&path)
@@ -522,6 +533,19 @@ fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bare drive letter is given its root, which is what `is_dir` and the
+    /// volume lookup need; every other path is left as typed.
+    #[test]
+    fn a_bare_drive_letter_is_given_its_root() {
+        assert_eq!(volume_path(Path::new("E:")), PathBuf::from("E:\\"));
+        assert_eq!(volume_path(Path::new("E:\\")), PathBuf::from("E:\\"));
+        assert_eq!(volume_path(Path::new("E:\\EFI")), PathBuf::from("E:\\EFI"));
+        assert_eq!(
+            volume_path(Path::new("/Volumes/STELA")),
+            PathBuf::from("/Volumes/STELA")
+        );
+    }
 
     /// A drive letter, its trailing separator and its case name one volume;
     /// two different letters do not.
