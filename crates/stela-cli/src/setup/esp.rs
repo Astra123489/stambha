@@ -163,18 +163,17 @@ pub(super) fn install(
     let target = target(environment.host, esp)?;
     let loader = loader(environment, image.as_deref())?;
     let settings = settings(environment.host, from.as_deref(), options.as_deref())?;
-    // Room for the loader: the partition's free space, plus what the loader
-    // already there frees when it is replaced, as `efi::boot_log_bytes`
-    // counts an update's room too.
-    let installed = std::fs::metadata(target.root.join(LOADER)).map_or(0, |file| file.len());
+    // The write is atomic: the new loader is written beside the one it
+    // replaces, so the peak use is both at once and the old loader's bytes
+    // are not room. `free` must hold the new loader with the margin an
+    // update needs for its own copy.
     ensure!(
-        fits(target.free, installed, loader.len() as u64),
-        "{} has {} free, and replacing its {}-byte loader frees that much more; this loader \
-         needs {} with the margin an update needs. Free space on the partition, or install a \
-         smaller --image.",
+        fits(target.free, loader.len() as u64),
+        "{} has {} free, and this loader needs {}: it is written beside the loader it replaces, \
+         so the old one's space is not free until the swap. Delete \\EFI\\stela\\boot.log to \
+         free the boot log's room, or install a smaller --image.",
         target.root.display(),
         host::bytes_text(target.free),
-        host::bytes_text(installed),
         host::bytes_text(loader.len() as u64 + (4 << 20))
     );
     if dry_run {
@@ -362,11 +361,14 @@ fn target(host: &dyn Host, path: &Path) -> Result<Target> {
     })
 }
 
-/// Whether a `loader`-byte loader fits on a partition with `free` bytes free
-/// and an `installed`-byte loader it replaces, with the margin an update
-/// needs for its own copy of the loader.
-fn fits(free: u64, installed: u64, loader: u64) -> bool {
-    free.saturating_add(installed) >= loader + (4 << 20)
+/// Whether a `loader`-byte loader fits on a partition with `free` bytes free,
+/// with the margin an update needs for its own copy of the loader. The
+/// loader it replaces is written beside it before the swap
+/// ([`efi::write_atomic`]), so that loader's bytes are not counted: a
+/// 196 MB EFI partition holding a 52.7 MB loader and 79 MB free cannot take
+/// an 88.9 MB one, and can once the 32 MB boot log goes.
+fn fits(free: u64, loader: u64) -> bool {
+    free >= loader + (4 << 20)
 }
 
 /// How a partition's type reads in a message: a plain name for the types a
@@ -569,16 +571,16 @@ mod tests {
         assert_eq!(type_text(""), "an unnamed type");
     }
 
-    /// The loader being replaced makes the room for the new one: the ESP
-    /// that holds a 52.7 MB loader with 79 MB free takes an 88.9 MB one,
-    /// and does not take it with no old loader to replace.
+    /// The loader is written beside the one it replaces, so that one's bytes
+    /// are not room: an ESP with 79 MB free refuses an 88.9 MB loader and
+    /// takes it once the 32 MB boot log frees that much.
     #[test]
-    fn a_loader_fits_when_the_one_it_replaces_makes_the_room() {
-        assert!(fits(79 << 20, 52_719_104, 88_921_600));
-        assert!(!fits(79 << 20, 0, 88_921_600));
-        // A loader as large as the partition's free space, with no margin
-        // left for the next update's copy, does not fit.
-        assert!(!fits(88_921_600, 0, 88_921_600));
+    fn a_loader_needs_its_own_room_beside_the_one_it_replaces() {
+        assert!(!fits(79 << 20, 88_921_600));
+        assert!(fits(111 << 20, 88_921_600));
+        // Exactly the loader with no margin for the next update's copy does
+        // not fit.
+        assert!(!fits(88_921_600, 88_921_600));
     }
 
     /// No host is asked for anything by these.
