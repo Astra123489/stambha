@@ -164,6 +164,7 @@ impl ParseState<'_> {
             }
             "--cpu-balanced" => options.cpu_balanced = true,
             "--panel-backlight" => options.panel_backlight = true,
+            "--intel-wifi-wide" => options.intel_wifi_wide = true,
             MAINTENANCE_WRITE => options.maintenance_write = true,
             SINGLE_USER => options.single_user = true,
             SCANOUT_MIRROR => options.scanout_mirror = true,

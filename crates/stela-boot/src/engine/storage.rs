@@ -1223,6 +1223,19 @@ impl stela_drivers::probe::Observer for Observer {
             device_starts::Decision::Start => {}
         }
         output::arguments(format_args!("{}\n", function.line(device_starts::START)));
+        // What `--intel-wifi-wide` does to an Intel Wi-Fi function, so a
+        // tester's log shows the option reached it.
+        if identity.vendor == 0x8086
+            && let Some(note) = stela_drivers::net::wifi::intel::identity::wide_note(
+                identity.device,
+                stela_drivers::net::wifi::intel::identity::wide(),
+            )
+        {
+            output::arguments(format_args!(
+                "WIFI intel {:04x}:{:04x} wide bring-up (--intel-wifi-wide): {note}\n",
+                identity.vendor, identity.device
+            ));
+        }
         self.store();
         stela_drivers::probe::Start::Run
     }

@@ -141,6 +141,12 @@ fn forks() -> [Fork; 18] {
             duplicate: None,
         },
         Fork {
+            valid: &["--intel-wifi-wide"],
+            set: |o, _| o.intel_wifi_wide = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
             valid: &["--tlbi-keep on", "--tlbi-keep off"],
             set: |o, t| o.tlbi_keep = Some(on(t)),
             bad: &[

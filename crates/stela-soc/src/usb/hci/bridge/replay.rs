@@ -5,7 +5,7 @@
 //! runs to list nearby devices.
 use super::{
     Cause,
-    chip::{self, Chip, Responder},
+    chip::{self, Advertiser, Chip, Responder},
     link::{Link, Packet},
     policy,
 };
@@ -32,6 +32,14 @@ const TURN: u64 = FREQUENCY_HZ / 1000;
 const BRING_UP: &str = include_str!("fixtures/26B123-bring-up.hci");
 /// The general inquiry access code, for 2.56 s.
 const INQUIRY: [u8; 8] = [0x01, 0x04, 5, 0x33, 0x8b, 0x9e, 2, 0];
+/// bluetoothd's first LE scan, as the start-up fixture has it: the main
+/// core's parameters (passive, 300 ms every 30 ms), and the start of the
+/// main core with the duplicate filter; then the stop of both cores.
+const MAIN_CORE: [u8; 15] = [
+    0x37, 0xfe, 12, 0, 0, 1, 2, 1, 0, 0xe0, 0x01, 0x30, 0x00, 0x1e, 0x00,
+];
+const SCAN_START: [u8; 12] = [0x29, 0xfe, 9, 3, 2, 0, 0, 1, 0, 0, 0, 0];
+const SCAN_STOP: [u8; 12] = [0x29, 0xfe, 9, 0, 2, 0, 0, 3, 0, 0, 0, 0];
 
 /// The commands the guest sent in a capture.
 fn commands(text: &str) -> Vec<Vec<u8>> {
@@ -210,23 +218,31 @@ fn macoss_start_up_through_a_lent_controller_completes_as_apples_module() {
         assert_eq!(summary(answer), (code, status, returns, 1), "{op:#06x}");
         let forwarded = policy::forward(command).is_some();
         assert!(!forwarded || !policy::vendor(op));
+        // The scan's start is the controller's parameters and enable, its
+        // stop the controller's disable.
+        let scan = match (op, command.get(3)) {
+            (0xfe29, Some(flags)) if flags & 1 == 1 => 2,
+            (0xfe29, Some(_)) => 1,
+            _ => 0,
+        };
         assert_eq!(
             rig.chip.received.len(),
-            sent + usize::from(forwarded),
+            sent + usize::from(forwarded) + scan,
             "{op:#06x}"
         );
-        if !forwarded {
+        if !forwarded && scan == 0 {
             local += 1;
         }
         if [0x1001, 0xfc79].contains(&op) {
             assert_eq!(answer, &expected[0], "the module's identity");
         }
     }
-    assert_eq!((local, rig.chip.received.len()), (28, 18));
+    assert_eq!((local, rig.chip.received.len()), (26, 21));
     assert!(rig.chip.opcodes().iter().all(|&op| !policy::vendor(op)));
     assert_eq!(rig.hci.fallback(), None);
     let counters = rig.hci.bridge_counters().unwrap();
-    assert_eq!((counters.forwarded, counters.dropped), (18, 2));
+    assert_eq!((counters.forwarded, counters.dropped), (21, 2));
+    assert_eq!((counters.le_scans, counters.le_scan), (1, None));
     // The capture holds both sides, and reads back as it was written.
     let captured = rig.hci.take_captured();
     for direction in [Direction::ToChip, Direction::FromChip] {
@@ -421,7 +437,173 @@ fn bluetoothd_restarting_its_start_up_twice_falls_back_to_the_model() {
     );
     assert_eq!(
         rig.chip.received.len(),
-        2 * 18,
+        2 * 21,
         "the second restart is the model's"
     );
+}
+
+/// The LE advertisers of the replays' air.
+fn advertisers() -> Vec<Advertiser> {
+    vec![
+        Advertiser::new(1, "Mouse"),
+        Advertiser::new(2, "Keyboard"),
+        Advertiser::new(3, "Earbuds"),
+    ]
+}
+
+/// bluetoothd's LE scan, after its start-up: the controller runs the main
+/// core's scan with the standard commands, each advertiser in range reaches
+/// macOS once, as an LE Advertising Report, and nothing after the stop.
+#[test]
+fn macoss_le_scan_runs_on_the_controller_and_each_advertiser_reaches_macos() {
+    let air = advertisers();
+    let mut chip = Chip::new();
+    chip.advertisers = air.clone();
+    let mut rig = Rig::started(chip);
+    let sent = rig.chip.received.len();
+    rig.command(&MAIN_CORE);
+    let mut events = rig.command(&SCAN_START);
+    assert_eq!(
+        events[0],
+        [0x0e, 4, 1, 0x29, 0xfe, 0],
+        "the module's answer"
+    );
+    assert_eq!(
+        rig.chip.received[sent..],
+        [
+            packet(0x200b, &[0, 0xe0, 0x01, 0x30, 0x00, 0, 0]),
+            packet(0x200c, &[1, 1]),
+        ]
+    );
+    events.extend(rig.run(100));
+    let expected: Vec<_> = air.iter().map(|a| a.report(false)).collect();
+    assert_eq!(events[1..], expected);
+    // The name the mouse advertises.
+    assert_eq!(&events[1][16..23], b"\x06\x09Mouse");
+    rig.command(&SCAN_STOP);
+    assert_eq!(rig.chip.received.last(), Some(&packet(0x200c, &[0, 0])));
+    assert_eq!(rig.chip.scanning, None);
+    assert!(rig.run(100).is_empty());
+    let counters = rig.hci.bridge_counters().unwrap();
+    assert_eq!(
+        (counters.le_reports_forwarded, counters.le_reports_dropped),
+        (3, 0)
+    );
+    assert_eq!((counters.le_scans, counters.le_scan), (2, None));
+    assert_eq!(rig.hci.fallback(), None);
+}
+
+/// An active scan without the duplicate filter, on a controller that sends
+/// LE Extended Advertising Reports: each advertiser and its scan response
+/// reach macOS as legacy LE Advertising Reports, twice, as the controller
+/// heard them.
+#[test]
+fn extended_reports_reach_macos_as_legacy_ones_and_duplicates_pass_unfiltered() {
+    let air = advertisers();
+    let mut chip = Chip::new();
+    chip.advertisers = air.clone();
+    chip.extended_reports = true;
+    let mut rig = Rig::started(chip);
+    // The main core, active.
+    let mut active = MAIN_CORE;
+    active[8] = 1;
+    rig.command(&active);
+    // Started without the duplicate filter.
+    let mut start = SCAN_START;
+    start[3] = 1;
+    let mut events = rig.command(&start);
+    assert_eq!(rig.chip.scanning, Some((true, false)));
+    events.extend(rig.run(200));
+    let round: Vec<_> = air
+        .iter()
+        .flat_map(|a| [a.report(false), a.report(true)])
+        .collect();
+    assert_eq!(events[1..], [round.clone(), round].concat());
+    assert!(events[1..].iter().all(|e| e[2] == 0x02), "legacy reports");
+    let counters = rig.hci.bridge_counters().unwrap();
+    assert_eq!(counters.le_reports_forwarded, 12);
+    assert_eq!(rig.hci.counters().overflowed, 0);
+}
+
+/// The fallback at each step of a scan change: whichever of the
+/// controller's scan commands it leaves unanswered, refuses or fails at,
+/// bluetoothd gets the module's answer to its command, and the controller
+/// is sent nothing more.
+#[test]
+fn the_bridge_falls_back_at_any_scan_step_with_the_modules_answer() {
+    // The start's parameters and enable, and the stop's disable.
+    for (op, nth) in [(0x200b, 2), (0x200c, 3), (0x200c, 4)] {
+        for cause in [
+            Cause::Timeout,
+            Cause::ScanRefused {
+                step: op,
+                status: 0x1f,
+            },
+            Cause::HostFailed,
+        ] {
+            let mut chip = Chip::new();
+            chip.advertisers = advertisers();
+            match cause {
+                Cause::Timeout => chip.stall = Some((op, nth)),
+                Cause::ScanRefused { status, .. } => chip.refuse = Some((op, nth, status)),
+                _ => chip.fail = Some((op, nth)),
+            }
+            let mut rig = Rig::started(chip);
+            rig.command(&MAIN_CORE);
+            let start = rig.command(&SCAN_START);
+            assert_eq!(start[0], [0x0e, 4, 1, 0x29, 0xfe, 0], "{op:#06x} {cause:?}");
+            let stop = rig.command(&SCAN_STOP);
+            let answer = stop.iter().find(|e| answers(e, 0xfe29)).unwrap();
+            assert_eq!(answer, &[0x0e, 4, 1, 0x29, 0xfe, 0], "{op:#06x} {cause:?}");
+            let fallback = rig.hci.fallback().expect("fell back");
+            assert_eq!(
+                (fallback.opcode, fallback.cause),
+                (Some(0xfe29), cause),
+                "{op:#06x} {nth}"
+            );
+            let sent = rig.chip.received.len();
+            rig.command(&SCAN_START);
+            rig.command(&INQUIRY);
+            assert_eq!(rig.chip.received.len(), sent, "nothing more");
+        }
+    }
+}
+
+/// The default boot, without `--bluetooth-lend`: the model alone answers
+/// bluetoothd's start-up and its scans, nothing is queued for a host
+/// controller, and an LE connection initiates until cancelled, as before
+/// milestone 2.
+#[test]
+fn without_a_lent_controller_the_model_alone_answers_as_before() {
+    let mut hci = Hci::modeled(ADDRESS);
+    transfer(&mut hci, setup(0, SET_ADDRESS, 1, 0, 0), &[]).unwrap();
+    transfer(&mut hci, setup(0, SET_CONFIGURATION, 1, 0, 0), &[]).unwrap();
+    let mut chip = Chip::new();
+    chip.advertisers = advertisers();
+    let mut rig = Rig {
+        hci,
+        link: Link::default(),
+        chip,
+        now: 0,
+        failed: false,
+    };
+    let mut model = Model::new(ADDRESS);
+    let mut script = commands(BRING_UP);
+    script.extend([MAIN_CORE.to_vec(), SCAN_START.to_vec()]);
+    for command in &script {
+        let events = rig.command(command);
+        let answer = events.iter().find(|e| answers(e, opcode(command))).unwrap();
+        assert_eq!(answer, &model.command(command, 0)[0]);
+    }
+    assert!(rig.run(100).is_empty(), "no radio");
+    let create = packet(
+        0x200d,
+        &[
+            0x60, 0, 0x30, 0, 0, 0, 1, 2, 3, 4, 5, 6, 0, 0x18, 0, 0x28, 0, 0, 0, 0xf4, 1, 0, 0, 0,
+            0,
+        ],
+    );
+    assert_eq!(rig.command(&create), [vec![0x0f, 4, 0, 1, 0x0d, 0x20]]);
+    assert!(rig.chip.received.is_empty(), "no host controller");
+    assert_eq!(rig.hci.bridge_counters(), None);
 }

@@ -89,6 +89,7 @@ pub mod intel_guc;
 pub mod interrupt_image;
 pub mod ioapic;
 pub mod irq_context;
+pub mod keyboard_leds;
 pub mod laptop;
 pub mod lid_panel;
 pub mod linux_pump;

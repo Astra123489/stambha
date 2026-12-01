@@ -374,6 +374,12 @@ fn start(handoff: u64) -> Started {
     if options.panel_backlight {
         stela_boot_core::panel_backlight::NATIVE.store(true, core::sync::atomic::Ordering::Relaxed);
     }
+    // PR #48's Intel bring-up reaches every CNVi Wi-Fi function, not the
+    // 51f1 alone, only when asked; no device has started yet.
+    if options.intel_wifi_wide {
+        stela_drivers::net::wifi::intel::identity::WIDE
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     // A profile names the code holding the heap's blocks past the size
     // classes, not only its largest.
     if options.profile {

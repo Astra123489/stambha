@@ -439,6 +439,15 @@ impl Adapter {
         }
     }
 
+    /// Whether the adapter's state line ([`Link::diagnostic`]) is logged
+    /// while its link is up and traffic flows, once a minute and at each
+    /// link loss, not only while it is silent: an Intel PCH MAC (I219),
+    /// which a 0.6.2 tester ran with its link up and lossy, slow traffic,
+    /// so its line never printed.
+    pub fn states_while_up(&self) -> bool {
+        matches!(self, Self::Pch(_))
+    }
+
     /// Whether the adapter is a Wi-Fi radio rather than a wired port.
     pub fn wireless(&self) -> bool {
         match self {
@@ -1696,7 +1705,7 @@ unsafe fn intel_wifi(
                 companion,
                 firmware,
                 observations,
-                net::wifi::intel::identity::cnvi_bring_up(device),
+                net::wifi::intel::identity::bring_up(device, net::wifi::intel::identity::wide()),
             )
         };
         let inputs = net::wifi::intel::link::Inputs {

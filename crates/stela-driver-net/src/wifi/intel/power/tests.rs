@@ -628,3 +628,58 @@ fn integrated_cnvi_allows_write_ignored_apm_link_workaround_bits() {
         );
     }
 }
+
+/// leccionder's AX201 (8086:43f0) stopped at `Power(Rejected { register:
+/// 256, mask: 8388608 })`: its CNVi leaves the APM bits unlatched. It still
+/// does without `--intel-wifi-wide`; with it, the bits are set unread as
+/// on the 51f1, while the discrete AX210 keeps reading them back.
+#[test]
+fn intel_wifi_wide_sets_a_cnvis_apm_bits_unread() {
+    let unlatched = BTreeMap::from([
+        (CHICKEN, 0x0080_0000),
+        (HPET, 0xffff_0000),
+        (HW_IF, 0x0008_0000),
+        (GIO, 2),
+    ]);
+    let ax201 = |wide: bool| {
+        let mut model = Model::new(Family::Ax200);
+        model.registers.insert(HW_REV, 0x332);
+        model.write_ignored_masks = unlatched.clone();
+        let profile = Profile::select(Observed {
+            device: 0x43f0,
+            hardware_revision: 0x332,
+            subsystem_device: 0x74,
+            ..profile(Family::Ax200).observed()
+        })
+        .unwrap()
+        .with_wide_bring_up(wide);
+        Power::new(model, profile).wake(ManagementSession::NotConnected)
+    };
+    assert_eq!(
+        ax201(false),
+        Err(Error::Rejected {
+            register: 256,
+            mask: 8388608
+        })
+    );
+    assert_eq!(
+        ax201(true),
+        Ok(Awake {
+            family: Family::Ax200,
+            rf_killed: false
+        })
+    );
+    for wide in [false, true] {
+        let mut model = Model::new(Family::Ax210);
+        model.write_ignored_masks = unlatched.clone();
+        let ax210 = profile(Family::Ax210).with_wide_bring_up(wide);
+        assert!(!ax210.cnvi_bring_up());
+        assert_eq!(
+            Power::new(model, ax210).wake(ManagementSession::NotConnected),
+            Err(Error::Rejected {
+                register: CHICKEN,
+                mask: 0x0080_0000
+            })
+        );
+    }
+}

@@ -147,7 +147,7 @@ pub unsafe fn attach<Q: BootIo, B: BiosIo>(
         &mut io,
         family,
         identity::bisr_workaround(pci.device),
-        identity::cnvi_bring_up(pci.device),
+        identity::bring_up(pci.device, identity::wide()),
         ManagementSession::NotConnected,
     )
     .map_err(AttachError::Power)?;
@@ -162,7 +162,8 @@ pub unsafe fn attach<Q: BootIo, B: BiosIo>(
         radio_id,
         silicon,
     })
-    .map_err(AttachError::Identity)?;
+    .map_err(AttachError::Identity)?
+    .with_wide_bring_up(identity::wide());
     // A system without an SMBIOS identity is on no vendor's list.
     if let Ok(DmiIdentity {
         system_vendor: Some(vendor),

@@ -45,6 +45,7 @@ use super::storage::{Inputs, RestoreRoot};
 use crate::output;
 use alloc::vec::Vec;
 use stela_boot_core::input_pace::{self, Plan, Spread};
+use stela_boot_core::keyboard_leds;
 use stela_boot_core::options::GuestTrackpad;
 use stela_drivers::input::{HeldInputs, Input, InputDevice, multitouch::Surface};
 use stela_soc::dcp::host_cursor;
@@ -127,6 +128,8 @@ pub struct HostInput {
     leds: Option<u8>,
     /// The guest's keyboard LEDs as the last delivery found them.
     wanted_leds: Option<u8>,
+    /// When they are looked at with no input to deliver.
+    leds_watch: keyboard_leds::Watch,
     /// The counter at the last poll-time report.
     reported_times: u64,
     /// The polls' waits for the host drivers' lock across turns.
@@ -175,6 +178,7 @@ impl HostInput {
             refused: false,
             leds: None,
             wanted_leds: None,
+            leds_watch: keyboard_leds::Watch::default(),
             reported_times: 0,
             waits: input_pace::Waits::default(),
             held: HeldInputs::new(),
@@ -280,9 +284,24 @@ impl HostInput {
             self.deliver(devices, input);
         }
         self.wanted_leds = devices.keyboard_leds();
+        self.leds_watch
+            .delivered(super::host::fresh_counter(), super::host::COUNTER_HZ);
         if self.touch_frames {
             self.report_trackpad(devices);
         }
+    }
+
+    /// Whether a turn that delivered no input should still look at the
+    /// guest's keyboard LEDs ([`Self::note_leds`]): for a while after the
+    /// last delivery, as the guest sets them after it took the key.
+    pub fn leds_due(&mut self) -> bool {
+        self.leds_watch
+            .due(super::host::fresh_counter(), super::host::COUNTER_HZ)
+    }
+
+    /// Note the guest's keyboard LEDs for the next read to send.
+    pub fn note_leds(&mut self, devices: &AppleDevices) {
+        self.wanted_leds = devices.keyboard_leds();
     }
 
     /// `TRACKPAD` lines: each of the guest trackpad's trace entries, and
@@ -334,6 +353,7 @@ impl HostInput {
             && self.leds != Some(leds)
         {
             self.leds = Some(leds);
+            output::arguments(format_args!("{}", keyboard_leds::line(leds)));
             #[cfg(feature = "diagnostics")]
             {
                 turn.led_changed = true;
