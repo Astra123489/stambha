@@ -352,6 +352,8 @@ impl Service {
                     }
                     input.deliver_all(devices, inputs);
                 });
+            } else if input.leds_due() {
+                devices.serve(|devices| input.note_leds(devices));
             }
             lap.part(Part::Input);
             #[cfg(feature = "diagnostics")]
