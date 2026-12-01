@@ -8082,6 +8082,8 @@ pub(super) fn command_of(action: &Action) -> &'static str {
         Action::BootLog => "log",
         Action::Configure => "settings",
         Action::HostFirmwareInstall(_) => "firmware install",
+        Action::EspInstall { .. } => "esp install",
+        Action::EspRemove { .. } => "esp remove",
     }
 }
 
