@@ -1115,6 +1115,21 @@ fn panel_backlight_is_a_flag() {
     assert!(options.to_string().contains("--panel-backlight"));
 }
 
+#[test]
+fn intel_wifi_wide_is_a_flag() {
+    let default = System::default();
+    assert!(!default.intel_wifi_wide);
+    assert!(!default.to_string().contains("--intel-wifi-wide"));
+    let options = System::parse("--system --intel-wifi-wide").unwrap();
+    assert!(options.intel_wifi_wide);
+    assert!(options.to_string().contains("--intel-wifi-wide"));
+    assert!(
+        !System::parse("--system --wifi HomeNet")
+            .unwrap()
+            .intel_wifi_wide
+    );
+}
+
 mod constraints;
 mod fork_lines;
 mod grammar;

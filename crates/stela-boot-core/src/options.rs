@@ -889,6 +889,11 @@ pub struct System {
     /// ACPI's `_BCM`, raising a dark one at the display's start
     /// (`--panel-backlight`, [`crate::panel_backlight::NATIVE`]).
     pub panel_backlight: bool,
+    /// Take PR #48's Intel Wi-Fi bring-up (the AX211 at 8086:51f1's) on
+    /// every integrated CNVi function, as AX201 and BE201
+    /// (`--intel-wifi-wide`, `stela_driver_net`'s `identity::WIDE`). Off
+    /// unless given: every other Intel card keeps the path it had.
+    pub intel_wifi_wide: bool,
     /// The machine's ECID for a bundle built from the Preboot volume
     /// (`--ecid HEX`, nonzero).
     pub ecid: Option<u64>,
@@ -1036,6 +1041,7 @@ impl Default for System {
             hle_off: Vec::new(),
             cpu_balanced: false,
             panel_backlight: false,
+            intel_wifi_wide: false,
             ecid: None,
             network_check: None,
             audio_check: None,
@@ -1703,6 +1709,7 @@ impl fmt::Display for System {
         )?;
         line.flag("--cpu-balanced", self.cpu_balanced)?;
         line.flag("--panel-backlight", self.panel_backlight)?;
+        line.flag("--intel-wifi-wide", self.intel_wifi_wide)?;
         line.flag("--monitor-trace", self.monitor_trace)?;
         line.flag("--display-trace", self.display_trace)?;
         line.value("--network-check", self.network_check.as_deref())?;
