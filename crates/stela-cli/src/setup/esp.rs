@@ -243,6 +243,20 @@ fn entries(prune: bool, description: &str, dry_run: bool) -> Result<String> {
     Ok(report)
 }
 
+/// Write `bytes` to `root/name` and read them back, as every write to a disk
+/// is: a FAT partition that accepts a write and keeps another's bytes is a
+/// loader that does not start, or worse, one that starts half written.
+fn write_checked(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let path = root.join(name);
+    efi::write_atomic(&path, bytes, false)?;
+    ensure!(
+        std::fs::read(&path)? == bytes,
+        "{} did not read back as written",
+        path.display()
+    );
+    Ok(())
+}
+
 /// The note a listing puts beside an entry the boot menu leaves out.
 fn note_of(why: &str) -> &'static str {
     match why {
@@ -298,13 +312,14 @@ pub(super) fn install(
         ));
     }
     // The settings go first and the loader last, so the firmware never
-    // starts a loader whose settings are not there yet.
+    // starts a loader whose settings are not there yet. Each is read back
+    // before the next, as every write to a disk is.
     std::fs::create_dir_all(target.root.join(MOUNT))?;
     for (name, bytes) in &settings {
-        efi::write_atomic(&target.root.join(name), bytes, false)?;
+        write_checked(&target.root, name, bytes)?;
     }
     let log = efi::keep_boot_log(environment.host, &target.root, loader.len() as u64);
-    efi::write_atomic(&target.root.join(LOADER), &loader, false)?;
+    write_checked(&target.root, LOADER, &loader)?;
     let mut written = vec![OPTIONS.to_owned()];
     written.extend(settings.iter().map(|(name, _)| (*name).to_owned()));
     let mut record = Record {
