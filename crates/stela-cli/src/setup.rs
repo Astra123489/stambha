@@ -509,6 +509,10 @@ enum Action {
         options: Option<String>,
         description: String,
         no_boot_entry: bool,
+        /// Accept a FAT32 partition that is not an EFI system partition.
+        any_partition: bool,
+        /// Put the entry first in the firmware's boot order.
+        first: bool,
     },
     /// `esp remove`: take back what `esp install` wrote.
     EspRemove {

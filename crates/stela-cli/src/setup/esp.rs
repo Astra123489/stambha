@@ -62,6 +62,8 @@ impl Command {
                     options: command.options,
                     description: command.description,
                     no_boot_entry: command.no_boot_entry,
+                    any_partition: command.any_partition,
+                    first: command.first,
                 },
                 Some(command.esp),
             ),
@@ -103,6 +105,14 @@ pub(crate) struct Install {
     /// Write the files only; add no firmware boot entry
     #[arg(long)]
     pub(super) no_boot_entry: bool,
+    /// Accept a partition that is not an EFI system partition, such as a
+    /// FAT32 volume holding the firmware bundle Stambha boots with
+    #[arg(long)]
+    pub(super) any_partition: bool,
+    /// Put the boot entry first in the firmware's order, which a move from
+    /// one partition to another needs
+    #[arg(long)]
+    pub(super) first: bool,
 }
 
 #[derive(Args)]
@@ -181,19 +191,36 @@ fn entries(prune: bool, description: &str, dry_run: bool) -> Result<String> {
         .max()
         .unwrap_or(0);
     let mut report = String::from("The firmware's boot entries, in the order it starts them:\n");
+    // The partition Stambha's own loader sits on: the boot program leaves
+    // out every entry that shares it, which is how another system beside
+    // Stambha on one EFI partition falls out of its menu.
+    let ours_on = listed
+        .iter()
+        .find(|entry| entry.ours)
+        .and_then(|entry| entry.partition);
+    let mut hidden = Vec::new();
     for entry in &listed {
         // The description is quoted, so the padding that lines the files up
         // goes after the closing quote rather than inside it.
         let quoted = format!("\"{}\"", entry.description);
+        let note = match (entry.ours, entry.left_out()) {
+            (true, _) => "   <- Stambha's loader",
+            (false, Some(why)) => {
+                hidden.push(entry.number);
+                note_of(why)
+            }
+            (false, None) if entry.partition.is_some() && entry.partition == ours_on => {
+                hidden.push(entry.number);
+                "   <- left out of the boot menu: it shares Stambha's partition"
+            }
+            (false, None) => "",
+        };
         report.push_str(&format!(
             "  Boot{:04X}  {:<width$}  {}{}\n",
             entry.number,
             quoted,
             entry.file.as_deref().unwrap_or("(the whole device)"),
-            match entry.ours {
-                true => "   <- Stambha's loader",
-                false => "",
-            },
+            note,
             width = width + 2,
         ));
     }
@@ -205,7 +232,24 @@ fn entries(prune: bool, description: &str, dry_run: bool) -> Result<String> {
              entry as it is.\n"
         ));
     }
+    if !hidden.is_empty() {
+        report.push_str(&format!(
+            "\n{} entries the boot menu does not offer: Stambha hides the one that started it by \
+             its partition, so another system on the same partition as its own loader is left \
+             out. They stay in the firmware's menu (F9 at power-on).\n",
+            hidden.len()
+        ));
+    }
     Ok(report)
+}
+
+/// The note a listing puts beside an entry the boot menu leaves out.
+fn note_of(why: &str) -> &'static str {
+    match why {
+        "not active" => "   <- left out of the boot menu: not active",
+        "hidden" => "   <- left out of the boot menu: hidden",
+        _ => "   <- left out of the boot menu: an application, not a system",
+    }
 }
 
 /// Install the loader, its settings and the boot entry; return a report.
@@ -221,11 +265,13 @@ pub(super) fn install(
         options,
         description,
         no_boot_entry,
+        any_partition,
+        first,
     } = action
     else {
         bail!("not an install");
     };
-    let target = target(environment.host, &volume_path(esp))?;
+    let target = target(environment.host, &volume_path(esp), *any_partition)?;
     let loader = loader(environment, image.as_deref())?;
     let settings = settings(environment.host, from.as_deref(), options.as_deref())?;
     // The write is atomic: the new loader is written beside the one it
@@ -248,6 +294,7 @@ pub(super) fn install(
             &settings,
             description,
             *no_boot_entry,
+            *first,
         ));
     }
     // The settings go first and the loader last, so the firmware never
@@ -278,6 +325,7 @@ pub(super) fn install(
             description,
             environment.host,
             &target.partition,
+            *first,
         ),
     };
     // The record goes in whatever the entry did, so `remove` can take the
@@ -293,7 +341,7 @@ pub(super) fn install(
         Err(error) => format!("NOT written: {error:#}"),
     };
     let mut report = format!(
-        "Stambha on {} (EFI partition {}):\n  loader         {} ({})\n  settings       {}\n  \
+        "Stambha on {} (partition {}):\n  loader         {} ({})\n  settings       {}\n  \
          boot entry     {}\n  boot log       {}\n",
         target.root.display(),
         target.guid,
@@ -335,7 +383,7 @@ pub(super) fn remove(
     let super::Action::EspRemove { boot_entry } = action else {
         bail!("not a removal");
     };
-    let target = target(environment.host, &volume_path(esp))?;
+    let target = target(environment.host, &volume_path(esp), false)?;
     let path = target.root.join(RECORD);
     let record: Record = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -389,7 +437,7 @@ pub(super) fn remove(
 
 /// The EFI partition at `path`, checked to be a mounted FAT32 volume that is
 /// the disk's EFI system partition.
-fn target(host: &dyn Host, path: &Path) -> Result<Target> {
+fn target(host: &dyn Host, path: &Path, any_partition: bool) -> Result<Target> {
     let volume = host
         .volume(path)
         .with_context(|| format!("cannot read the volume at {}", path.display()))?;
@@ -425,15 +473,22 @@ fn target(host: &dyn Host, path: &Path) -> Result<Target> {
                 disk.identifier
             )
         })?;
-    ensure!(
-        partition.content == "EFI",
-        "{} is {}, a partition of {} holding {}. Stambha goes on the disk's EFI system \
-         partition, the one the firmware reads.",
-        path.display(),
-        partition.identifier,
-        disk.identifier,
-        type_text(&partition.content)
-    );
+    // `--any-partition` is for a FAT32 volume that holds Stambha's firmware
+    // bundle: the firmware starts a loader from any partition a boot entry
+    // names, and one that is not the ESP puts Stambha on a partition of its
+    // own, which the boot menu's filter of its own entry then leaves alone.
+    if !any_partition {
+        ensure!(
+            partition.content == "EFI",
+            "{} is {}, a partition of {} holding {}. Stambha goes on the disk's EFI system \
+             partition, the one the firmware reads. Pass --any-partition to put it on another \
+             FAT32 partition, such as one that holds its firmware bundle.",
+            path.display(),
+            partition.identifier,
+            disk.identifier,
+            type_text(&partition.content)
+        );
+    }
     let info = host.partition(&partition.identifier)?;
     Ok(Target {
         root: path.to_owned(),
@@ -572,9 +627,10 @@ fn plan(
     settings: &[(&'static str, Vec<u8>)],
     description: &str,
     no_boot_entry: bool,
+    first: bool,
 ) -> String {
     let mut text = format!(
-        "Stambha on {} (EFI partition {}):\n  loader         {} ({})\n  settings       {}\n",
+        "Stambha on {} (partition {}):\n  loader         {} ({})\n  settings       {}\n",
         target.root.display(),
         target.guid,
         LOADER,
@@ -588,7 +644,11 @@ fn plan(
     match no_boot_entry {
         true => text.push_str("  boot entry     not written (--no-boot-entry)\n"),
         false => text.push_str(&format!(
-            "  boot entry     \"{description}\" naming \\EFI\\stela\\stela.efi, after the files\n"
+            "  boot entry     \"{description}\" naming \\EFI\\stela\\stela.efi, {}\n",
+            match first {
+                true => "first in the firmware's order",
+                false => "after the systems already there",
+            }
         )),
     }
     text.push_str("\nDry run: nothing was changed.\n");
@@ -652,7 +712,7 @@ mod tests {
             free: 100 << 20,
         };
         let files = settings(&Unused, None, Some("--system")).unwrap();
-        let text = plan(&target, b"MZ..", &files, DESCRIPTION, false);
+        let text = plan(&target, b"MZ..", &files, DESCRIPTION, false, false);
         assert!(text.contains("EFI/stela/stela.efi"), "{text}");
         assert!(text.contains("EFI/stela/stela.cfg"), "{text}");
         assert!(

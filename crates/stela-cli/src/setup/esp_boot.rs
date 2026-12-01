@@ -18,6 +18,10 @@ use std::path::Path;
 
 /// `EFI_LOAD_OPTION.attributes`: the entry starts when chosen.
 const ACTIVE: u32 = 1;
+/// `LOAD_OPTION_HIDDEN`: the firmware leaves it out of its boot menu.
+const HIDDEN: u32 = 0x8;
+/// `LOAD_OPTION_CATEGORY`: zero for a boot entry, others are applications.
+const CATEGORY: u32 = 0x1f00;
 /// `MEDIA_DEVICE_PATH`.
 const MEDIA: u8 = 0x04;
 /// `MEDIA_HARDDRIVE_DP`.
@@ -41,6 +45,7 @@ pub(super) struct Attached {
 
 /// An `EFI_LOAD_OPTION`, as this module reads one back.
 struct Entry {
+    attributes: u32,
     description: String,
     device_path: Vec<u8>,
 }
@@ -55,6 +60,27 @@ pub(super) struct Listed {
     pub(super) file: Option<String>,
     /// Whether it starts Stambha's loader.
     pub(super) ours: bool,
+    /// Its attributes, as `EFI_LOAD_OPTION` holds them.
+    pub(super) attributes: u32,
+    /// The GPT partition its device path names, when it names one.
+    pub(super) partition: Option<[u8; 16]>,
+}
+
+impl Listed {
+    /// Why the boot menu leaves this entry out, as the boot program decides
+    /// it (`LoadOption::listed`): `None` when the menu shows it.
+    pub(super) fn left_out(&self) -> Option<&'static str> {
+        if self.attributes & ACTIVE == 0 {
+            return Some("not active");
+        }
+        if self.attributes & HIDDEN != 0 {
+            return Some("hidden");
+        }
+        if self.attributes & CATEGORY != 0 {
+            return Some("an application, not a system");
+        }
+        None
+    }
 }
 
 /// The load option's bytes for `description` and `device_path`, without the
@@ -124,6 +150,27 @@ fn guid_bytes(text: &str) -> Option<[u8; 16]> {
     Some(bytes)
 }
 
+/// The GPT partition a device path's hard-drive node names, as the boot
+/// program reads it, so a listing can say which entries share a partition.
+fn partition_of(device_path: &[u8]) -> Option<[u8; 16]> {
+    let mut at = 0;
+    while let Some(header) = device_path.get(at..at + 4) {
+        if header[0] == END.0 {
+            break;
+        }
+        let length = u16::from_le_bytes([header[2], header[3]]) as usize;
+        if length < 4 || at + length > device_path.len() {
+            return None;
+        }
+        let node = &device_path[at..at + length];
+        if header[0] == MEDIA && header[1] == HARD_DRIVE && length == 42 && node[41] == GUID {
+            return node[24..40].try_into().ok();
+        }
+        at += length;
+    }
+    None
+}
+
 /// The file a device path names, when its last node is a file-path node.
 fn file_path_of(device_path: &[u8]) -> Option<String> {
     let mut at = 0;
@@ -155,6 +202,7 @@ fn file_path_of(device_path: &[u8]) -> Option<String> {
 fn parse(bytes: &[u8]) -> Option<Entry> {
     let option = stela_loader::firmware_boot::LoadOption::parse(bytes).ok()?;
     Some(Entry {
+        attributes: option.attributes,
         description: option.description.clone(),
         device_path: option.device_path.clone(),
     })
@@ -210,13 +258,17 @@ fn number_in(identifier: &str) -> u32 {
 }
 
 /// The entry `description` naming the loader on the partition `guid`, or the
-/// entry already naming it; `root` names the partition in errors.
+/// entry already naming it; `root` names the partition in errors. `first`
+/// puts the entry at the front of `BootOrder`, which a move from one
+/// partition to another needs: the entry the firmware starts must name the
+/// loader's new home.
 pub(super) fn attach(
     root: &Path,
     guid: &str,
     description: &str,
     host: &dyn super::host::Host,
     partition: &str,
+    first: bool,
 ) -> Result<Attached> {
     let guid = guid_bytes(guid).with_context(|| {
         format!("{guid} does not read as the partition's GPT GUID, which a boot entry needs")
@@ -236,7 +288,7 @@ pub(super) fn attach(
     let mut path = hard_drive(number_in(partition), start, sectors, guid);
     path.extend_from_slice(&file_path(LOADER));
     let bytes = encode(description, &path);
-    platform::attach(description, &bytes)
+    platform::attach(description, &bytes, first)
 }
 
 /// Remove entry `number`, and its place in `BootOrder`.
@@ -264,12 +316,12 @@ mod platform {
     #[cfg(all(unix, not(target_os = "macos")))]
     const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
 
-    pub(super) fn attach(description: &str, bytes: &[u8]) -> Result<Attached> {
+    pub(super) fn attach(description: &str, bytes: &[u8], first: bool) -> Result<Attached> {
         let order = read("BootOrder")?.unwrap_or_default();
         let mut numbers = numbers(&order);
         // An entry already naming the loader is rewritten where it stands,
         // so repeated installs do not fill the firmware's list.
-        for number in &numbers {
+        for number in numbers.clone() {
             let name = format!("Boot{number:04X}");
             let Some(existing) = read(&name)? else {
                 continue;
@@ -280,9 +332,14 @@ mod platform {
                     .is_some_and(names_loader)
             }) {
                 write(&name, bytes)?;
+                if first && numbers.first() != Some(&number) {
+                    numbers.retain(|other| *other != number);
+                    numbers.insert(0, number);
+                    write_order(&numbers)?;
+                }
                 return Ok(Attached {
                     said: format!("rewritten (Boot{number:04X}, \"{description}\")"),
-                    number: Some(*number),
+                    number: Some(number),
                 });
             }
         }
@@ -290,18 +347,29 @@ mod platform {
             .find(|number| read(&format!("Boot{number:04X}")).ok().flatten().is_none())
             .context("the firmware's boot entries are all in use")?;
         write(&format!("Boot{number:04X}"), bytes)?;
-        numbers.push(number);
+        match first {
+            true => numbers.insert(0, number),
+            false => numbers.push(number),
+        }
+        write_order(&numbers)?;
+        Ok(Attached {
+            said: match first {
+                true => format!("added first (Boot{number:04X}, \"{description}\")"),
+                false => format!(
+                    "added (Boot{number:04X}, \"{description}\"), after the systems already there"
+                ),
+            },
+            number: Some(number),
+        })
+    }
+
+    /// Write `BootOrder` as `numbers`, first boot first.
+    fn write_order(numbers: &[u16]) -> Result<()> {
         let mut order = Vec::with_capacity(numbers.len() * 2);
         for number in numbers {
             order.extend_from_slice(&number.to_le_bytes());
         }
-        write("BootOrder", &order)?;
-        Ok(Attached {
-            said: format!(
-                "added (Boot{number:04X}, \"{description}\"), after the systems already there"
-            ),
-            number: Some(number),
-        })
+        write("BootOrder", &order)
     }
 
     pub(super) fn detach(number: u16) -> Result<()> {
@@ -340,6 +408,8 @@ mod platform {
                 ours: file.as_deref().is_some_and(names_loader),
                 description: entry.description,
                 file,
+                attributes: entry.attributes,
+                partition: partition_of(&entry.device_path),
             });
         }
         Ok(listed)
