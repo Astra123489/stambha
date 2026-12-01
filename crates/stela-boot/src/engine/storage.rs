@@ -1112,6 +1112,8 @@ struct Observer {
     told_unrecorded: bool,
     skips: device_starts::Skips,
     needs: device_starts::Needed,
+    /// `--audio`: HD Audio controllers are bound for the guest's sound.
+    audio: bool,
 }
 
 /// Why a skipped function is not driven, in the boot's account.
@@ -1125,6 +1127,7 @@ impl Observer {
         root: u64,
         skips: device_starts::Skips,
         needs: device_starts::Needed,
+        audio: bool,
     ) -> Self {
         Self {
             first: boot_disk
@@ -1136,6 +1139,7 @@ impl Observer {
             told_unrecorded: false,
             skips,
             needs,
+            audio,
         }
     }
 
@@ -1154,6 +1158,9 @@ impl Observer {
 }
 
 impl stela_drivers::probe::Observer for Observer {
+    fn host_audio(&self) -> bool {
+        self.audio
+    }
     fn first(&self) -> Option<Address> {
         self.first.filter(|_| self.log.is_some())
     }
@@ -1798,6 +1805,9 @@ pub struct Selection<'a> {
     pub device_skips: device_starts::Skips,
     /// The controllers of the disks this boot cannot continue without.
     pub device_needs: device_starts::Needed,
+    /// `--audio`: the HD Audio controllers are bound and one analog output
+    /// started for the guest's sound (`super::audio`).
+    pub audio: bool,
 }
 
 /// Open the explicitly selected partitions in the loader's identity root
@@ -1835,6 +1845,7 @@ pub unsafe fn open(
         boot_disk,
         device_skips,
         device_needs,
+        audio,
     } = *selection;
     if let Some(serial) = usb_disks
         .iter()
@@ -1857,7 +1868,7 @@ pub unsafe fn open(
     };
     let firmware =
         super::firmware_requests::Requests::new(stela_drivers::probe::handoff_provider(handoff));
-    let mut observer = Observer::new(boot_disk, log, root, device_skips, device_needs);
+    let mut observer = Observer::new(boot_disk, log, root, device_skips, device_needs, audio);
     STARTING_GS.store(this_gs(), Ordering::Release);
     // SAFETY: the loader mapped these ranges uncached and identity-mapped;
     // the observer drives only the log partition its first device brought,
@@ -1911,9 +1922,13 @@ pub unsafe fn open(
             ));
         }
     }
-    // HD Audio controllers stay attached for the boot; no guest audio device
-    // consumes them yet (`--audio` says so, by their count).
+    // HD Audio controllers stay attached for the boot. Only `--audio` binds
+    // them (`Observer::host_audio`); then the first one that starts an
+    // analog output plays the guest's sound (`super::audio`).
     super::audio::hda_controllers(devices.hda_hosts.len());
+    if audio {
+        super::audio::start_hda_output(&mut devices.hda_hosts, root);
+    }
     Vec::leak(core::mem::take(&mut devices.hda_hosts));
     // A USB device can connect, train its link and answer its first
     // commands after its controller's start looked at the ports: the

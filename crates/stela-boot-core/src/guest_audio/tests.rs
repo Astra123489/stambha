@@ -14,6 +14,8 @@ const STEREO16: PcmFormat = PcmFormat {
 struct Seen {
     bytes: Vec<u8>,
     queued: usize,
+    /// Calls of `queued`: the router's looks.
+    looks: usize,
     fail_queued: Option<String>,
     fail_write: Option<String>,
 }
@@ -28,7 +30,8 @@ impl HostOutput for Fake {
         self.format
     }
     fn queued(&mut self) -> Result<usize, String> {
-        let seen = self.seen.borrow();
+        let mut seen = self.seen.borrow_mut();
+        seen.looks += 1;
         match &seen.fail_queued {
             Some(why) => Err(why.clone()),
             None => Ok(seen.queued),
@@ -305,4 +308,33 @@ fn stream_lines_name_each_start_and_stop_once() {
         stream.observe(0).as_deref(),
         Some("AUDIO guest stream stopped\n")
     );
+}
+
+/// Each service turn looks at the output, frames or not, so a cyclic
+/// buffer clears what it played; a failed look stops the route once.
+#[test]
+fn each_turn_looks_at_the_output_and_a_failed_look_stops_the_route() {
+    let (mut router, seen) = routed(STEREO16);
+    router.lines();
+    router.service();
+    router.service();
+    assert_eq!(seen.borrow().looks, 2);
+    assert!(router.playing());
+    seen.borrow_mut().fail_queued = Some(String::from("NeedsReset"));
+    router.service();
+    assert!(!router.playing());
+    assert_eq!(
+        router.lines(),
+        [String::from(
+            "AUDIO host output none: the host output failed: NeedsReset; the guest speaker's \
+             sound is dropped\n"
+        )]
+    );
+    router.service();
+    assert_eq!(seen.borrow().looks, 3);
+    assert!(router.lines().is_empty());
+    // Without an output there is nothing to look at.
+    let mut none = Router::new(Err(no_output(1)));
+    none.service();
+    assert!(!none.playing());
 }

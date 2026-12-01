@@ -126,7 +126,9 @@ pub trait HostOutput {
     /// What it plays; [`Encoder::new`] decides whether the guest's sound
     /// can go to it.
     fn format(&self) -> PcmFormat;
-    /// Frames written and not yet played.
+    /// Frames written and not yet played. Also each turn's look
+    /// ([`Router::service`]): a cyclic buffer zeroes what it played here, so
+    /// it plays silence, never old sound, once nothing is written.
     fn queued(&mut self) -> Result<usize, String>;
     /// Queue whole frames of PCM in [`HostOutput::format`].
     fn write(&mut self, pcm: &[u8]) -> Result<(), String>;
@@ -194,8 +196,8 @@ pub fn no_output(hda_controllers: usize) -> String {
              say why)",
         ),
         n => format!(
-            "{n} host HD Audio controller(s) attached, but no live playback stream for the \
-             guest exists in the HD Audio driver yet"
+            "{n} host HD Audio controller(s) attached, but no output was started on them \
+             (the HOST HD AUDIO output line says why)"
         ),
     }
 }
@@ -256,6 +258,17 @@ impl Router {
         let line = dropping_line(&format!("the host output failed: {why}"));
         self.lines.push(line);
         self.route = Route::Dropping;
+    }
+
+    /// Look at the output each service turn, frames or not, so what it
+    /// played is cleared behind it ([`HostOutput::queued`]).
+    pub fn service(&mut self) {
+        let Route::Playing { output, .. } = &mut self.route else {
+            return;
+        };
+        if let Err(why) = output.queued() {
+            self.fail(&why);
+        }
     }
 
     /// Frames the guest sent, to the output as far as it has room.
