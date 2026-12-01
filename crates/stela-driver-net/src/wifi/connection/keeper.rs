@@ -634,6 +634,8 @@ pub struct Keeper<R: Radio> {
     noticed: Vec<String>,
     /// The radio's latest error, the reason if it is lost.
     last_error: Option<String>,
+    /// The stage last named in a notice, so each change of stage is logged.
+    named_stage: &'static str,
     /// Why the radio stopped for good; the keeper no longer retries.
     lost: Option<String>,
     /// wpa_supplicant's PMKSA cache: an SAE exchange's PMK and PMKID per AP.
@@ -758,6 +760,7 @@ impl<R: Radio> Keeper<R> {
             notices: VecDeque::new(),
             noticed: Vec::new(),
             last_error: None,
+            named_stage: "",
             lost: None,
             pmksa: Vec::new(),
             resuming: None,
@@ -1125,8 +1128,30 @@ impl<R: Radio> Keeper<R> {
         };
     }
 
-    /// Service the link, take its notices and advance the connection.
+    /// Service the link, take its notices and advance the connection, and
+    /// name each stage the connection reaches once, so a log shows where a
+    /// join that never connects stops.
     fn poll(&mut self) {
+        self.poll_inner();
+        let stage = match &self.state {
+            State::Waiting { .. } => "waiting to scan",
+            State::Scanning(_) => "scanning",
+            State::Authenticating(_) => "authenticating (SAE)",
+            State::Joining(_) => "joining",
+            State::Handshake { .. } => "4-way handshake",
+            State::Connected { .. } => "connected",
+            State::Open => "connected (open network)",
+            State::Leaving { .. } => "leaving the network",
+        };
+        // MediaTek only, for its bring-up: a radio that fails through
+        // receive takes a notice as a failure.
+        if !R::FAILS_THROUGH_RECEIVE && R::NAME.starts_with("MT") && stage != self.named_stage {
+            self.named_stage = stage;
+            self.fail(format!("{}: Wi-Fi stage: {stage}", R::NAME));
+        }
+    }
+
+    fn poll_inner(&mut self) {
         if self.lost.is_some() {
             return;
         }
