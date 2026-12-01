@@ -1809,6 +1809,10 @@ fn the_state_line_gives_rings_frame_counts_and_filters_but_no_address() {
             (0x40a0, 2),
             (0x4000, 1),
             (0x4080, 3),
+            (0x400c, 4),
+            (0x4028, 5),
+            (0x4020, 6),
+            (0x4100, 7),
             (MANC, 0x0002_0000),
             (TDH, 3),
         ] {
@@ -1826,7 +1830,8 @@ fn the_state_line_gives_rings_frame_counts_and_filters_but_no_address() {
     assert!(
         line.contains(
             " counted good_rx=41 broadcast_rx=15 multicast_rx=20 missed_rx=0 no_buffer_rx=2 \
-             crc_errors=1 good_tx=3 rctl="
+             crc_errors=1 good_tx=3 rx_errors=4 length_errors=0 collisions=5 \
+             excessive_collisions=0 late_collisions=6 no_carrier_tx=0 interrupts=7 rctl="
         ),
         "{line}"
     );

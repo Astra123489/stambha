@@ -878,6 +878,8 @@ pub struct GuestNetwork {
     /// Reports since the host adapter's state was last logged for a guest
     /// that sends and receives nothing ([`Self::report`]).
     silent_reports: u32,
+    /// Reports while the guest's traffic flowed ([`Self::report_state_while_up`]).
+    state_reports: u32,
     /// The host adapter's carrier when last looked at, `None` before the
     /// first look ([`Self::carrier`]).
     carrier: Option<bool>,
@@ -1148,6 +1150,7 @@ impl GuestNetwork {
             unsent: alloc::collections::VecDeque::new(),
             retargeted: false,
             silent_reports: 0,
+            state_reports: 0,
             carrier: None,
             carrier_checked: 0,
             longest_step: None,
@@ -1178,7 +1181,8 @@ impl GuestNetwork {
         let carrier = self.link.carrier_now()?;
         self.carrier_checked = output::now();
         let now = output::millis_since(self.opened);
-        if self.carrier.replace(carrier) != Some(carrier) {
+        let before = self.carrier.replace(carrier);
+        if before != Some(carrier) {
             if carrier {
                 self.up_since = Some(now);
                 self.down_since = None;
@@ -1200,6 +1204,17 @@ impl GuestNetwork {
                 self.link.device.location(),
                 if carrier { "up" } else { "down" }
             ));
+            // An I219's rings and counters as its link went
+            // (`Adapter::states_while_up`).
+            if before == Some(true)
+                && self.link.device.states_while_up()
+                && let Some(Some(state)) = self.link.diagnostic_now()
+            {
+                output::arguments(format_args!(
+                    "GUEST NETWORK host adapter {} at link down: {state}\n",
+                    self.link.device.location()
+                ));
+            }
         }
         // The next boot's menu leaves its Wi-Fi page closed after a boot
         // whose wired network was up (`wifi_prompt`): once its link held,
@@ -1394,6 +1409,7 @@ impl GuestNetwork {
             "gave the guest no frame"
         } else {
             self.silent_reports = 0;
+            self.report_state_while_up();
             return;
         };
         if self.silent_reports.is_multiple_of(SILENT_REPORTS)
@@ -1402,6 +1418,26 @@ impl GuestNetwork {
             output::arguments(format_args!("GUEST NETWORK host adapter {what}: {state}\n"));
         }
         self.silent_reports = self.silent_reports.wrapping_add(1);
+    }
+
+    /// While the guest's traffic flows, the state line of an adapter that
+    /// gives it then (`Adapter::states_while_up`, an I219) once a minute:
+    /// its rings' heads and tails, the sent frames written back with a
+    /// collision or underrun flag, and the MAC's counts since the last line,
+    /// so a slow, lossy link tells frames that failed on send from frames
+    /// the network lost.
+    fn report_state_while_up(&mut self) {
+        if !self.link.device.states_while_up() {
+            return;
+        }
+        let due = self.state_reports.is_multiple_of(SILENT_REPORTS);
+        self.state_reports = self.state_reports.wrapping_add(1);
+        if due && let Some(Some(state)) = self.link.diagnostic_now() {
+            output::arguments(format_args!(
+                "GUEST NETWORK host adapter {} state: {state}\n",
+                self.link.device.location()
+            ));
+        }
     }
 
     /// Read frames from the host adapter while the guest's receive queue

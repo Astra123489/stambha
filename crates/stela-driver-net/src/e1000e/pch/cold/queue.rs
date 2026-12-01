@@ -65,7 +65,12 @@ const MANC: u32 = 0x5820;
 /// names), each clearing when read: frames received good, broadcast and
 /// multicast, missed for lack of room, met with no free buffer, and with a
 /// bad CRC; and frames transmitted good.
-const STATISTICS: [(&str, u32); 7] = [
+/// The MAC's statistics the state line reads, as Linux
+/// `e1000e_update_stats` names them (GPRC, BPRC, MPRC, MPC, RNBC, CRCERRS,
+/// GPTC, RXERRC, RLEC, COLC, ECOL, LATECOL, TNCRS, IAC): receive and send
+/// counts, receive drops and errors, the send side's collisions and lost
+/// carrier, and the interrupts the MAC asserted.
+const STATISTICS: [(&str, u32); 14] = [
     ("good_rx", 0x4074),
     ("broadcast_rx", 0x4078),
     ("multicast_rx", 0x407c),
@@ -73,6 +78,13 @@ const STATISTICS: [(&str, u32); 7] = [
     ("no_buffer_rx", 0x40a0),
     ("crc_errors", 0x4000),
     ("good_tx", 0x4080),
+    ("rx_errors", 0x400c),
+    ("length_errors", 0x4040),
+    ("collisions", 0x4028),
+    ("excessive_collisions", 0x4018),
+    ("late_collisions", 0x4020),
+    ("no_carrier_tx", 0x4034),
+    ("interrupts", 0x4100),
 ];
 const ENABLE: u32 = 2;
 const LINK_UP: u32 = 2;
