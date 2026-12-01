@@ -12,17 +12,21 @@
 //! controller resets and takes the guest's configuration (event masks,
 //! inquiry mode, page timeout, names, class), runs inquiries and remote
 //! name requests, and gives its address, and its buffers and capabilities
-//! merged with the model's ([`Merge`]). It keeps local:
+//! merged with the model's ([`Merge`]). Milestone 2 adds the LE scan, which
+//! is not forwarded but translated ([`super::scan`]): the controller is
+//! sent only the standard scan commands of [`SCAN`], made by
+//! [`scan_command`]. It keeps local:
 //!
 //! - the identity the module gives (Read Local Version Information and the
 //!   Broadcom vendor commands), so bluetoothd stays on its BCM20702B0 path;
-//! - scan enable: with no command to accept a connection or answer pairing
-//!   in the model's Supported Commands, a connectable host controller would
-//!   hand bluetoothd requests it cannot answer;
+//! - classic scan enable: with no command to accept a connection or answer
+//!   pairing in the model's Supported Commands, a connectable host
+//!   controller would hand bluetoothd requests it cannot answer;
 //! - host flow control: controller-to-host flow control stays off in the
 //!   host's controller, as Linux leaves it, and the USB queues push back;
-//! - connections and everything LE, the model's alone until later
-//!   milestones list them.
+//! - connections, and every other LE command, the model's alone until
+//!   later milestones list them; the bridge refuses an LE connection
+//!   (`super::Bridge`).
 use super::{Cause, Completion};
 use alloc::vec::Vec;
 use stela_drivers::usb::bluetooth::MAX_ACL_PAYLOAD;
@@ -179,17 +183,28 @@ const FORWARD_MASK: [u8; 64] = {
 /// Read Local Extended Features, whose pages past 1 are the model's.
 const READ_EXTENDED_FEATURES: u16 = 0x1004;
 
-// No vendor opcode is ever on the list.
+/// The standard LE scan commands the scan translation sends (opcode,
+/// parameter length): LE Set Scan Parameters and LE Set Scan Enable (Vol 4
+/// Part E 7.8.10-7.8.11).
+pub const SCAN: &[(u16, u8)] = &[(0x200b, 7), (0x200c, 2)];
+
+// No vendor opcode is ever on either list.
 const _: () = {
     let mut i = 0;
     while i < FORWARDED.len() {
         assert!(FORWARDED[i].0 >> 10 != VENDOR_GROUP);
         i += 1;
     }
+    let mut i = 0;
+    while i < SCAN.len() {
+        assert!(SCAN[i].0 >> 10 != VENDOR_GROUP);
+        i += 1;
+    }
 };
 
 /// A command the host's controller may be sent: a standard command on
-/// [`FORWARDED`], never a vendor one. [`forward`] is its only maker.
+/// [`FORWARDED`] or [`SCAN`], never a vendor one. [`forward`] and
+/// [`scan_command`] are its only makers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChipCommand(Vec<u8>);
 
@@ -228,6 +243,24 @@ pub fn forward(packet: &[u8]) -> Option<(ChipCommand, Forward)> {
         return None;
     }
     Some((ChipCommand(packet.to_vec()), kind))
+}
+
+/// The scan command `opcode` with `parameters`, for the scan translation.
+///
+/// # Panics
+///
+/// When `opcode` is not on [`SCAN`] or `parameters` is not its length: the
+/// translation makes only these.
+pub fn scan_command(opcode: u16, parameters: &[u8]) -> ChipCommand {
+    let &(_, length) = SCAN
+        .iter()
+        .find(|entry| entry.0 == opcode)
+        .expect("a scan command");
+    assert_eq!(parameters.len(), usize::from(length), "{opcode:#06x}");
+    let mut packet = opcode.to_le_bytes().to_vec();
+    packet.push(length);
+    packet.extend_from_slice(parameters);
+    ChipCommand(packet)
 }
 
 /// The return parameters of the guest's answer to a forwarded command,

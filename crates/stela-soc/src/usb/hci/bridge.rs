@@ -30,6 +30,14 @@
 //!   bus reset or a new configuration, which reach the shadow but never the
 //!   controller (a USB reset would lose its patched firmware), its events
 //!   stay out until the guest's next HCI Reset is answered.
+//! - Milestone 2 runs the guest's LE scan on the controller ([`scan`]):
+//!   Apple's multi-core scan commands, and the standard ones, become the
+//!   controller's LE Set Scan Parameters and Enable, one guest command
+//!   being one to three of the controller's, and its advertising reports
+//!   reach the guest as LE Advertising Reports while the guest's scan
+//!   runs. An LE connection the guest asks for is refused at once, with
+//!   Command Disallowed: milestone 2 lends no connection, and the shadow
+//!   would initiate until cancelled.
 //! - The owner carries packets to and from the controller through a
 //!   [`Link`] and the [`HostController`] trait.
 use super::model::Model;
@@ -39,6 +47,7 @@ use core::fmt;
 
 pub mod link;
 pub mod policy;
+pub mod scan;
 
 pub use link::{HostController, Link};
 pub use policy::ChipCommand;
@@ -82,6 +91,9 @@ pub enum Cause {
     /// start-up: it restarts so when it rejects the bring-up's answers, and
     /// Setup's first screen waits for it.
     Restarted,
+    /// The controller answered a step of the guest's LE scan change, its
+    /// own command `step`, with this error status.
+    ScanRefused { step: u16, status: u8 },
 }
 
 /// HCI Resets after the start-up's first answered one at which the bridge
@@ -105,6 +117,11 @@ impl fmt::Display for Cause {
                 f,
                 "bluetoothd reset the controller {RESTARTS} times after its start-up, \
                  as it does when it rejects the bring-up"
+            ),
+            Self::ScanRefused { step, status } => write!(
+                f,
+                "the host controller answered the LE scan step {step:#06x} with status \
+                 {status:#04x}"
             ),
         }
     }
@@ -141,14 +158,38 @@ pub struct Counters {
     pub dropped: u64,
     /// HCI Resets of the guest after the first the controller answered.
     pub restarts: u64,
+    /// LE scans the controller started for the guest, the one it runs,
+    /// and the last it started.
+    pub le_scans: u64,
+    pub le_scan: Option<scan::Running>,
+    pub le_last_scan: Option<scan::Running>,
+    /// The controller's advertising reports the guest got, and those
+    /// dropped: while the guest's scan was off, without a legacy form, or
+    /// malformed.
+    pub le_reports_forwarded: u64,
+    pub le_reports_dropped: u64,
+    /// LE connections the guest asked for, refused.
+    pub le_connections_refused: u64,
+}
+
+/// What the controller does for the command in flight.
+#[derive(Debug, Clone)]
+enum Kind {
+    /// It is the guest's command, forwarded.
+    Forward(policy::Forward),
+    /// The guest's LE scan change, in the controller's steps.
+    Scan(scan::Steps),
 }
 
 /// The forwarded command in flight.
 #[derive(Debug, Clone)]
 struct Pending {
     opcode: u16,
+    /// The opcode of the controller's command in flight: the guest's, or a
+    /// scan step's.
+    chip_opcode: u16,
     parameters: Vec<u8>,
-    kind: policy::Forward,
+    kind: Kind,
     /// The shadow's answer, the first of its events, given on a fallback.
     shadow: Vec<Vec<u8>>,
     deadline: u64,
@@ -179,6 +220,8 @@ pub struct Bridge {
     /// The commands the controller takes now, as its last Command Complete
     /// or Command Status said (Num_HCI_Command_Packets, Vol 4 Part E 4.4).
     credits: u8,
+    /// The guest's scan parameters and the controller's scan.
+    scan: scan::Scan,
     counters: Counters,
 }
 
@@ -190,6 +233,9 @@ const REMOTE_NAME_REQUEST: u16 = 0x0419;
 const REMOTE_NAME_REQUEST_CANCEL: u16 = 0x041a;
 const RESET: u16 = 0x0c03;
 const READ_BD_ADDR: u16 = 0x1009;
+/// LE Create Connection and its cancel (7.8.12-7.8.13).
+const LE_CREATE_CONNECTION: u16 = 0x200d;
+const LE_CREATE_CONNECTION_CANCEL: u16 = 0x200e;
 /// The module's Write BD_ADDR (Linux `btbcm_set_bdaddr`).
 const WRITE_BD_ADDR: u16 = 0xfc01;
 const INQUIRY_COMPLETE: u8 = 0x01;
@@ -282,6 +328,7 @@ impl Bridge {
             running: Vec::new(),
             started: false,
             credits: 1,
+            scan: scan::Scan::default(),
             counters: Counters::default(),
         }
     }
@@ -312,7 +359,14 @@ impl Bridge {
     /// answer that would give it back is dropped while the function is not
     /// configured, and the next HCI Reset would wait for it for good.
     pub fn resync(&mut self) {
-        self.pending = None;
+        // A scan change cut short leaves the controller's scan unknown.
+        if self
+            .pending
+            .take()
+            .is_some_and(|p| matches!(p.kind, Kind::Scan(_)))
+        {
+            self.scan.uncertain();
+        }
         self.backlog.clear();
         self.running.clear();
         self.credits = 1;
@@ -340,7 +394,10 @@ impl Bridge {
     }
 
     pub fn counters(&self) -> Counters {
-        self.counters
+        Counters {
+            le_scan: self.scan.chip,
+            ..self.counters
+        }
     }
 
     /// The shadow's BD_ADDR now.
@@ -377,12 +434,35 @@ impl Bridge {
         if self.fallen.is_some() {
             return guest(shadow);
         }
-        let Some((command, kind)) = policy::forward(packet) else {
+        let accepted = shadow
+            .first()
+            .and_then(|e| Completion::of(e))
+            .is_some_and(|c| c.status == 0);
+        if opcode(packet) == LE_CREATE_CONNECTION {
             self.counters.local += 1;
-            return guest(shadow);
+            return self.refuse_connection(shadow, accepted, now);
+        }
+        let request = accepted.then(|| self.scan.note(packet)).flatten();
+        let (command, kind) = match (request, policy::forward(packet)) {
+            (Some(request), _) => {
+                let mut steps = self.scan.steps(request);
+                let Some(first) = steps.rest.pop_front() else {
+                    // A stop of a controller that does not scan.
+                    self.counters.local += 1;
+                    return guest(shadow);
+                };
+                steps.current = Some(first.clone());
+                (first, Kind::Scan(steps))
+            }
+            (None, Some((command, kind))) => (command, Kind::Forward(kind)),
+            (None, None) => {
+                self.counters.local += 1;
+                return guest(shadow);
+            }
         };
         let mut pending = Pending {
             opcode: opcode(packet),
+            chip_opcode: command.opcode(),
             parameters: packet[3..].to_vec(),
             kind,
             shadow,
@@ -412,6 +492,28 @@ impl Bridge {
         };
         self.pending = Some(pending);
         steps
+    }
+
+    /// The guest's LE Create Connection, which the shadow `accepted` and
+    /// answered with `shadow`: refused with Command Disallowed, as milestone
+    /// 2 lends no connection, the shadow's initiating ended, so the guest
+    /// never waits on a connection that cannot come. A command the shadow
+    /// refused keeps the shadow's answer.
+    fn refuse_connection(&mut self, shadow: Vec<Vec<u8>>, accepted: bool, now: u64) -> Vec<Step> {
+        if !accepted {
+            return guest(shadow);
+        }
+        self.shadow_only(LE_CREATE_CONNECTION_CANCEL, &[], now);
+        self.counters.le_connections_refused += 1;
+        let [low, high] = LE_CREATE_CONNECTION.to_le_bytes();
+        vec![Step::Guest(vec![
+            COMMAND_STATUS,
+            4,
+            scan::COMMAND_DISALLOWED,
+            1,
+            low,
+            high,
+        ])]
     }
 
     /// The command waiting for a credit, once the controller has one.
@@ -497,7 +599,7 @@ impl Bridge {
             let completion = Completion::of(event);
             let pending = completion.as_ref().and_then(|completion| {
                 self.pending
-                    .take_if(|p| p.unsent.is_none() && p.opcode == completion.opcode)
+                    .take_if(|p| p.unsent.is_none() && p.chip_opcode == completion.opcode)
             });
             let (Some(completion), Some(pending)) = (completion, pending) else {
                 // Credits alone (opcode 0, no status), or the answer to a
@@ -507,13 +609,36 @@ impl Bridge {
             };
             return self.answer(pending, &completion, now);
         }
+        let reports = scan::reports(event);
         if self.resync {
             self.counters.dropped += 1;
+            if let Some(reports) = reports {
+                self.counters.le_reports_dropped += reports.forwarded + reports.dropped;
+            }
             return Vec::new();
+        }
+        if let Some(reports) = reports {
+            return self.reports(reports);
         }
         self.follow(event, now);
         self.counters.passed += 1;
         vec![Step::Guest(event.to_vec())]
+    }
+
+    /// The controller's advertising reports: the guest's while its scan
+    /// runs, as the shadow says, and dropped while it does not, such as
+    /// those the controller sent before it took a stop.
+    fn reports(&mut self, reports: scan::Reports) -> Vec<Step> {
+        let c = &mut self.counters;
+        if self.shadow.air().scanning.is_none() || reports.events.is_empty() {
+            c.dropped += 1;
+            c.le_reports_dropped += reports.forwarded + reports.dropped;
+            return Vec::new();
+        }
+        c.passed += reports.events.len() as u64;
+        c.le_reports_forwarded += reports.forwarded;
+        c.le_reports_dropped += reports.dropped;
+        guest(reports.events)
     }
 
     /// The shadow ends what the controller's event ends, so that after a
@@ -560,6 +685,7 @@ impl Bridge {
             }
             (RESET, _) if chip.status == 0 => {
                 self.running.clear();
+                self.scan.reset();
                 self.started = true;
             }
             _ => {}
@@ -586,8 +712,12 @@ impl Bridge {
     }
 
     fn answer(&mut self, pending: Pending, chip: &Completion<'_>, now: u64) -> Vec<Step> {
+        let kind = match pending.kind {
+            Kind::Forward(kind) => kind,
+            Kind::Scan(_) => return self.scan_step(pending, chip, now),
+        };
         let shadow = pending.shadow.first().and_then(|e| Completion::of(e));
-        match policy::answer(pending.kind, shadow.as_ref(), chip) {
+        match policy::answer(kind, shadow.as_ref(), chip) {
             Ok(returns) => {
                 self.follow_answer(&pending, chip, now);
                 self.counters.passed += 1;
@@ -600,6 +730,57 @@ impl Bridge {
                 self.fall(cause, now)
             }
         }
+    }
+
+    /// The controller answered a step of the guest's scan change: the next
+    /// step goes to it, or, after the last, the guest gets the shadow's
+    /// answer to its command. A step that fails falls back, the guest
+    /// getting the shadow's answer.
+    fn scan_step(&mut self, mut pending: Pending, chip: &Completion<'_>, now: u64) -> Vec<Step> {
+        let Kind::Scan(steps) = &mut pending.kind else {
+            unreachable!("a scan change");
+        };
+        let step = steps.current.take().expect("a step in flight");
+        let cause = if chip.code != COMMAND_COMPLETE || !chip.returns.is_empty() {
+            Some(Cause::Malformed)
+        } else if !scan::step_succeeded(&step, chip.status) {
+            Some(Cause::ScanRefused {
+                step: step.opcode(),
+                status: chip.status,
+            })
+        } else {
+            None
+        };
+        if let Some(cause) = cause {
+            self.scan.uncertain();
+            self.pending = Some(pending);
+            return self.fall(cause, now);
+        }
+        let started = self.scan.chip.is_none();
+        self.scan.answered(&step, steps.request);
+        if started && self.scan.chip.is_some() {
+            self.counters.le_scans += 1;
+            self.counters.le_last_scan = self.scan.chip;
+        }
+        if let Some(next) = steps.rest.pop_front() {
+            steps.current = Some(next.clone());
+            pending.chip_opcode = next.opcode();
+            pending.deadline = now.saturating_add(DEADLINE);
+            self.counters.forwarded += 1;
+            let sent = if self.credits == 0 {
+                pending.unsent = Some(next);
+                Vec::new()
+            } else {
+                self.credits -= 1;
+                vec![Step::Chip(next)]
+            };
+            self.pending = Some(pending);
+            return sent;
+        }
+        self.counters.passed += 1;
+        let mut steps = guest(pending.shadow);
+        steps.extend(self.next(now));
+        steps
     }
 
     /// The system count is `now`: a forwarded command past its deadline

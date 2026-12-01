@@ -364,7 +364,8 @@ fn returns(events: &[Vec<u8>]) -> Vec<u8> {
 /// and a controller that has everything the model lists gets, at every
 /// step, the pure model's event, status and return length, and the same
 /// returns but for the controller's own address and ACL buffers. Only the
-/// listed standard commands reach the controller, in order.
+/// listed standard commands reach the controller, in order, and the first
+/// LE scan's start and stop as the standard scan commands.
 #[test]
 fn bluetoothds_start_up_through_the_bridge_answers_as_the_model_does() {
     let mut model = Model::new(ADDRESS);
@@ -400,7 +401,17 @@ fn bluetoothds_start_up_through_the_bridge_answers_as_the_model_does() {
         chip.opcodes(),
         [
             0x0c03, 0x1002, 0x1009, 0x1003, 0x2003, 0x0c01, 0x2001, 0x0c56, 0x0c6d, 0x1005, 0x0c5b,
-            0x0c24, 0x0c23, 0x0c13, 0x0c14, 0x0c18, 0x0c45, 0x0c52,
+            0x0c24, 0x0c23, 0x0c13, 0x0c14, 0x0c18, 0x0c45, 0x0c52, 0x200b, 0x200c, 0x200c,
+        ]
+    );
+    // The main core's parameters, passive, 300 ms every 30 ms; started with
+    // the duplicate filter, then stopped.
+    assert_eq!(
+        chip.received[18..],
+        [
+            packet(0x200b, &[0, 0xe0, 0x01, 0x30, 0x00, 0, 0]),
+            packet(0x200c, &[1, 1]),
+            packet(0x200c, &[0, 0]),
         ]
     );
     // The module's identity stays: Core 4.0 Broadcom, chip id 73, its IDs.
@@ -410,7 +421,7 @@ fn bluetoothds_start_up_through_the_bridge_answers_as_the_model_does() {
     assert_eq!(verbose[0], 73);
     let product = returns(&exchange(&mut bridge, &mut chip, &packet(0xfc5a, &[])));
     assert_eq!(product, [0xac, 0x05, 0x8f, 0x82]);
-    assert_eq!(chip.opcodes().len(), 18);
+    assert_eq!(chip.opcodes().len(), 21);
 }
 
 /// The capabilities the guest reads are the model's, less what the

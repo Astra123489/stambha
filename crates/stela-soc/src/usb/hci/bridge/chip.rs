@@ -10,9 +10,13 @@
 //! Its air holds the devices in range ([`Responder`]): an inquiry reports
 //! each in the inquiry mode the host set, then completes; a remote name
 //! request gives a device's name, or Page Timeout for an address no device
-//! has. It can also stall at a command, refuse one, fail as a transport, and
-//! send what Realtek firmware may after a reset (a vendor event and credits
-//! alone). It implements [`HostController`], with the test's clock.
+//! has. Its LE air holds advertisers ([`Advertiser`]): an LE scan reports
+//! each, its scan response too when the scan is active, once with the
+//! duplicate filter and twice without, as legacy LE Advertising Reports or,
+//! when set, as LE Extended Advertising Reports of legacy PDUs. It can also
+//! stall at a command, refuse one, fail as a transport, and send what
+//! Realtek firmware may after a reset (a vendor event and credits alone).
+//! It implements [`HostController`], with the test's clock.
 use super::link::{HostController, Packet};
 use crate::{counter::FREQUENCY_HZ, usb::hci::Outbound};
 use alloc::{string::String, vec, vec::Vec};
@@ -24,9 +28,12 @@ const INQUIRY_RESULT: u8 = 0x02;
 const REMOTE_NAME_REQUEST_COMPLETE: u8 = 0x07;
 const INQUIRY_RESULT_WITH_RSSI: u8 = 0x22;
 const EXTENDED_INQUIRY_RESULT: u8 = 0x2f;
+const LE_META: u8 = 0x3e;
 const SUCCESS: u8 = 0x00;
 const UNKNOWN_COMMAND: u8 = 0x01;
 const PAGE_TIMEOUT: u8 = 0x04;
+const COMMAND_DISALLOWED: u8 = 0x0c;
+const INVALID_PARAMETERS: u8 = 0x12;
 /// System counts in a baseband slot, 625 us, and an inquiry length unit.
 const SLOT: u64 = FREQUENCY_HZ * 625 / 1_000_000;
 const INQUIRY_UNIT: u64 = 2048 * SLOT;
@@ -146,12 +153,76 @@ pub fn name_complete(status: u8, address: [u8; 6], name: &[u8]) -> Vec<u8> {
     event(REMOTE_NAME_REQUEST_COMPLETE, &p)
 }
 
+/// An LE advertiser in range: ADV_IND whose data names it, and a scan
+/// response.
+#[derive(Debug, Clone)]
+pub struct Advertiser {
+    pub address: [u8; 6],
+    /// Random (1) or public (0) address.
+    pub address_type: u8,
+    pub data: Vec<u8>,
+    pub response: Vec<u8>,
+    pub rssi: i8,
+}
+
+impl Advertiser {
+    /// An advertiser whose data are LE General Discoverable flags and
+    /// `name`, its scan response a TX power level.
+    pub fn new(last: u8, name: &str) -> Self {
+        let mut data = vec![2, 0x01, 0x06, name.len() as u8 + 1, 0x09];
+        data.extend_from_slice(name.as_bytes());
+        Self {
+            address: [last, 0x55, 0x66, 0x77, 0x88, 0xc0],
+            address_type: 1,
+            data,
+            response: vec![2, 0x0a, 0x08],
+            rssi: -50 - (last % 40) as i8,
+        }
+    }
+
+    /// Its legacy LE Advertising Report (Vol 4 Part E 7.7.65.2): ADV_IND,
+    /// or its scan response.
+    pub fn report(&self, response: bool) -> Vec<u8> {
+        let (kind, data) = match response {
+            false => (0x00, &self.data),
+            true => (0x04, &self.response),
+        };
+        let mut p = vec![0x02, 1, kind, self.address_type];
+        p.extend_from_slice(&self.address);
+        p.push(data.len() as u8);
+        p.extend_from_slice(data);
+        p.push(self.rssi as u8);
+        event(LE_META, &p)
+    }
+
+    /// The same as an LE Extended Advertising Report (7.7.65.13) of a
+    /// legacy PDU: ADV_IND (0x13), or the scan response to it (0x1B).
+    pub fn extended(&self, response: bool) -> Vec<u8> {
+        let (kind, data): (u16, _) = match response {
+            false => (0x13, &self.data),
+            true => (0x1b, &self.response),
+        };
+        let mut p = vec![0x0d, 1];
+        p.extend_from_slice(&kind.to_le_bytes());
+        p.push(self.address_type);
+        p.extend_from_slice(&self.address);
+        // LE 1M, no secondary PHY, no SID, no Tx power, the RSSI, no
+        // periodic advertising, no direct address.
+        p.extend_from_slice(&[0x01, 0x00, 0xff, 0x7f, self.rssi as u8, 0, 0, 0]);
+        p.extend_from_slice(&[0; 6]);
+        p.push(data.len() as u8);
+        p.extend_from_slice(data);
+        event(LE_META, &p)
+    }
+}
+
 /// What a scheduled event belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tag {
     Answer,
     Inquiry,
     Name,
+    Scan,
 }
 
 /// The stand-in controller.
@@ -168,9 +239,16 @@ pub struct Chip {
     pub features: [u8; 8],
     pub buffers: [u8; 7],
     /// The devices in range, and how long after each other they answer an
-    /// inquiry.
+    /// inquiry or are heard by a scan.
     pub air: Vec<Responder>,
     pub response: u64,
+    /// The LE advertisers in range, and whether a scan reports them as LE
+    /// Extended Advertising Reports.
+    pub advertisers: Vec<Advertiser>,
+    pub extended_reports: bool,
+    /// The LE scan running: whether active, and whether it filters
+    /// duplicates.
+    pub scanning: Option<(bool, bool)>,
     /// The system count now, which the test sets.
     pub now: u64,
     /// A command it never answers, from the given time it is sent (1: the
@@ -206,6 +284,9 @@ impl Chip {
             buffers: BUFFERS,
             air: Vec::new(),
             response: RESPONSE,
+            advertisers: Vec::new(),
+            extended_reports: false,
+            scanning: None,
             now: 0,
             stall: None,
             refuse: None,
@@ -257,6 +338,13 @@ impl Chip {
             .rev()
             .find(|(opcode, _)| *opcode == write)
             .map_or_else(|| default.to_vec(), |(_, p)| p.clone())
+    }
+
+    fn form(&self, advertiser: &Advertiser, response: bool) -> Vec<u8> {
+        match self.extended_reports {
+            false => advertiser.report(response),
+            true => advertiser.extended(response),
+        }
     }
 
     fn ok(&self, opcode: u16, returns: &[u8]) -> Vec<Vec<u8>> {
@@ -341,6 +429,7 @@ impl Chip {
             0x0c03 => {
                 self.written.clear();
                 self.scheduled.clear();
+                self.scanning = None;
                 self.local_name = vec![0; 248];
                 self.eir = vec![0; 241];
                 let mut events = self.ok(opcode, &[]);
@@ -382,6 +471,55 @@ impl Chip {
             0x1009 => self.ok(opcode, &ADDRESS),
             0x2002 => self.ok(opcode, &[0xfb, 0x00, 0x08]),
             0x2003 => self.ok(opcode, &LE_FEATURES),
+            // LE Set Scan Parameters (7.8.10): not while scanning.
+            0x200b => {
+                let (interval, window) = (
+                    u16::from_le_bytes([p[1], p[2]]),
+                    u16::from_le_bytes([p[3], p[4]]),
+                );
+                if self.scanning.is_some() {
+                    return vec![self.complete(opcode, COMMAND_DISALLOWED, &[])];
+                }
+                if p[0] > 1
+                    || !(0x0004..=0x4000).contains(&interval)
+                    || !(0x0004..=0x4000).contains(&window)
+                    || window > interval
+                {
+                    return vec![self.complete(opcode, INVALID_PARAMETERS, &[])];
+                }
+                self.written.push((opcode, p));
+                self.ok(opcode, &[])
+            }
+            // LE Set Scan Enable (7.8.11): a start hears each advertiser
+            // in turn; a stop, of a scan or of none, hears nothing more.
+            0x200c => match p[0] {
+                0 => {
+                    self.scanning = None;
+                    self.scheduled.retain(|s| s.1 != Tag::Scan);
+                    self.ok(opcode, &[])
+                }
+                1 => {
+                    let active = self.stored(0x200b, &[0; 7])[0] == 1;
+                    let filtered = p[1] == 1;
+                    self.scanning = Some((active, filtered));
+                    self.scheduled.retain(|s| s.1 != Tag::Scan);
+                    let rounds = if filtered { 1 } else { 2 };
+                    let mut heard = Vec::new();
+                    for _ in 0..rounds {
+                        for advertiser in &self.advertisers {
+                            heard.push(self.form(advertiser, false));
+                            if active {
+                                heard.push(self.form(advertiser, true));
+                            }
+                        }
+                    }
+                    for (at, report) in (1..).zip(heard) {
+                        self.schedule(at * self.response, Tag::Scan, report);
+                    }
+                    self.ok(opcode, &[])
+                }
+                _ => vec![self.complete(opcode, INVALID_PARAMETERS, &[])],
+            },
             _ => vec![self.complete(opcode, UNKNOWN_COMMAND, &[])],
         }
     }
