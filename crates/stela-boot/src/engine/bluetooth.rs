@@ -164,14 +164,54 @@ pub struct HostBluetooth {
     restarts: u64,
 }
 
+/// The longest a USB controller's shutdown ([`UsbHci::shutdown`]) waits
+/// for its answer: a restart or power-off never waits longer on it.
+const SHUTDOWN_BUDGET_US: u64 = 500_000;
+
 /// The controller is dropped in the loader's root. An install runs without
 /// host input and drops the controller it found right after the device
 /// start; a USB controller's drop closes its endpoints through the xHCI,
-/// whose registers only that root maps.
+/// whose registers only that root maps. A USB controller is first sent
+/// what Linux's driver sends it when it closes it (`hdev->shutdown`: HCI
+/// Reset, or MediaTek's WMT function off), so the system started next,
+/// Windows on a dual-boot PC, finds it as Linux leaves it, not with the
+/// firmware this boot loaded running its radio. A boot whose guest has the
+/// model lets the controller go right after the device start; one that
+/// lends it lets it go as the PC restarts or powers off
+/// (`service::Service::stop`).
 impl Drop for HostBluetooth {
     fn drop(&mut self) {
-        let controller = core::mem::replace(&mut self.controller, Controller::Modeled);
-        super::network::in_loader_root(self.root, || drop(controller));
+        let mut controller = core::mem::replace(&mut self.controller, Controller::Modeled);
+        let (location, failed) = (core::mem::take(&mut self.location), self.failed);
+        super::network::in_loader_root(self.root, || {
+            if let Controller::Usb(hci) = &mut controller
+                && !failed
+            {
+                shutdown(hci, &location);
+            }
+            drop(controller)
+        });
+    }
+}
+
+/// Send `hci` Linux's shutdown and say what it answered.
+fn shutdown(hci: &mut UsbHci, location: &str) {
+    match hci.shutdown(SHUTDOWN_BUDGET_US) {
+        Ok(done) => {
+            let status = done
+                .status
+                .map_or(String::new(), |status| format!(" status={status:#04x}"));
+            output::arguments(format_args!(
+                "BLUETOOTH host controller {location} shut down as Linux closes it: {}{status} \
+                 in {} ms\n",
+                done.plan.name(),
+                done.took_us / 1000
+            ));
+        }
+        Err(error) => output::arguments(format_args!(
+            "BLUETOOTH host controller {location} shutdown as Linux closes it failed: {error}; \
+             it is left as it is\n"
+        )),
     }
 }
 

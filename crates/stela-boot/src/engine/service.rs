@@ -221,6 +221,9 @@ impl Service {
         }
         #[cfg(feature = "nvk")]
         super::gpu::gate::stop(|| self.devices.serve(|devices| devices.stop_gpu_gates()));
+        // A host Bluetooth controller lent to the guest is shut down as
+        // Linux closes one, so the next system finds it (its drop).
+        drop(self.bluetooth.take());
     }
 
     /// One service: its quick parts first, the restore's copy of what it
