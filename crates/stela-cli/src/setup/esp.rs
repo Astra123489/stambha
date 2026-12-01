@@ -48,10 +48,12 @@ pub(crate) enum Command {
     Install(Install),
     /// Take back what `install` put on an EFI partition
     Remove(Remove),
+    /// List the firmware's boot entries, and prune Stambha's down to one
+    Entries(Entries),
 }
 
 impl Command {
-    pub(super) fn request(self) -> (super::Action, PathBuf) {
+    pub(super) fn request(self) -> (super::Action, Option<PathBuf>) {
         match self {
             Self::Install(command) => (
                 super::Action::EspInstall {
@@ -61,13 +63,21 @@ impl Command {
                     description: command.description,
                     no_boot_entry: command.no_boot_entry,
                 },
-                command.esp,
+                Some(command.esp),
             ),
             Self::Remove(command) => (
                 super::Action::EspRemove {
                     boot_entry: !command.keep_boot_entry,
                 },
-                command.esp,
+                Some(command.esp),
+            ),
+            // These read the firmware's variables, which name no partition.
+            Self::Entries(command) => (
+                super::Action::EspEntries {
+                    prune: command.prune,
+                    description: command.description,
+                },
+                None,
             ),
         }
     }
@@ -105,6 +115,16 @@ pub(crate) struct Remove {
     pub(super) keep_boot_entry: bool,
 }
 
+#[derive(Args)]
+pub(crate) struct Entries {
+    /// Remove every entry naming Stambha's loader but one
+    #[arg(long)]
+    pub(super) prune: bool,
+    /// The entry `--prune` keeps when several name the loader
+    #[arg(long, default_value = DESCRIPTION, requires = "prune")]
+    pub(super) description: String,
+}
+
 /// The EFI partition a command acts on, checked to be one.
 struct Target {
     root: PathBuf,
@@ -129,7 +149,8 @@ struct Record {
     description: String,
 }
 
-/// Run the command line's `esp install` or `esp remove`; return its report.
+/// Run the command line's `esp install`, `esp remove` or `esp entries`;
+/// return its report.
 pub(super) fn run(
     environment: &Environment<'_>,
     esp: &Path,
@@ -139,8 +160,49 @@ pub(super) fn run(
     match action {
         super::Action::EspInstall { .. } => install(environment, esp, action, dry_run),
         super::Action::EspRemove { .. } => remove(environment, esp, action, dry_run),
+        super::Action::EspEntries { prune, description } => entries(*prune, description, dry_run),
         _ => bail!("not an EFI partition command"),
     }
+}
+
+/// The firmware's boot entries, or the ones naming the loader pruned down to
+/// one. Neither reads a partition: the firmware's variables name every one.
+fn entries(prune: bool, description: &str, dry_run: bool) -> Result<String> {
+    if prune {
+        return super::esp_boot::prune(description, dry_run);
+    }
+    let listed = super::esp_boot::list()?;
+    if listed.is_empty() {
+        return Ok("The firmware holds no boot entries.\n".to_owned());
+    }
+    let width = listed
+        .iter()
+        .map(|entry| entry.description.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut report = String::from("The firmware's boot entries, in the order it starts them:\n");
+    for entry in &listed {
+        report.push_str(&format!(
+            "  Boot{:04X}  \"{:<width$}\"  {}{}\n",
+            entry.number,
+            entry.description,
+            entry.file.as_deref().unwrap_or("(the whole device)"),
+            match entry.ours {
+                true => "   <- Stambha's loader",
+                false => "",
+            },
+            width = width,
+        ));
+    }
+    let ours = listed.iter().filter(|entry| entry.ours).count();
+    if ours > 1 {
+        report.push_str(&format!(
+            "\n{ours} entries name Stambha's loader, which starts the same macOS whichever the \
+             firmware picks. `stambha esp entries --prune` keeps one and leaves every other \
+             entry as it is.\n"
+        ));
+    }
+    Ok(report)
 }
 
 /// Install the loader, its settings and the boot entry; return a report.

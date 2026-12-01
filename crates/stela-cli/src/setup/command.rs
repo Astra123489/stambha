@@ -107,7 +107,7 @@ impl Command {
                 let (action, target) = command.request();
                 Request {
                     action,
-                    usb: target,
+                    usb: target.unwrap_or_default(),
                     ..Request::default()
                 }
             }

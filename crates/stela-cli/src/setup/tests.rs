@@ -8084,6 +8084,10 @@ pub(super) fn command_of(action: &Action) -> &'static str {
         Action::HostFirmwareInstall(_) => "firmware install",
         Action::EspInstall { .. } => "esp install",
         Action::EspRemove { .. } => "esp remove",
+        Action::EspEntries { prune, .. } => match prune {
+            true => "esp entries --prune",
+            false => "esp entries",
+        },
     }
 }
 

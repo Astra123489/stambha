@@ -514,6 +514,12 @@ enum Action {
     EspRemove {
         boot_entry: bool,
     },
+    /// `esp entries`: the firmware's own boot entries, and pruning the ones
+    /// naming Stambha's loader down to one.
+    EspEntries {
+        prune: bool,
+        description: String,
+    },
 }
 
 /// One `stela` command: its action and the options it was given
@@ -826,6 +832,7 @@ fn finds_usb(action: &Action) -> bool {
             // These name an EFI partition, not a stick.
             | Action::EspInstall { .. }
             | Action::EspRemove { .. }
+            | Action::EspEntries { .. }
     )
 }
 
@@ -1256,7 +1263,7 @@ impl Request {
             Action::Uninstall => return uninstall(environment, &self.usb, self.dry_run),
             // These act on an EFI partition, not a stick, so they read no
             // setup record: `self.usb` is the partition they name.
-            Action::EspInstall { .. } | Action::EspRemove { .. } => {
+            Action::EspInstall { .. } | Action::EspRemove { .. } | Action::EspEntries { .. } => {
                 return esp::run(environment, &self.usb, &action, self.dry_run);
             }
             _ => {}
@@ -1405,7 +1412,8 @@ impl Request {
             | Action::Status
             | Action::Uninstall
             | Action::EspInstall { .. }
-            | Action::EspRemove { .. } => {
+            | Action::EspRemove { .. }
+            | Action::EspEntries { .. } => {
                 unreachable!("these run without the setup record")
             }
         }

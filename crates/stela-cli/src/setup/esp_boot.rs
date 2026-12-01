@@ -41,7 +41,20 @@ pub(super) struct Attached {
 
 /// An `EFI_LOAD_OPTION`, as this module reads one back.
 struct Entry {
+    description: String,
     device_path: Vec<u8>,
+}
+
+/// An entry the firmware holds, as [`list`] reads it.
+pub(super) struct Listed {
+    /// Its `Boot####` number.
+    pub(super) number: u16,
+    /// Its description, which the firmware's menu shows.
+    pub(super) description: String,
+    /// The file it starts, when it names one.
+    pub(super) file: Option<String>,
+    /// Whether it starts Stambha's loader.
+    pub(super) ours: bool,
 }
 
 /// The load option's bytes for `description` and `device_path`, without the
@@ -142,8 +155,44 @@ fn file_path_of(device_path: &[u8]) -> Option<String> {
 fn parse(bytes: &[u8]) -> Option<Entry> {
     let option = stela_loader::firmware_boot::LoadOption::parse(bytes).ok()?;
     Some(Entry {
+        description: option.description.clone(),
         device_path: option.device_path.clone(),
     })
+}
+
+/// Whether `path` names the loader this module writes, in the case the
+/// firmware may have stored it: a FAT partition does not tell case.
+fn names_loader(path: &str) -> bool {
+    path.eq_ignore_ascii_case(LOADER)
+}
+
+/// The entry numbers `BootOrder` holds, first boot first.
+fn numbers(order: &[u8]) -> Vec<u16> {
+    order
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect()
+}
+
+/// Which of `entries` — those naming the loader, in `BootOrder` — to keep
+/// and which to remove. The one `description` names is kept, so a list left
+/// by an older install is reduced to the entry an install today writes;
+/// otherwise the first is, as the firmware would start it first.
+fn plan(entries: &[(u16, String)], description: &str) -> (Option<u16>, Vec<u16>) {
+    let keep = entries
+        .iter()
+        .position(|(_, said)| said == description)
+        .unwrap_or(0);
+    let kept = entries.get(keep).map(|(number, _)| *number);
+    let removed = entries
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != keep)
+        .map(|(_, (number, _))| *number)
+        .collect();
+    (kept, removed)
 }
 
 /// The partition number an identifier ends with: `disk0s1` and `nvme0n1p1`
@@ -195,6 +244,18 @@ pub(super) fn detach(number: u16) -> Result<()> {
     platform::detach(number)
 }
 
+/// Every entry the firmware holds, in the order it starts them.
+pub(super) fn list() -> Result<Vec<Listed>> {
+    platform::list()
+}
+
+/// Remove every entry naming the loader but one, keeping the one
+/// `description` names when a list left by older installs holds several;
+/// return a report.
+pub(super) fn prune(description: &str, dry_run: bool) -> Result<String> {
+    platform::prune(description, dry_run)
+}
+
 /// The firmware's variables, as the platform keeps them.
 mod platform {
     use super::*;
@@ -205,12 +266,7 @@ mod platform {
 
     pub(super) fn attach(description: &str, bytes: &[u8]) -> Result<Attached> {
         let order = read("BootOrder")?.unwrap_or_default();
-        let mut numbers: Vec<u16> = order
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect();
+        let mut numbers = numbers(&order);
         // An entry already naming the loader is rewritten where it stands,
         // so repeated installs do not fill the firmware's list.
         for number in &numbers {
@@ -218,9 +274,11 @@ mod platform {
             let Some(existing) = read(&name)? else {
                 continue;
             };
-            if parse(&existing)
-                .is_some_and(|entry| file_path_of(&entry.device_path).as_deref() == Some(LOADER))
-            {
+            if parse(&existing).is_some_and(|entry| {
+                file_path_of(&entry.device_path)
+                    .as_deref()
+                    .is_some_and(names_loader)
+            }) {
                 write(&name, bytes)?;
                 return Ok(Attached {
                     said: format!("rewritten (Boot{number:04X}, \"{description}\")"),
@@ -249,11 +307,8 @@ mod platform {
     pub(super) fn detach(number: u16) -> Result<()> {
         let name = format!("Boot{number:04X}");
         let order = read("BootOrder")?.unwrap_or_default();
-        let kept: Vec<u16> = order
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
+        let kept: Vec<u16> = numbers(&order)
+            .into_iter()
             .filter(|entry| *entry != number)
             .collect();
         if kept.len() != order.len() / 2 {
@@ -264,6 +319,84 @@ mod platform {
             write("BootOrder", &bytes)?;
         }
         remove(&name)
+    }
+
+    pub(super) fn list() -> Result<Vec<Listed>> {
+        let order = read("BootOrder")?.unwrap_or_default();
+        let mut listed = Vec::new();
+        for number in numbers(&order) {
+            let name = format!("Boot{number:04X}");
+            let Some(bytes) = read(&name)? else {
+                continue;
+            };
+            // An entry this module cannot read is one the firmware still
+            // holds, so it is skipped rather than failing the list.
+            let Some(entry) = parse(&bytes) else {
+                continue;
+            };
+            let file = file_path_of(&entry.device_path);
+            listed.push(Listed {
+                number,
+                ours: file.as_deref().is_some_and(names_loader),
+                description: entry.description,
+                file,
+            });
+        }
+        Ok(listed)
+    }
+
+    pub(super) fn prune(description: &str, dry_run: bool) -> Result<String> {
+        let order = read("BootOrder")?.unwrap_or_default();
+        let mut ours = Vec::new();
+        for number in numbers(&order) {
+            let name = format!("Boot{number:04X}");
+            let Some(bytes) = read(&name)? else {
+                continue;
+            };
+            let Some(entry) = parse(&bytes) else {
+                continue;
+            };
+            if file_path_of(&entry.device_path)
+                .as_deref()
+                .is_some_and(names_loader)
+            {
+                ours.push((number, entry.description));
+            }
+        }
+        if ours.is_empty() {
+            return Ok(
+                "The firmware holds no entry naming \\EFI\\stela\\stela.efi, so there is nothing to \
+                 prune. `stambha esp install` writes one.\n"
+                    .to_owned(),
+            );
+        }
+        let (kept, removed) = plan(&ours, description);
+        let mut report = String::new();
+        if let Some((number, said)) = ours.iter().find(|(number, _)| Some(*number) == kept) {
+            report.push_str(&format!("keeping    Boot{number:04X} \"{said}\"\n"));
+        }
+        for number in &removed {
+            let said = ours
+                .iter()
+                .find(|(candidate, _)| candidate == number)
+                .map_or("", |(_, said)| said.as_str());
+            // The entries are removed one at a time, so a firmware that
+            // refuses one leaves the others as they were.
+            if !dry_run {
+                detach(*number)?;
+            }
+            report.push_str(&format!(
+                "{} Boot{number:04X} \"{said}\"\n",
+                match dry_run {
+                    true => "would drop",
+                    false => "dropped   ",
+                }
+            ));
+        }
+        if removed.is_empty() {
+            report.push_str("nothing to prune: one entry names the loader\n");
+        }
+        Ok(report)
     }
 
     /// Read firmware variable `name`; `None` when the firmware has none.
@@ -299,6 +432,9 @@ mod platform {
         const GLOBAL: &str = "{8be4df61-93ca-11d2-aa0d-00e098032b8c}";
         /// `ERROR_ENVVAR_NOT_FOUND`: the firmware has no such variable.
         const NOT_FOUND: i32 = 203;
+        /// `ERROR_NOT_ALL_ASSIGNED`: the token holds none of the privileges
+        /// asked for, which a window that is not an administrator's is.
+        const NOT_ALL_ASSIGNED: i32 = 1300;
 
         fn wide(text: &str) -> Vec<u16> {
             OsStr::new(text).encode_wide().chain(Some(0)).collect()
@@ -352,6 +488,17 @@ mod platform {
                 CloseHandle(token);
                 if adjusted == 0 {
                     bail!("cannot enable SeSystemEnvironmentPrivilege: {error}");
+                }
+                // `AdjustTokenPrivileges` reports success while enabling
+                // nothing when the token does not hold the privilege, which
+                // is what a window that is not an administrator's looks
+                // like: the calls after this would fail with a bare 1314.
+                if error.raw_os_error() == Some(NOT_ALL_ASSIGNED) {
+                    bail!(
+                        "this window is not an administrator's, and the firmware's variables are \
+                         out of reach without one. Open PowerShell with `Run as administrator` \
+                         and run this again."
+                    );
                 }
                 Ok(())
             }
@@ -564,6 +711,36 @@ mod tests {
         assert_eq!(number_in("nvme0n1p1"), 1);
         assert_eq!(number_in("sda2"), 2);
         assert_eq!(number_in("disk3s12"), 12);
+    }
+
+    /// A list left by older installs is reduced to the entry an install
+    /// today writes, and no other system's entry is ever among those.
+    #[test]
+    fn pruning_keeps_the_entry_an_install_writes() {
+        let entries = vec![
+            (0x0001, "Stela".to_owned()),
+            (0x0002, "Stambha".to_owned()),
+            (0x0003, "Stambha".to_owned()),
+        ];
+        let (kept, removed) = plan(&entries, "Stambha");
+        assert_eq!(kept, Some(0x0002));
+        assert_eq!(removed, vec![0x0001, 0x0003]);
+        // One entry naming the loader is kept, and nothing is removed.
+        let (kept, removed) = plan(&entries[..1], "Stambha");
+        assert_eq!(kept, Some(0x0001));
+        assert!(removed.is_empty());
+        // None names it: nothing to keep and nothing to remove.
+        assert_eq!(plan(&[], "Stambha"), (None, Vec::new()));
+    }
+
+    /// The loader's path is compared as a FAT partition holds it, where case
+    /// does not tell two names apart, and a neighbouring file is not it.
+    #[test]
+    fn the_loaders_path_compares_without_case() {
+        assert!(names_loader("\\EFI\\stela\\stela.efi"));
+        assert!(names_loader("\\efi\\STELA\\Stela.EFI"));
+        assert!(!names_loader("\\EFI\\Microsoft\\Boot\\bootmgfw.efi"));
+        assert!(!names_loader("\\EFI\\stela\\stela.efi.bak"));
     }
 
     /// The load option's bytes read back through the boot program's parser
