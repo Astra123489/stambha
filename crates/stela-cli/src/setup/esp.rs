@@ -163,16 +163,19 @@ pub(super) fn install(
     let target = target(environment.host, esp)?;
     let loader = loader(environment, image.as_deref())?;
     let settings = settings(environment.host, from.as_deref(), options.as_deref())?;
-    // Room for the loader beside the files already there, and the margin an
-    // update needs for its own copy of the loader (`efi::LOADER_MARGIN`).
-    let needed = loader.len() as u64 + (4 << 20);
+    // Room for the loader: the partition's free space, plus what the loader
+    // already there frees when it is replaced, as `efi::boot_log_bytes`
+    // counts an update's room too.
+    let installed = std::fs::metadata(target.root.join(LOADER)).map_or(0, |file| file.len());
     ensure!(
-        target.free >= needed,
-        "{} has {} free, and this needs {}. An EFI partition of 200 MB holds it; this one is \
-         full.",
+        fits(target.free, installed, loader.len() as u64),
+        "{} has {} free, and replacing its {}-byte loader frees that much more; this loader \
+         needs {} with the margin an update needs. Free space on the partition, or install a \
+         smaller --image.",
         target.root.display(),
         host::bytes_text(target.free),
-        host::bytes_text(needed)
+        host::bytes_text(installed),
+        host::bytes_text(loader.len() as u64 + (4 << 20))
     );
     if dry_run {
         return Ok(plan(
@@ -357,6 +360,13 @@ fn target(host: &dyn Host, path: &Path) -> Result<Target> {
         guid: info.guid.clone(),
         free: volume.free_bytes,
     })
+}
+
+/// Whether a `loader`-byte loader fits on a partition with `free` bytes free
+/// and an `installed`-byte loader it replaces, with the margin an update
+/// needs for its own copy of the loader.
+fn fits(free: u64, installed: u64, loader: u64) -> bool {
+    free.saturating_add(installed) >= loader + (4 << 20)
 }
 
 /// How a partition's type reads in a message: a plain name for the types a
@@ -557,6 +567,18 @@ mod tests {
             "Microsoft basic data"
         );
         assert_eq!(type_text(""), "an unnamed type");
+    }
+
+    /// The loader being replaced makes the room for the new one: the ESP
+    /// that holds a 52.7 MB loader with 79 MB free takes an 88.9 MB one,
+    /// and does not take it with no old loader to replace.
+    #[test]
+    fn a_loader_fits_when_the_one_it_replaces_makes_the_room() {
+        assert!(fits(79 << 20, 52_719_104, 88_921_600));
+        assert!(!fits(79 << 20, 0, 88_921_600));
+        // A loader as large as the partition's free space, with no margin
+        // left for the next update's copy, does not fit.
+        assert!(!fits(88_921_600, 0, 88_921_600));
     }
 
     /// No host is asked for anything by these.
