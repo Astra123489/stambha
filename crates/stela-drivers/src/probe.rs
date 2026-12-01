@@ -2010,6 +2010,13 @@ pub trait Observer {
     fn starting(&mut self, _function: &crate::bus::pci::Identity) -> Start {
         Start::Run
     }
+    /// Whether the guest's sound plays on the host (`--audio`): only then
+    /// does an HD Audio attach bind its controller and set up its codecs
+    /// (`native::hda::attach`); otherwise it stops what the firmware left
+    /// running and refuses, keeping the controller.
+    fn host_audio(&self) -> bool {
+        false
+    }
 }
 
 /// Whether a function's driver runs, as [`Observer::starting`] decides.
@@ -2073,6 +2080,7 @@ pub unsafe fn probe_observed(
     observer: &mut dyn Observer,
 ) -> Devices {
     let network_handoff = network_handoff(handoff);
+    let host_audio = observer.host_audio();
     let mut devices = Devices {
         bluetooth_platform: captures.bluetooth,
         native_services: services.is_some(),
@@ -2331,6 +2339,7 @@ pub unsafe fn probe_observed(
                                 minimum: &minimum_result,
                                 wifi: wifi_inputs.as_ref(),
                                 bridges: &bridges,
+                                host_audio,
                             },
                             &mut devices,
                         )
@@ -2951,6 +2960,8 @@ struct NativeInputs<'a> {
     wifi: Option<&'a WifiInputs<'a>>,
     /// Each PCI bridge the scan has found so far, for ACPI companion lookups.
     bridges: &'a [native::Bridge],
+    /// [`Observer::host_audio`].
+    host_audio: bool,
 }
 
 /// Attach `function` through the native driver of `kind`, recording the
@@ -3023,9 +3034,16 @@ unsafe fn attach_native(
                 }
             };
             // SAFETY: as for tg3 below; only conventional
-            // controllers, which no firmware agent drives, match.
+            // controllers, which no firmware agent drives, match, and
+            // `services` prepares the requester under the mount's cold grant.
             match unsafe {
-                native::hda::attach(services, address, inputs.handoff.clock, minimum.clone())
+                native::hda::attach(
+                    services,
+                    address,
+                    inputs.handoff.clock,
+                    minimum.clone(),
+                    inputs.host_audio,
+                )
             } {
                 Ok(host) => devices.hda_hosts.push(host),
                 Err((error, kept)) => {
