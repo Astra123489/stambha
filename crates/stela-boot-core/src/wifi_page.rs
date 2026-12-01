@@ -41,6 +41,18 @@ pub fn status_line(configured: Option<&str>, prefer: Option<&str>, saved: bool) 
     format!("Wi-Fi: {network} \u{b7} press W to change")
 }
 
+/// The startup menu's Wi-Fi tile's line: the network this boot joins first,
+/// as [`status_line`] names it, else that saved networks are on the USB,
+/// else that none is set up.
+pub fn tile_detail(configured: Option<&str>, prefer: Option<&str>, saved: bool) -> String {
+    match (configured, prefer) {
+        (Some(_), Some(prefer)) => String::from(prefer),
+        (Some(configured), None) => String::from(configured),
+        (None, _) if saved => String::from("Saved networks"),
+        (None, _) => String::from("Not set up"),
+    }
+}
+
 /// The startup menu's Wi-Fi line when no network is set up.
 pub const CHOOSE: &str = "Wi-Fi: press W to choose a network";
 
