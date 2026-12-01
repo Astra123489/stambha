@@ -96,6 +96,9 @@ pub(in super::super) struct Node {
     /// scheme ask; otherwise that read ends in a transaction error, as a
     /// USB stick on a Dell Latitude 5400 did for the old scheme.
     pub new_scheme_only: bool,
+    /// Its full (18-byte) device descriptor read ends in a transaction
+    /// error this many more times, then answers.
+    pub failed_full_descriptors: u8,
 }
 
 /// A boot keyboard (protocol 1) or mouse (2): its interrupt IN endpoint
@@ -138,6 +141,7 @@ impl Node {
             hid: None,
             serial: None,
             new_scheme_only: false,
+            failed_full_descriptors: 0,
         }
     }
     pub fn leaf(speed: u8) -> Self {
@@ -164,6 +168,7 @@ impl Node {
             hid: None,
             serial: None,
             new_scheme_only: false,
+            failed_full_descriptors: 0,
         }
     }
     /// A full-speed boot keyboard (`protocol` 1) or mouse (2).
@@ -757,6 +762,20 @@ impl Hardware {
             }
             .now_us(),
         );
+        if let Some(node) = self.nodes.get_mut(&route)
+            && node.failed_full_descriptors > 0
+            && request
+                == setup(
+                    0x80,
+                    GET_DESCRIPTOR,
+                    u16::from(DEVICE_DESCRIPTOR) << 8,
+                    0,
+                    18,
+                )
+        {
+            node.failed_full_descriptors -= 1;
+            return Err(transfer::USB_TRANSACTION_ERROR);
+        }
         if self
             .nodes
             .get(&route)

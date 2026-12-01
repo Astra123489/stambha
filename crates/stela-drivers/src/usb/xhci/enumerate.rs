@@ -308,10 +308,14 @@ fn usb2_child(hub: u8, parent: Attachment, port: u8, speed: u8) -> Attachment {
 }
 
 impl Reset {
+    /// `retry` after a try on this port failed: a USB 3 root port, which
+    /// enables by itself and is not reset for the first try, is hot-reset
+    /// then.
     async fn port(
         &mut self,
         a: &Access<'_>,
         connected: &mut Connected,
+        retry: bool,
     ) -> Result<Option<Attachment>, BlockError> {
         let root = |port, speed| Attachment {
             root_port: port,
@@ -325,7 +329,7 @@ impl Reset {
             Self::Root(port) => {
                 let clock = a.with(|c| c.clock);
                 let start = clock.now_us();
-                let speed = Controller::root_reset_with(a, *port).await;
+                let speed = Controller::root_reset_with(a, *port, retry).await;
                 connected.reset_us += clock.now_us().saturating_sub(start);
                 Ok(speed?.map(|speed| root(*port, speed)))
             }
@@ -842,7 +846,7 @@ impl Controller {
                 failures.push((format!("{location} original parent generation"), error));
                 return connected;
             }
-            let attachment = match reset.port(a, &mut connected).await {
+            let attachment = match reset.port(a, &mut connected, attempt > 0).await {
                 Ok(Some(attachment)) => attachment,
                 Ok(None) => return connected,
                 Err(error) => {
@@ -903,14 +907,22 @@ impl Controller {
         if !connected {
             return Ok(None);
         }
-        Self::root_reset_with(a, port).await
+        Self::root_reset_with(a, port, false).await
     }
 
     /// Reset a debounced root port and return its device's speed once the
     /// port is enabled, or `None` once nothing is connected.
+    ///
+    /// A USB 3 port's link trains and enables it without a reset, so the
+    /// first try sends none. `retry` hot-resets it (PR on a USB 3 port,
+    /// xHCI 1.2 4.19.5), as Linux `hub_port_init` resets the port before
+    /// every try: that resets the device a failed try left in an unknown
+    /// state and retires the failed try's upstream current reservation,
+    /// which a USB 3 port's next Address Device was otherwise refused for.
     pub(super) async fn root_reset_with(
         a: &Access<'_>,
         port: u8,
+        retry: bool,
     ) -> Result<Option<u8>, BlockError> {
         let started = a.with(|c| {
             c.check_minimum()?;
@@ -924,16 +936,17 @@ impl Controller {
             // Clear the remaining changes, so later changes are this driver's.
             c.write_port(port, portsc & PORT_CHANGES);
             let usb3 = c.port_major[usize::from(port - 1)] == 3;
+            let hot = usb3 && retry && !warm;
             if warm {
                 // Linux `hub_port_reset` warm-resets a SuperSpeed link stuck in
                 // SS.Inactive or Compliance Mode, or one that never trained.
                 c.write_port(port, WPR);
-            } else if !usb3 {
+            } else if !usb3 || hot {
                 c.write_port(port, PR);
             }
-            Ok::<_, BlockError>(Some((at, warm, usb3)))
+            Ok::<_, BlockError>(Some((at, warm, usb3, hot)))
         })?;
-        let Some((at, warm, usb3)) = started else {
+        let Some((at, warm, usb3, hot)) = started else {
             return Ok(None);
         };
         if warm {
@@ -945,7 +958,7 @@ impl Controller {
             }
             a.with(|c| c.write_port(port, WRC | PRC));
             a.minimum_wait(RESET_RECOVERY_US).await?;
-        } else if !usb3 {
+        } else if !usb3 || hot {
             if !a.wait(PORT_RESET_US, |r| r.read32(at) & PRC != 0).await {
                 return Err(BlockError::Timeout);
             }
@@ -966,7 +979,7 @@ impl Controller {
             if portsc & PED == 0 {
                 return Err(BlockError::Unsupported("root port did not enable"));
             }
-            if !usb3 || warm {
+            if !usb3 || warm || hot {
                 c.current_port_reset(None, port)?;
             }
             Ok(Some((portsc >> PORT_SPEED_SHIFT & PORT_SPEED_FIELD) as u8))
