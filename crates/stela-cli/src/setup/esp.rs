@@ -182,16 +182,19 @@ fn entries(prune: bool, description: &str, dry_run: bool) -> Result<String> {
         .unwrap_or(0);
     let mut report = String::from("The firmware's boot entries, in the order it starts them:\n");
     for entry in &listed {
+        // The description is quoted, so the padding that lines the files up
+        // goes after the closing quote rather than inside it.
+        let quoted = format!("\"{}\"", entry.description);
         report.push_str(&format!(
-            "  Boot{:04X}  \"{:<width$}\"  {}{}\n",
+            "  Boot{:04X}  {:<width$}  {}{}\n",
             entry.number,
-            entry.description,
+            quoted,
             entry.file.as_deref().unwrap_or("(the whole device)"),
             match entry.ours {
                 true => "   <- Stambha's loader",
                 false => "",
             },
-            width = width,
+            width = width + 2,
         ));
     }
     let ours = listed.iter().filter(|entry| entry.ours).count();
