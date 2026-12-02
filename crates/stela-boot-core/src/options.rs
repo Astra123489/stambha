@@ -1307,12 +1307,11 @@ impl System {
         self.pack_preload == Some(true)
     }
 
-    /// Whether the pointer is shown at the host's position: only with
-    /// `--host-cursor on`. Off by default until a boot on hardware has
-    /// confirmed the guest's absolute pointer lands where the host shows
-    /// it.
+    /// Whether the pointer is shown at the host's position: on unless
+    /// `--host-cursor off`, so a boot on hardware tries it with no edit of
+    /// the line; `--host-cursor off` gives the guest's own pointer back.
     pub fn host_cursor(&self) -> bool {
-        self.host_cursor == Some(true)
+        self.host_cursor.unwrap_or(true)
     }
 
     /// Whether i915 may start an Intel GPU's GuC: `--i915-guc`, else auto.

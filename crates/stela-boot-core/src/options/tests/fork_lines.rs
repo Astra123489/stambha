@@ -329,7 +329,7 @@ fn setup_lines_and_the_stick_s_choices_mean_what_they_meant() {
         assert!(!options.core_trial);
         assert!(options.tier2.is_none() && !options.tier2_check && !options.tier2_runs());
         assert!(options.pack_preload.is_none() && !options.pack_preload());
-        assert!(options.host_cursor.is_none() && !options.host_cursor());
+        assert!(options.host_cursor.is_none() && options.host_cursor());
         assert_eq!(options.i915_guc, None);
         assert_eq!(options.i915_guc(), crate::intel_guc::Setting::Auto);
         // No line setup or the stick writes gives the guest a speaker.
