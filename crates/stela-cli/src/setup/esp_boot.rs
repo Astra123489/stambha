@@ -64,6 +64,9 @@ pub(super) struct Listed {
     pub(super) attributes: u32,
     /// The GPT partition its device path names, when it names one.
     pub(super) partition: Option<[u8; 16]>,
+    /// That partition's first LBA and length in sectors, which tells two
+    /// entries apart when both name the loader on different volumes.
+    pub(super) span: Option<(u64, u64)>,
 }
 
 impl Listed {
@@ -153,6 +156,21 @@ fn guid_bytes(text: &str) -> Option<[u8; 16]> {
 /// The GPT partition a device path's hard-drive node names, as the boot
 /// program reads it, so a listing can say which entries share a partition.
 fn partition_of(device_path: &[u8]) -> Option<[u8; 16]> {
+    let node = hard_drive_node(device_path)?;
+    (node[41] == GUID).then(|| node[24..40].try_into().unwrap())
+}
+
+/// The partition's first LBA and its length in sectors, as the hard drive
+/// node holds them.
+fn span_of(device_path: &[u8]) -> Option<(u64, u64)> {
+    let node = hard_drive_node(device_path)?;
+    let start = u64::from_le_bytes(node[8..16].try_into().ok()?);
+    let size = u64::from_le_bytes(node[16..24].try_into().ok()?);
+    Some((start, size))
+}
+
+/// The hard drive node a device path carries, when it carries one.
+fn hard_drive_node(device_path: &[u8]) -> Option<&[u8]> {
     let mut at = 0;
     while let Some(header) = device_path.get(at..at + 4) {
         if header[0] == END.0 {
@@ -163,8 +181,8 @@ fn partition_of(device_path: &[u8]) -> Option<[u8; 16]> {
             return None;
         }
         let node = &device_path[at..at + length];
-        if header[0] == MEDIA && header[1] == HARD_DRIVE && length == 42 && node[41] == GUID {
-            return node[24..40].try_into().ok();
+        if header[0] == MEDIA && header[1] == HARD_DRIVE && length == 42 {
+            return Some(node);
         }
         at += length;
     }
@@ -410,6 +428,7 @@ mod platform {
                 file,
                 attributes: entry.attributes,
                 partition: partition_of(&entry.device_path),
+                span: span_of(&entry.device_path),
             });
         }
         Ok(listed)

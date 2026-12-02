@@ -216,10 +216,14 @@ fn entries(prune: bool, description: &str, dry_run: bool) -> Result<String> {
             (false, None) => "",
         };
         report.push_str(&format!(
-            "  Boot{:04X}  {:<width$}  {}{}\n",
+            "  Boot{:04X}  {:<width$}  {}{}{}\n",
             entry.number,
             quoted,
             entry.file.as_deref().unwrap_or("(the whole device)"),
+            match entry.span {
+                Some((start, size)) => format!("  @LBA{start}+{size}"),
+                None => String::new(),
+            },
             note,
             width = width + 2,
         ));
