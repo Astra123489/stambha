@@ -1287,7 +1287,15 @@ impl<R: Radio> Keeper<R> {
                 if R::NAME.starts_with("MT")
                     && now.saturating_sub(self.stage_since) >= JOIN_TIMEOUT_US =>
             {
-                self.failed(now, format!("{}: the association timed out", R::NAME));
+                // Where the join stood (authentication or association), and
+                // the link's own stage, for the next bring-up step.
+                let message = format!(
+                    "{}: the association timed out (station {:?}, link {:?})",
+                    R::NAME,
+                    self.link.station().phase(),
+                    stage,
+                );
+                self.failed(now, message);
             }
             State::Authenticating(_)
             | State::Joining(_)
@@ -1328,6 +1336,20 @@ impl<R: Radio> Keeper<R> {
                     }
                 }
                 Stage::Idle => self.state = State::Waiting { at: *at },
+                // MediaTek: a departure from a join the AP never answered can
+                // wait for good; name it once, with where the station stood.
+                _ if R::NAME.starts_with("MT")
+                    && !R::FAILS_THROUGH_RECEIVE
+                    && now.saturating_sub(self.stage_since) >= JOIN_TIMEOUT_US =>
+                {
+                    let message = format!(
+                        "{}: still leaving after 10 s (station {:?}, link {:?})",
+                        R::NAME,
+                        self.link.station().phase(),
+                        stage,
+                    );
+                    self.fail(message);
+                }
                 _ => {}
             },
             _ => {}
