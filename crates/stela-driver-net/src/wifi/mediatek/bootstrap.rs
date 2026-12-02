@@ -366,8 +366,11 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
             s.control
                 .enable_sleep_protection()
                 .map_err(Error::Control)?;
-            // SAFETY: mt7925_pci_probe: driver-own, WFSYS reset, then DMA init.
-            // No ring is allocated/published or engine enabled before its ACK.
+        }
+        if matches!(s.identity.chip, Chip::Mt7925 | Chip::Mt7902) {
+            // SAFETY: mt7925_pci_probe and mt7921_pci_probe: driver-own, WFSYS
+            // reset, then DMA init. No ring is allocated/published or engine
+            // enabled before its ACK.
             unsafe { s.control.initial_wfsys_reset() }
                 .await
                 .map_err(Error::Control)?;

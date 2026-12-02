@@ -233,7 +233,10 @@ fn an_open_network_joins_its_unprotected_ap_and_opens_the_port_at_association() 
             carrier |= station.carrier();
         }
         assert!(carrier);
-        let reported: Vec<_> = core::iter::from_fn(|| station.take_diagnostic()).collect();
+        // Only the join's stages, no failure.
+        let reported: Vec<_> = core::iter::from_fn(|| station.take_diagnostic())
+            .filter(|notice| !notice.contains("Wi-Fi stage:"))
+            .collect();
         assert!(reported.is_empty(), "{reported:?}");
     }
 }

@@ -328,6 +328,8 @@ const SCAN_INTERVAL_US: u64 = 5_000_000;
 const RECONNECT_US: u64 = 100_000;
 /// wpa_supplicant's 10 s authentication timeout around the handshake.
 const HANDSHAKE_TIMEOUT_US: u64 = 10_000_000;
+/// How long a MediaTek join may wait for the AP's association answer.
+const JOIN_TIMEOUT_US: u64 = 10_000_000;
 /// How long a station may take from its start to carrier: one whole scan,
 /// then authentication and association, then the 4-way handshake within
 /// its timeout. A wired PHY's wait would end before the scan does.
@@ -636,6 +638,8 @@ pub struct Keeper<R: Radio> {
     last_error: Option<String>,
     /// The stage last named in a notice, so each change of stage is logged.
     named_stage: &'static str,
+    /// When the keeper entered the stage `named_stage` names.
+    stage_since: u64,
     /// Why the radio stopped for good; the keeper no longer retries.
     lost: Option<String>,
     /// wpa_supplicant's PMKSA cache: an SAE exchange's PMK and PMKID per AP.
@@ -761,6 +765,7 @@ impl<R: Radio> Keeper<R> {
             noticed: Vec::new(),
             last_error: None,
             named_stage: "",
+            stage_since: 0,
             lost: None,
             pmksa: Vec::new(),
             resuming: None,
@@ -1145,9 +1150,12 @@ impl<R: Radio> Keeper<R> {
         };
         // MediaTek only, for its bring-up: a radio that fails through
         // receive takes a notice as a failure.
-        if !R::FAILS_THROUGH_RECEIVE && R::NAME.starts_with("MT") && stage != self.named_stage {
+        if stage != self.named_stage {
             self.named_stage = stage;
-            self.fail(format!("{}: Wi-Fi stage: {stage}", R::NAME));
+            self.stage_since = self.clock.now_us();
+            if !R::FAILS_THROUGH_RECEIVE && R::NAME.starts_with("MT") {
+                self.fail(format!("{}: Wi-Fi stage: {stage}", R::NAME));
+            }
         }
     }
 
@@ -1247,6 +1255,15 @@ impl<R: Radio> Keeper<R> {
                 self.associate(now)
             }
             State::Joining(_) if stage == Stage::Admitted => self.configure(now),
+            // MediaTek: an AP that never answers the association (or a
+            // firmware that never reports it) leaves the join waiting for
+            // good; mac80211 gives up after its few tries, and so does this.
+            State::Joining(_)
+                if R::NAME.starts_with("MT")
+                    && now.saturating_sub(self.stage_since) >= JOIN_TIMEOUT_US =>
+            {
+                self.failed(now, format!("{}: the association timed out", R::NAME));
+            }
             State::Authenticating(_)
             | State::Joining(_)
             | State::Handshake { .. }
