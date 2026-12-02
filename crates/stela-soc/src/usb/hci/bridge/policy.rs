@@ -113,12 +113,13 @@ impl Merge {
     /// The merged return parameters, of the model's length, which the
     /// controller's has.
     fn returns(self, shadow: &[u8], chip: &[u8]) -> Vec<u8> {
-        let shown = |from: usize, allow: &[u8; 8]| {
+        let shown = |from: usize, allow: [u8; 8]| -> Vec<u8> {
             shadow[from..]
                 .iter()
                 .zip(allow)
                 .zip(&chip[from..])
                 .map(|((s, a), c)| (s | a) & c)
+                .collect()
         };
         match self {
             Self::Commands => shadow
@@ -128,13 +129,9 @@ impl Merge {
                 .zip(FORWARD_MASK)
                 .map(|(((s, lent), c), forwarded)| (s | lent) & (!forwarded | c))
                 .collect(),
-            Self::Features => shown(0, &LMP_FEATURES).collect(),
+            Self::Features => shown(0, LMP_FEATURES),
             Self::ExtendedFeatures => {
-                let page = if shadow[0] == 0 {
-                    &LMP_FEATURES
-                } else {
-                    &[0; 8]
-                };
+                let page = if shadow[0] == 0 { LMP_FEATURES } else { [0; 8] };
                 shadow[..2].iter().copied().chain(shown(2, page)).collect()
             }
             Self::Buffers => {
@@ -247,37 +244,37 @@ const HANDLE: Shape = Shape::Complete { echo: 2, more: 0 };
 /// each is answered Unknown Connection Identifier in its shape
 /// ([`refusal`]), as the connections it names are gone.
 pub const LENT: &[(u16, u8, u8, u8, Shape)] = &[
-    (0x0409, 1, 0, 7, Shape::Status),  // Accept Connection Request
-    (0x040a, 1, 1, 7, Shape::Status),  // Reject Connection Request
-    (0x040b, 1, 2, 22, ADDRESS),       // Link Key Request Reply
-    (0x040c, 1, 3, 6, ADDRESS),        // Link Key Request Negative Reply
-    (0x040d, 1, 4, 23, ADDRESS),       // PIN Code Request Reply
-    (0x040e, 1, 5, 6, ADDRESS),        // PIN Code Request Negative Reply
-    (0x040f, 1, 6, 4, Shape::Status),  // Change Connection Packet Type
-    (0x0411, 1, 7, 2, Shape::Status),  // Authentication Requested
-    (0x0413, 2, 0, 3, Shape::Status),  // Set Connection Encryption
-    (0x041b, 2, 5, 2, Shape::Status),  // Read Remote Supported Features
-    (0x041c, 2, 6, 3, Shape::Status),  // Read Remote Extended Features
-    (0x041d, 2, 7, 2, Shape::Status),  // Read Remote Version Information
-    (0x041f, 3, 0, 2, Shape::Status),  // Read Clock Offset
-    (0x042b, 18, 7, 9, ADDRESS),       // IO Capability Request Reply
-    (0x042c, 19, 0, 6, ADDRESS),       // User Confirmation Request Reply
-    (0x042d, 19, 1, 6, ADDRESS),       // User Confirmation Request Negative Reply
-    (0x042e, 19, 2, 10, ADDRESS),      // User Passkey Request Reply
-    (0x042f, 19, 3, 6, ADDRESS),       // User Passkey Request Negative Reply
-    (0x0434, 20, 3, 7, ADDRESS),       // IO Capability Request Negative Reply
+    (0x0409, 1, 0, 7, Shape::Status), // Accept Connection Request
+    (0x040a, 1, 1, 7, Shape::Status), // Reject Connection Request
+    (0x040b, 1, 2, 22, ADDRESS),      // Link Key Request Reply
+    (0x040c, 1, 3, 6, ADDRESS),       // Link Key Request Negative Reply
+    (0x040d, 1, 4, 23, ADDRESS),      // PIN Code Request Reply
+    (0x040e, 1, 5, 6, ADDRESS),       // PIN Code Request Negative Reply
+    (0x040f, 1, 6, 4, Shape::Status), // Change Connection Packet Type
+    (0x0411, 1, 7, 2, Shape::Status), // Authentication Requested
+    (0x0413, 2, 0, 3, Shape::Status), // Set Connection Encryption
+    (0x041b, 2, 5, 2, Shape::Status), // Read Remote Supported Features
+    (0x041c, 2, 6, 3, Shape::Status), // Read Remote Extended Features
+    (0x041d, 2, 7, 2, Shape::Status), // Read Remote Version Information
+    (0x041f, 3, 0, 2, Shape::Status), // Read Clock Offset
+    (0x042b, 18, 7, 9, ADDRESS),      // IO Capability Request Reply
+    (0x042c, 19, 0, 6, ADDRESS),      // User Confirmation Request Reply
+    (0x042d, 19, 1, 6, ADDRESS),      // User Confirmation Request Negative Reply
+    (0x042e, 19, 2, 10, ADDRESS),     // User Passkey Request Reply
+    (0x042f, 19, 3, 6, ADDRESS),      // User Passkey Request Negative Reply
+    (0x0434, 20, 3, 7, ADDRESS),      // IO Capability Request Negative Reply
     (0x0809, 4, 7, 2, Shape::Complete { echo: 2, more: 1 }), // Role Discovery
     (0x080c, 5, 1, 2, Shape::Complete { echo: 2, more: 2 }), // Read Link Policy Settings
-    (0x080d, 5, 2, 4, HANDLE),         // Write Link Policy Settings
+    (0x080d, 5, 2, 4, HANDLE),        // Write Link Policy Settings
     (0x0c36, 11, 0, 2, Shape::Complete { echo: 2, more: 2 }), // Read Link Supervision Timeout
-    (0x0c37, 11, 1, 4, HANDLE),        // Write Link Supervision Timeout
+    (0x0c37, 11, 1, 4, HANDLE),       // Write Link Supervision Timeout
     (0x1405, 15, 5, 2, Shape::Complete { echo: 2, more: 1 }), // Read RSSI
     (0x1408, 20, 4, 2, Shape::Complete { echo: 2, more: 1 }), // Read Encryption Key Size
     (0x2013, 27, 2, 14, Shape::Status), // LE Connection Update
     (0x2016, 27, 5, 2, Shape::Status), // LE Read Remote Features
     (0x2019, 28, 0, 28, Shape::Status), // LE Enable Encryption
-    (0x201a, 28, 1, 18, HANDLE),       // LE Long Term Key Request Reply
-    (0x201b, 28, 2, 2, HANDLE),        // LE Long Term Key Request Negative Reply
+    (0x201a, 28, 1, 18, HANDLE),      // LE Long Term Key Request Reply
+    (0x201b, 28, 2, 2, HANDLE),       // LE Long Term Key Request Negative Reply
 ];
 
 /// The Supported Commands bits of [`FORWARDED`] and [`LENT`].
