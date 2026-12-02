@@ -698,3 +698,11 @@ fn the_tail_counts_characters() {
     assert_eq!(tail("lab", 10), "lab");
     assert_eq!(tail("lab", 0), "");
 }
+
+#[test]
+fn the_wifi_tile_names_the_network_joined_first_or_says_none_is_set_up() {
+    assert_eq!(tile_detail(Some("home"), None, false), "home");
+    assert_eq!(tile_detail(Some("home"), Some("cafe"), true), "cafe");
+    assert_eq!(tile_detail(None, Some("cafe"), true), "Saved networks");
+    assert_eq!(tile_detail(None, None, false), "Not set up");
+}

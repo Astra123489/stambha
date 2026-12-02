@@ -1,12 +1,14 @@
 //! The startup menu (`stela_loader::mount_interface`): when the boot volume
-//! has `choices.cfg`, `stela.efi` lists on the framebuffer, in Stela's look
-//! ([`ui`]), the entries that can start now, then the PC firmware's own
-//! boot entries (`firmware::entries`), with one highlighted. A macOS entry
+//! has `choices.cfg`, `stela.efi` shows on the framebuffer, in Stambha's
+//! look ([`ui`], `menu_page`), a tile for each entry that can start now,
+//! then for the PC firmware's own boot entries (`firmware::entries`), then
+//! for the Wi-Fi page, with one highlighted. A macOS entry
 //! is left out until a macOS is installed or while Install macOS has not
 //! prepared its SSD or the disk it chose is gone (`chosen_disk::Stale`),
-//! and Install macOS once it has (`selection::ready`). Up and Down move the
-//! highlight, Enter starts the highlighted entry, and an entry's key (`1`-`9`,
-//! then `a`-`z`) starts it at once; a firmware entry restarts the PC into it.
+//! and Install macOS once it has (`selection::ready`). Left and Right, or Up
+//! and Down, move the highlight, Enter starts the highlighted entry, and an
+//! entry's key (`1`-`9`, then `a`-`z`) starts it at once; a firmware entry
+//! restarts the PC into it.
 //! When the first entry, the one `stela.cfg` holds, is the only Mac that
 //! can start now and the PC has no other system on its disks, it starts at
 //! once unless a key is held or pressed within [`GLANCE`], as a Mac shows
@@ -30,6 +32,7 @@ use alloc::{format, string::String, vec::Vec};
 use core::time::Duration;
 use stela_boot_core::{
     chosen_disk::{Adopted, adopt},
+    menu_page,
     options::{System, WIFI_PREFER, wifi_word},
     wifi_hardware, wifi_page,
 };
@@ -267,9 +270,6 @@ pub fn unchosen(options: &[u8]) -> bool {
         .is_ok_and(|text| text.split_ascii_whitespace().any(|w| w == CHOSEN_DISK))
 }
 
-/// The heading over the firmware's entries.
-const PC: &str = "This PC";
-
 /// The SSD (`--storage`) a startup choice's options name.
 fn storage(options: &str) -> Option<&str> {
     let mut words = options.split_ascii_whitespace();
@@ -475,65 +475,75 @@ impl<'a> Menu<'a> {
         }
     }
 
-    /// The entries under the header, the highlighted one raised with an
-    /// orange mark, then the countdown or a notice.
-    fn draw(&self, canvas: &mut Canvas) {
-        const ROW: usize = 36;
-        let (width, height) = canvas.size();
-        canvas.fill(0, 0, width, height, ui::BACKGROUND);
-        let top = canvas.header() + 24;
-        let column = width.saturating_sub(32).min(440);
-        let left = (width - column) / 2;
-        let fits = (height.saturating_sub(top + 120) / ROW).max(1);
-        let first = stela_boot_core::screen::window(self.selected, self.items.len(), fits);
-        let mut y = top;
-        let mut firmware = false;
-        for index in (first..self.items.len()).take(fits) {
-            let item = &self.items[index];
-            if !firmware && matches!(item, Item::Firmware(_)) {
-                firmware = true;
-                y += 16;
-                canvas.text(left + 16, y, PC, 1, ui::DIM);
-                y += 28;
-            }
-            if index == self.selected {
-                canvas.panel(left, y, column, ROW - 4, 8, ui::RAISED);
-                canvas.panel(left + 6, y + 9, 3, ROW - 22, 1, ui::ORANGE);
-            }
-            canvas.text(left + 20, y + 8, self.name(item), 1, ui::TEXT);
-            y += ROW;
-        }
-        // The network this boot joins first and the Wi-Fi page's key, on
-        // the bottom line.
+    /// What `W`, or Enter on the Wi-Fi tile, opens: the Wi-Fi page, or the
+    /// page saying why the PC's Wi-Fi is not available.
+    fn wifi_pick(&self) -> Option<Pick> {
         if self.wifi_offered {
-            let line = wifi_page::status_line(
+            return Some(Pick::Wifi);
+        }
+        self.wifi_hardware
+            .as_ref()
+            .and_then(wifi_hardware::Hardware::unavailable)
+            .map(Pick::Unavailable)
+    }
+
+    /// The Wi-Fi tile's line, when the menu shows the tile after the
+    /// entries: with a Wi-Fi chip the driver starts, or one it does not
+    /// support yet; not on a PC with no Wi-Fi chip, where `W` still says so.
+    fn wifi_tile(&self) -> Option<String> {
+        if self.wifi_offered {
+            return Some(wifi_page::tile_detail(
                 self.wifi.as_deref(),
                 self.wifi_prefer.as_deref(),
                 self.wifi_saved,
-            );
-            canvas.text_centred(width / 2, height.saturating_sub(24), &line, 1, ui::DIM);
-        } else if let Some(line) = self
-            .wifi_hardware
+            ));
+        }
+        self.wifi_hardware
             .as_ref()
             .and_then(wifi_hardware::Hardware::unsupported_line)
-        {
-            canvas.text_centred(width / 2, height.saturating_sub(24), line, 1, ui::DIM);
-        }
-        let (status, colour) = match (self.notice, self.countdown, self.held) {
-            (Some(notice), _, _) => (String::from(notice), ui::ORANGE),
-            (None, Some(seconds), _) => (
-                format!("{} in {seconds}", self.name(&self.items[0])),
-                ui::DIM,
-            ),
-            (None, None, Some(held)) => (String::from(held), ui::DIM),
-            (None, None, None) => return,
+            .map(|_| String::from("Not supported yet"))
+    }
+
+    /// The tiles: the entries, then the Wi-Fi tile when there is one.
+    fn tiles(&self) -> Vec<menu_page::Tile> {
+        let mut tiles: Vec<menu_page::Tile> = self
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Choice(n, kind) => {
+                    menu_page::choice_tile(&self.choices.entries[*n].name, *kind)
+                }
+                Item::Firmware(entry) => menu_page::firmware_tile(&entry.name),
+            })
+            .collect();
+        tiles.extend(self.wifi_tile().map(|detail| menu_page::wifi_tile(&detail)));
+        tiles
+    }
+
+    /// The tiles under the version, the chosen one lit, then the countdown
+    /// or a notice over the keys ([`menu_page`]).
+    fn draw(&self, canvas: &mut Canvas) {
+        let status = match (self.notice, self.countdown, self.held) {
+            (Some(notice), _, _) => Some(String::from(notice)),
+            (None, Some(seconds), _) => Some(format!(
+                "Starting {} in {seconds} s \u{b7} press any key to choose",
+                self.name(&self.items[0])
+            )),
+            (None, None, Some(held)) => Some(String::from(held)),
+            (None, None, None) => None,
         };
-        // A status of two lines raises its first line by one row.
-        let lines = status.lines().count();
-        for (n, line) in status.lines().enumerate() {
-            let y = height.saturating_sub(56 + (lines - 1 - n) * 24);
-            canvas.text_centred(width / 2, y, line, 1, colour);
-        }
+        let lines: Vec<(String, u32)> = status.map(|line| (line, ui::WARN)).into_iter().collect();
+        let tiles = self.tiles();
+        menu_page::draw(
+            canvas,
+            &menu_page::Page {
+                version: env!("CARGO_PKG_VERSION"),
+                tiles: &tiles,
+                selected: self.selected,
+                lines: &lines,
+                wifi_key: self.wifi_tile().is_some(),
+            },
+        );
     }
 
     /// The chosen item; `None` without console input.
@@ -550,9 +560,20 @@ impl<'a> Menu<'a> {
                 self.notice = None;
             }
             let items = self.items.len();
+            // The Wi-Fi tile, when shown, comes after the entries.
+            let tiles = items + usize::from(self.wifi_tile().is_some());
             match wait {
-                Wait::Key(Press::Up) => self.selected = (self.selected + items - 1) % items,
-                Wait::Key(Press::Down) => self.selected = (self.selected + 1) % items,
+                Wait::Key(Press::Up | Press::Left) => {
+                    self.selected = (self.selected + tiles - 1) % tiles
+                }
+                Wait::Key(Press::Down | Press::Right) => {
+                    self.selected = (self.selected + 1) % tiles
+                }
+                Wait::Key(Press::Enter) if self.selected >= items => {
+                    if let Some(pick) = self.wifi_pick() {
+                        return Some(pick);
+                    }
+                }
                 Wait::Key(Press::Enter) => return Some(Pick::Item(self.selected)),
                 Wait::Key(Press::Character(key)) => {
                     let chosen = (0..items).find(|&n| Choices::key(n) == Some(key));
@@ -560,17 +581,10 @@ impl<'a> Menu<'a> {
                         return Some(Pick::Item(chosen));
                     }
                     // The page saves a network on a USB with none yet too.
-                    if matches!(key, 'w' | 'W') {
-                        if self.wifi_offered {
-                            return Some(Pick::Wifi);
-                        }
-                        if let Some(lines) = self
-                            .wifi_hardware
-                            .as_ref()
-                            .and_then(wifi_hardware::Hardware::unavailable)
-                        {
-                            return Some(Pick::Unavailable(lines));
-                        }
+                    if matches!(key, 'w' | 'W')
+                        && let Some(pick) = self.wifi_pick()
+                    {
+                        return Some(pick);
                     }
                 }
                 Wait::Key(_) | Wait::Nothing => {}

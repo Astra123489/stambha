@@ -204,7 +204,7 @@ impl Timing {
         match output::keep_lines_in_firmware() {
             Ok(()) => output::arguments(format_args!(
                 "HOST CHECK lines kept in the firmware (StelaStop variables): the next start of \
-                 Stela on this PC copies them into the USB's log and deletes them\n"
+                 Stambha on this PC copies them into the USB's log and deletes them\n"
             )),
             Err(why) => output::arguments(format_args!(
                 "HOST CHECK lines not kept in the firmware: {why}\n"

@@ -249,7 +249,7 @@ fn stop_firmware_watchdog() {
     match uefi::boot::set_watchdog_timer(0, 0x10000, None) {
         Ok(()) => output::arguments(format_args!("FIRMWARE watchdog off\n")),
         Err(error) => output::arguments(format_args!(
-            "FIRMWARE watchdog not turned off: {:?}; if the firmware armed it, the machine resets 5 minutes after Stela's start\n",
+            "FIRMWARE watchdog not turned off: {:?}; if the firmware armed it, the machine resets 5 minutes after Stambha's start\n",
             error.status()
         )),
     }
@@ -322,7 +322,7 @@ fn main() -> Status {
     status::begin("Connecting the firmware's drivers to the boot's devices");
     let connected = firmware::connect_needed();
     output::arguments(format_args!(
-        "FIRMWARE connected {} of {} handles, left {} network controllers to Stela's drivers, {} slow\n",
+        "FIRMWARE connected {} of {} handles, left {} network controllers to Stambha's drivers, {} slow\n",
         connected.connected, connected.handles, connected.network, connected.slow
     ));
     status::done("");

@@ -101,6 +101,7 @@ pub mod machine_check;
 pub mod madt;
 pub mod memory_budget;
 pub mod memory_types;
+pub mod menu_page;
 #[cfg(target_arch = "x86_64")]
 pub mod msr;
 pub mod native_memory;
@@ -113,6 +114,7 @@ pub mod opregion;
 pub mod options;
 pub mod page_window;
 pub mod paging_controls;
+pub mod paint;
 pub mod panel_backlight;
 pub mod panic_region;
 pub mod parking;
