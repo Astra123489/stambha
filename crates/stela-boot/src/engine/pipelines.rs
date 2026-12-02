@@ -187,7 +187,23 @@ fn writer<R>(f: impl FnOnce(&mut Writer) -> R) -> Option<R> {
 /// `contents`, before any GPU opens, and keep its commit for the writes.
 pub fn install(contents: &'static [u8]) {
     let head = PLACEMENT_BYTES + SLOT_BYTES as usize;
-    if contents.len() < head || contents[..8] != PLACEMENT_MAGIC {
+    // A store that cannot be read leaves every boot compiling every
+    // pipeline again, and silence there is indistinguishable from a store
+    // that was read and found empty: say which, once.
+    if contents.len() < head {
+        output::arguments(format_args!(
+            "PIPELINES nothing kept: the file of {} bytes is shorter than its header of {head}\n",
+            contents.len()
+        ));
+        return;
+    }
+    if contents[..8] != PLACEMENT_MAGIC {
+        output::arguments(format_args!(
+            "PIPELINES nothing kept: the file of {} bytes is not a store, its magic {:?} is not {:?}\n",
+            contents.len(),
+            &contents[..8],
+            PLACEMENT_MAGIC
+        ));
         return;
     }
     let size = u64::from_le_bytes(contents[8..16].try_into().expect("a size"));

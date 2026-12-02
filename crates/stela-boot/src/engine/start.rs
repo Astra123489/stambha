@@ -449,11 +449,24 @@ fn open_host(
     }
     // The Metal device's stored pipelines, before any GPU opens.
     #[cfg(feature = "nvk")]
-    if let Some(file) = handoff.files[..handoff.file_count]
+    match handoff.files[..handoff.file_count]
         .iter()
         .find(|file| file.name() == super::pipelines::FILE)
     {
-        super::pipelines::install(bundle::contents(file));
+        Some(file) => super::pipelines::install(bundle::contents(file)),
+        // No store in the boot's files: the device starts with none, and
+        // every pipeline compiles again this boot. Name the files that
+        // were handed over instead, so a store missing from the boot is
+        // told apart from one that is there and empty.
+        None => {
+            output::arguments(format_args!(
+                "PIPELINES none handed over in {} files, so every pipeline compiles this boot\n",
+                handoff.file_count
+            ));
+            for file in &handoff.files[..handoff.file_count] {
+                output::arguments(format_args!("PIPELINES   {}\n", file.name()));
+            }
+        }
     }
     let fdr_placement = restore::inventory_file(handoff, stela_runtime::restore::fdr::FILE)
         .map(fdr::Placement::parse)
