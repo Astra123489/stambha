@@ -975,6 +975,16 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         }
     }
 
+    /// The deferred jobs waiting in the queue for a processor, the one
+    /// running aside.
+    ///
+    /// A deep queue says the guest is waiting on compilation rather than on
+    /// the work a pause would keep it responsive for: the platform reads it
+    /// to decide whether to space slices at all.
+    pub fn jobs_queued(&self) -> usize {
+        self.jobs.with(|jobs| jobs.queued.len())
+    }
+
     /// Takes the oldest job that waited `older_than` ticks at `now`, and
     /// marks it running.
     fn take_job(&self, now: u64, older_than: u64) -> Option<(Job, u64)> {

@@ -54,6 +54,12 @@ pub(super) type Shared = SharedService<NativeBackend, AirCompiler>;
 /// A process's main stack, as big as the deepest compile LLVM bounds.
 pub(super) const STACK_BYTES: usize = 16 << 20;
 
+/// Deferred jobs waiting at which the guest counts as waiting on
+/// compilation. Past it the queue is not paced: the pause that keeps a busy
+/// guest responsive is then spent on the work that guest is blocked on, and
+/// a video editor's first launch queues well over a thousand.
+const DEEP_QUEUE: usize = 4;
+
 /// How long a GPU's accepted work may go without progress as the PC stops:
 /// with the guest stopped, an event it waits on will never signal.
 const STOP_STALL_SECONDS: u64 = 5;
@@ -231,10 +237,14 @@ pub(in crate::engine) fn run_job(taker: Taker) -> bool {
     let older = millis * taker.after_millis();
     let resume_after = millis * taker.resume_after_millis();
     let mut ran = None;
+    let mut deep = false;
     for service in shared().iter() {
         if !service.jobs_waiting() {
             continue;
         }
+        // Read before the slice runs: a queue this deep is the guest
+        // waiting on compilation, so the pacing below is dropped for it.
+        deep = service.jobs_queued() >= DEEP_QUEUE;
         let run = || {
             if taker == Taker::Boot {
                 service.run_job(older, resume_after)
@@ -253,10 +263,16 @@ pub(in crate::engine) fn run_job(taker: Taker) -> bool {
     if taker == Taker::Busy {
         // After a slice, busy processors leave the next to a waiting one
         // for as long as it took; with none due, they look again soon, so
-        // that the spacing never adds to a job's wait.
-        let pause = match ran {
-            Some(step) => busy_pause_after_slice(step.ticks, millis),
-            None => millis * busy_pause_millis(false),
+        // that the spacing never adds to a job's wait. A queue deep enough
+        // that the guest is waiting on it is not work to pace: it is the
+        // guest's own progress, and pacing it only lengthens the wait.
+        let pause = if deep {
+            0
+        } else {
+            match ran {
+                Some(step) => busy_pause_after_slice(step.ticks, millis),
+                None => millis * busy_pause_millis(false),
+            }
         };
         NEXT_BUSY_JOB.store(host::rdtsc().wrapping_add(pause), Ordering::Relaxed);
     }
