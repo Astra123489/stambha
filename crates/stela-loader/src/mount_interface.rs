@@ -81,6 +81,9 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// starts i915 without its GuC: no line setup writes holds it.
 /// So does the fork's `--audio`, a hand-written opt-in that gives the guest
 /// a USB speaker on its native hub: no line setup writes holds it.
+/// So does the fork's `--refill-cap N`, a hand-written A/B setting of the
+/// pages the engine walks again after a guest's TLBI of everything: no
+/// line setup writes holds it.
 pub const OPTIONS_REVISION: u32 = 13;
 
 /// The startup choices, beside `stela.cfg` on the ESP.
