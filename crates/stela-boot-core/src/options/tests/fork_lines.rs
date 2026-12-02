@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 20] {
+fn forks() -> [Fork; 22] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -281,6 +281,18 @@ fn forks() -> [Fork; 20] {
             bad: &[],
             duplicate: Some(Error::DuplicateAudio),
         },
+        Fork {
+            valid: &["--no-audio"],
+            set: |o, _| o.no_audio = true,
+            bad: &[],
+            duplicate: Some(Error::DuplicateNoAudio),
+        },
+        Fork {
+            valid: &["--no-bluetooth-lend"],
+            set: |o, _| o.no_bluetooth_lend = true,
+            bad: &[],
+            duplicate: Some(Error::DuplicateNoBluetoothLend),
+        },
     ]
 }
 
@@ -332,8 +344,9 @@ fn setup_lines_and_the_stick_s_choices_mean_what_they_meant() {
         assert!(options.host_cursor.is_none() && options.host_cursor());
         assert_eq!(options.i915_guc, None);
         assert_eq!(options.i915_guc(), crate::intel_guc::Setting::Auto);
-        // No line setup or the stick writes gives the guest a speaker.
-        assert!(!options.audio);
+        // No line setup or the stick writes gives the guest a speaker;
+        // the boot's defaults do (apply_feature_defaults).
+        assert!(!options.audio && !options.no_audio && !options.no_bluetooth_lend);
     }
 }
 

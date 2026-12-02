@@ -351,13 +351,21 @@ fn start(handoff: u64) -> Started {
             handoff.options.bytes as usize,
         )
     };
-    let options = match core::str::from_utf8(text)
+    let mut options = match core::str::from_utf8(text)
         .map_err(|_| refuse!("stela.cfg is not UTF-8"))
         .and_then(Options::parse)
     {
         Ok(options) => options,
         Err(error) => output::fatal(error),
     };
+    // Sound and the lent Bluetooth controller are on for every input boot
+    // unless --no-audio or --no-bluetooth-lend; each falls back by itself.
+    options.apply_feature_defaults();
+    output::arguments(format_args!(
+        "FEATURES sound {} Bluetooth lend {}\n",
+        if options.audio { "on" } else { "off" },
+        if options.bluetooth_lend { "on" } else { "off" },
+    ));
     // The boot processor asked for full speed before the options were
     // read; under `--cpu-balanced` it asks again, and the APs, which ask
     // when they are ready, take the balanced request from the start.
@@ -3446,7 +3454,9 @@ fn take_laptop_features(
                 options.guest_network,
                 options.input,
                 true,
-                options.audio,
+                // The speaker never takes the trackpad's port: the mount
+                // drops it when the hub is full.
+                false,
             ),
     };
     let plan = laptop::plan(options, facts);
@@ -3547,7 +3557,9 @@ fn start_devices(
                     options.guest_network,
                     options.input,
                     options.guest_trackpad().is_some(),
-                    options.audio,
+                    // Disks come before the speaker, which the mount drops
+                    // when the hub has no port left.
+                    false,
                 )
                 .saturating_sub(owned_usb.len())
             });

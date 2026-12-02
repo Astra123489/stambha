@@ -143,6 +143,8 @@ pub enum Error {
     DuplicateAmxNative,
     DuplicateHle,
     DuplicateAudio,
+    DuplicateNoAudio,
+    DuplicateNoBluetoothLend,
     HleId,
     Constraint(Constraint),
     Target {
@@ -322,6 +324,8 @@ impl Error {
             Self::DuplicateAmxNative => "duplicate --amx-native",
             Self::DuplicateHle => "--hle and --hle-off each occur once",
             Self::DuplicateAudio => "--audio occurs once",
+            Self::DuplicateNoAudio => "--no-audio occurs once",
+            Self::DuplicateNoBluetoothLend => "--no-bluetooth-lend occurs once",
             Self::HleId => {
                 "--hle-off needs distinct routines separated by commas: memmove, bzero, memset, memcmp or strlen"
             }

@@ -714,6 +714,29 @@ fn the_bluetooth_lend_round_trips_and_is_off_by_default() {
 /// The guest's USB speaker is off unless asked for, and `--audio-check`,
 /// whose name starts the same, is a different option.
 #[test]
+fn sound_and_bluetooth_lend_are_on_for_an_input_boot_unless_turned_off() {
+    let mut on = round_trip("--system --input");
+    on.apply_feature_defaults();
+    assert!(on.audio && on.bluetooth_lend);
+    let mut off = round_trip("--system --input --no-audio --no-bluetooth-lend");
+    off.apply_feature_defaults();
+    assert!(!off.audio && !off.bluetooth_lend);
+    let mut both = round_trip("--system --input --audio --no-audio");
+    both.apply_feature_defaults();
+    assert!(!both.audio, "--no-audio wins over a hand-written --audio");
+    let mut plain = round_trip("--system");
+    plain.apply_feature_defaults();
+    assert!(
+        !plain.audio && !plain.bluetooth_lend,
+        "no hub without --input"
+    );
+    assert_eq!(
+        System::parse("--system --no-audio --no-audio"),
+        Err(Error::DuplicateNoAudio)
+    );
+}
+
+#[test]
 fn audio_round_trips_and_is_off_by_default() {
     assert!(!System::default().audio);
     assert!(!round_trip("--system --input").audio);

@@ -139,6 +139,12 @@ pub const BLUETOOTH_LEND: &str = "--bluetooth-lend";
 /// what macOS sends it on the host's speakers when a host output started
 /// ([`crate::guest_audio`]).
 pub const AUDIO: &str = "--audio";
+/// Leaves the guest without the speaker a boot with `--input` gets by
+/// default ([`System::apply_feature_defaults`]).
+pub const NO_AUDIO: &str = "--no-audio";
+/// Leaves the guest with the model of Apple's Bluetooth module alone, where
+/// a boot with `--input` lends it the host's controller by default.
+pub const NO_BLUETOOTH_LEND: &str = "--no-bluetooth-lend";
 /// The ESP file `--wifi` reads its key from without `--wifi-key`.
 pub const DEFAULT_WIFI_KEY: &str = "\\EFI\\stela\\wifi.key";
 /// The saved networks a boot with `--wifi` also joins when its network is
@@ -785,6 +791,12 @@ pub struct System {
     /// its sound to the host's audio output (`--audio`, [`AUDIO`]). Without
     /// it the guest's USB devices are exactly as they were.
     pub audio: bool,
+    /// Keep the speaker off where a boot with `--input` gets it by
+    /// default ([`NO_AUDIO`]).
+    pub no_audio: bool,
+    /// Keep the host's Bluetooth controller from the guest where a boot
+    /// with `--input` lends it by default ([`NO_BLUETOOTH_LEND`]).
+    pub no_bluetooth_lend: bool,
     /// Explicit native executors and guest PEs (`--native-cores N`), one per
     /// logical processor; SMT siblings count after every physical core.
     pub native_cores: Option<usize>,
@@ -1026,6 +1038,8 @@ impl Default for System {
             bluetooth_trace: false,
             bluetooth_lend: false,
             audio: false,
+            no_audio: false,
+            no_bluetooth_lend: false,
             native_cores: None,
             guest_pes: None,
             code_window: None,
@@ -1305,6 +1319,27 @@ impl System {
     /// saved, since compile was 1-4% of PE time (boots 29-30, 2026-11-23).
     pub fn pack_preload(&self) -> bool {
         self.pack_preload == Some(true)
+    }
+
+    /// Sound and the lent Bluetooth controller are on for every boot with
+    /// the native keyboard and pointer (`--input`), so every tester runs
+    /// them, unless `--no-audio` or `--no-bluetooth-lend` turns one off.
+    /// Each falls back by itself: the speaker is dropped when the hub has no
+    /// port left and plays nowhere without a host output, and the model of
+    /// Apple's module answers everything once the host's controller fails.
+    /// The boot applies this once, after parsing; a parsed line keeps what
+    /// it says, so lines round-trip unchanged.
+    pub fn apply_feature_defaults(&mut self) {
+        if self.input {
+            self.audio |= !self.no_audio;
+            self.bluetooth_lend |= !self.no_bluetooth_lend;
+        }
+        if self.no_audio {
+            self.audio = false;
+        }
+        if self.no_bluetooth_lend {
+            self.bluetooth_lend = false;
+        }
     }
 
     /// Whether the pointer is shown at the host's position: on unless
@@ -1671,6 +1706,8 @@ impl fmt::Display for System {
         line.flag(BLUETOOTH_LEND, self.bluetooth_lend)?;
         line.flag(BLUETOOTH_TRACE, self.bluetooth_trace)?;
         line.flag(AUDIO, self.audio)?;
+        line.flag(NO_AUDIO, self.no_audio)?;
+        line.flag(NO_BLUETOOTH_LEND, self.no_bluetooth_lend)?;
         line.flag("--idle-skip", self.idle_skip)?;
         line.flag("--survey", self.survey)?;
         line.flag("--sep-observe", self.sep_observe)?;

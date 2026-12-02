@@ -328,6 +328,11 @@ impl ParseState<'_> {
             BLUETOOTH_TRACE => options.bluetooth_trace = true,
             BLUETOOTH_LEND => options.bluetooth_lend = true,
             AUDIO => flag(&mut options.audio, Error::DuplicateAudio)?,
+            NO_AUDIO => flag(&mut options.no_audio, Error::DuplicateNoAudio)?,
+            NO_BLUETOOTH_LEND => flag(
+                &mut options.no_bluetooth_lend,
+                Error::DuplicateNoBluetoothLend,
+            )?,
             "--usb-storage" => {
                 let serial = value().ok_or(Error::MissingUsbStorage)?;
                 if options.usb_storage.iter().any(|other| other == serial) {
