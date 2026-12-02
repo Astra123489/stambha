@@ -145,6 +145,9 @@ pub const NO_AUDIO: &str = "--no-audio";
 /// Leaves the guest with the model of Apple's Bluetooth module alone, where
 /// a boot with `--input` lends it the host's controller by default.
 pub const NO_BLUETOOTH_LEND: &str = "--no-bluetooth-lend";
+/// Keeps every Intel Wi-Fi card but the AX211 at 8086:51f1 on the path it
+/// had, where every boot takes PR #48's bring-up on each CNVi function.
+pub const NO_INTEL_WIFI_WIDE: &str = "--no-intel-wifi-wide";
 /// The ESP file `--wifi` reads its key from without `--wifi-key`.
 pub const DEFAULT_WIFI_KEY: &str = "\\EFI\\stela\\wifi.key";
 /// The saved networks a boot with `--wifi` also joins when its network is
@@ -926,6 +929,9 @@ pub struct System {
     /// (`--intel-wifi-wide`, `stela_driver_net`'s `identity::WIDE`). Off
     /// unless given: every other Intel card keeps the path it had.
     pub intel_wifi_wide: bool,
+    /// Keep the wide bring-up off ([`NO_INTEL_WIFI_WIDE`]), where every
+    /// boot takes it by default ([`System::apply_feature_defaults`]).
+    pub no_intel_wifi_wide: bool,
     /// The machine's ECID for a bundle built from the Preboot volume
     /// (`--ecid HEX`, nonzero).
     pub ecid: Option<u64>,
@@ -1078,6 +1084,7 @@ impl Default for System {
             cpu_balanced: false,
             panel_backlight: false,
             intel_wifi_wide: false,
+            no_intel_wifi_wide: false,
             ecid: None,
             network_check: None,
             audio_check: None,
@@ -1334,6 +1341,10 @@ impl System {
             self.audio |= !self.no_audio;
             self.bluetooth_lend |= !self.no_bluetooth_lend;
         }
+        // Wi-Fi is the host's, so the wide Intel bring-up needs no hub: a
+        // CNVi chip whose start fails or stalls is given up within its own
+        // start budget, leaving that PC without Wi-Fi as it was before.
+        self.intel_wifi_wide = !self.no_intel_wifi_wide;
         if self.no_audio {
             self.audio = false;
         }
@@ -1776,6 +1787,7 @@ impl fmt::Display for System {
         line.flag("--cpu-balanced", self.cpu_balanced)?;
         line.flag("--panel-backlight", self.panel_backlight)?;
         line.flag("--intel-wifi-wide", self.intel_wifi_wide)?;
+        line.flag(NO_INTEL_WIFI_WIDE, self.no_intel_wifi_wide)?;
         line.flag("--monitor-trace", self.monitor_trace)?;
         line.flag("--display-trace", self.display_trace)?;
         line.value("--network-check", self.network_check.as_deref())?;

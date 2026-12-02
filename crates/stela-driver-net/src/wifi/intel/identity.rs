@@ -161,7 +161,7 @@ pub const fn cnvi_bring_up(device: u16) -> bool {
 
 /// `--intel-wifi-wide`: PR #48's bring-up on every CNVi function
 /// ([`wide_bring_up`]), not on the 51f1 alone. The boot sets it once from
-/// its options, before any device starts. Off unless given.
+/// its options, before any device starts: on unless `--no-intel-wifi-wide`.
 pub static WIDE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Whether `--intel-wifi-wide` was given ([`WIDE`]).

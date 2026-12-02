@@ -730,6 +730,13 @@ fn sound_and_bluetooth_lend_are_on_for_an_input_boot_unless_turned_off() {
         !plain.audio && !plain.bluetooth_lend,
         "no hub without --input"
     );
+    assert!(
+        plain.intel_wifi_wide,
+        "the wide Intel Wi-Fi bring-up is on for every boot"
+    );
+    let mut narrow = round_trip("--system --no-intel-wifi-wide");
+    narrow.apply_feature_defaults();
+    assert!(!narrow.intel_wifi_wide);
     assert_eq!(
         System::parse("--system --no-audio --no-audio"),
         Err(Error::DuplicateNoAudio)
