@@ -324,6 +324,11 @@ pub(super) fn install(
     }
     let log = efi::keep_boot_log(environment.host, &target.root, loader.len() as u64);
     write_checked(&target.root, LOADER, &loader)?;
+    // The store goes on last, so a volume with no room for one still gets a
+    // working loader: it is a cache, and a boot without it runs.
+    if let Some(store) = store_plan(&target, loader.len() as u64) {
+        store.publish()?;
+    }
     let mut written = vec![OPTIONS.to_owned()];
     written.extend(settings.iter().map(|(name, _)| (*name).to_owned()));
     let mut record = Record {
@@ -527,6 +532,30 @@ fn fits(free: u64, loader: u64) -> bool {
     free >= loader + (4 << 20)
 }
 
+/// The translation store and the pipeline cache to publish beside the
+/// loader, fitted to the room the volume has left once the loader is
+/// written. `None` when that room cannot hold the least store worth
+/// keeping, since a store that does not fit is never made.
+///
+/// Without a store the boot keeps nothing between boots: it compiles its
+/// translations again and every Metal pipeline again, which for a video
+/// editor is minutes of compiling on every launch. `stela.efi` finds the
+/// store by `store.cfg` alone, so both files go together.
+fn store_plan(target: &Target, loader: u64) -> Option<super::translations::Store> {
+    const MIB: u64 = 1 << 20;
+    let room = target.free.saturating_sub(loader + super::MARGIN);
+    let pipeline_bytes = super::translations::pipeline_bytes(room);
+    let pack_bytes = (room.saturating_sub(pipeline_bytes) / MIB * MIB).clamp(
+        super::translations::MIN_PACK_BYTES,
+        super::translations::DEFAULT_PACK_BYTES,
+    );
+    (room >= pack_bytes + pipeline_bytes).then(|| super::translations::Store {
+        volume: target.root.clone(),
+        pack_bytes,
+        pipeline_bytes,
+    })
+}
+
 /// A volume a user typed, with a bare drive letter given its root. `E:` alone
 /// names the volume only through that drive's current directory, which need
 /// not exist, so `E:` is not a directory where `E:\` is.
@@ -670,6 +699,17 @@ fn plan(
             }
         )),
     }
+    text.push_str(&format!(
+        "  store          {}\n",
+        match store_plan(target, loader.len() as u64) {
+            Some(store) => format!(
+                "\\stela\\store: a {} pack and {} of compiled pipelines",
+                host::bytes_text(store.pack_bytes),
+                host::bytes_text(store.pipeline_bytes)
+            ),
+            None => "not published: too little room is left beside the loader".to_owned(),
+        }
+    ));
     text.push_str("\nDry run: nothing was changed.\n");
     text
 }
