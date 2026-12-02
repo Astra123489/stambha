@@ -640,6 +640,10 @@ pub struct Keeper<R: Radio> {
     named_stage: &'static str,
     /// When the keeper entered the stage `named_stage` names.
     stage_since: u64,
+    /// When the running chip reset attempt started, and whether a slow one
+    /// was named (MediaTek bring-up).
+    recovery_since: Option<u64>,
+    recovery_slow_noted: bool,
     /// Why the radio stopped for good; the keeper no longer retries.
     lost: Option<String>,
     /// wpa_supplicant's PMKSA cache: an SAE exchange's PMK and PMKID per AP.
@@ -766,6 +770,8 @@ impl<R: Radio> Keeper<R> {
             last_error: None,
             named_stage: "",
             stage_since: 0,
+            recovery_since: None,
+            recovery_slow_noted: false,
             lost: None,
             pmksa: Vec::new(),
             resuming: None,
@@ -1024,7 +1030,26 @@ impl<R: Radio> Keeper<R> {
             }
             self.fail(reason);
         }
-        match self.link.recover() {
+        let result = self.link.recover();
+        if matches!(result, Ok(Recovery::Pending)) {
+            let since = *self.recovery_since.get_or_insert(now);
+            if R::NAME.starts_with("MT")
+                && !R::FAILS_THROUGH_RECEIVE
+                && !self.recovery_slow_noted
+                && now.saturating_sub(since) >= 5_000_000
+            {
+                self.recovery_slow_noted = true;
+                self.fail(format!(
+                    "{}: chip reset {} still running after 5 s",
+                    R::NAME,
+                    self.recovery_failures + 1
+                ));
+            }
+        } else {
+            self.recovery_since = None;
+            self.recovery_slow_noted = false;
+        }
+        match result {
             Ok(Recovery::Pending) => {}
             Ok(Recovery::Done) => {
                 self.recovery_failures = 0;
