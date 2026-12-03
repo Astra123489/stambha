@@ -160,6 +160,10 @@ pub trait Radio: Link {
     fn take_event(&mut self) -> Option<Event>;
     fn stage(&self) -> Stage;
     fn station(&self) -> &Station;
+    /// The radio's transmit state, for a join that went unanswered.
+    fn transmit_detail(&self) -> String {
+        String::new()
+    }
 
     /// The channels of `band` that may transmit, with their rule flags.
     fn channels(&self, band: Band) -> Vec<(Channel, u32)>;
@@ -1290,10 +1294,11 @@ impl<R: Radio> Keeper<R> {
                 // Where the join stood (authentication or association), and
                 // the link's own stage, for the next bring-up step.
                 let message = format!(
-                    "{}: the association timed out (station {:?}, link {:?})",
+                    "{}: the association timed out (station {:?}, link {:?}, {})",
                     R::NAME,
                     self.link.station().phase(),
                     stage,
+                    self.link.transmit_detail(),
                 );
                 self.failed(now, message);
             }
@@ -1343,10 +1348,11 @@ impl<R: Radio> Keeper<R> {
                     && now.saturating_sub(self.stage_since) >= JOIN_TIMEOUT_US =>
                 {
                     let message = format!(
-                        "{}: still leaving after 10 s (station {:?}, link {:?})",
+                        "{}: still leaving after 10 s (station {:?}, link {:?}, {})",
                         R::NAME,
                         self.link.station().phase(),
                         stage,
+                        self.link.transmit_detail(),
                     );
                     self.fail(message);
                 }

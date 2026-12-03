@@ -744,6 +744,9 @@ impl<I: BarIo, Q: QueueIo, C: 'static> ManagedClient<I, Q, C> {
     pub fn station(&self) -> &Station {
         self.client.station()
     }
+    pub fn transmit_detail(&self) -> alloc::string::String {
+        self.client.transmit_detail()
+    }
     pub fn country(&self) -> [u8; 2] {
         self.country.alpha2()
     }

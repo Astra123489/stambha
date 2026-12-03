@@ -296,6 +296,14 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> ManagedLink<I, Q
     pub fn station(&self) -> &Station {
         self.state().client.station()
     }
+    /// The data queue and receive refusals, for a join that went unanswered.
+    pub fn transmit_detail(&self) -> alloc::string::String {
+        alloc::format!(
+            "{} rx_rejected={}",
+            self.state().client.transmit_detail(),
+            self.state().rejected_frames
+        )
+    }
     pub fn country(&self) -> [u8; 2] {
         self.state().client.country()
     }
