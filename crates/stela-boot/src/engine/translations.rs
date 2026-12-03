@@ -33,7 +33,6 @@
 //! share the store ([`Shared`]), split by page key into parts behind locks
 //! of their own, and it keeps the blocks any of them compiled for the others
 //! to install ([`share`]).
-use super::bundle::Bytes;
 use super::store_file::{Direct, Held, Queued, Staged};
 use crate::{firmware, handoff::Region, output, paging::PAGE};
 use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec, vec::Vec};
@@ -43,7 +42,7 @@ use core::{
 };
 use stela_boot_core::host_memory::PACK_FLOOR;
 use stela_crypto::{Sha256, digest::Digest as _};
-use stela_drivers::block::BlockDevice;
+use stela_drivers::block::{BlockDevice, BlockError};
 use stela_engine::machine::Looked;
 use stela_engine::machine::Offer;
 use stela_engine::machine::Translations;
@@ -53,6 +52,7 @@ use stela_engine::translations;
 use stela_engine::translations::Digest;
 use stela_engine::translations::pack;
 use stela_engine::translations::pack::{DecodedRecord, Pack, StagedOffer, Store, UsedKeys};
+use stela_formats::payload::ReadAt;
 use stela_engine::translations::writer::{self, Entries, Event, Writer};
 use stela_engine::translations::{Record, StoredRecord};
 use stela_formats::journal::{self, Commit, DATA_START, SLOT_BYTES};
@@ -1825,9 +1825,15 @@ pub fn install(region: &'static mut [u8]) -> Option<Guid> {
             });
         }
         install_parts(translator, segments, 0, None);
+        // The store's volume is the boot's, not the pack's: replacing the
+        // boot with the pack's translator kept nothing of it, so the device
+        // `set_partition` stored was dropped here and every later write
+        // failed as "the store's partition is not open" — the pipeline
+        // store's whole cache among them.
+        let partition = boot.as_mut().and_then(|boot| boot.partition.take());
         *boot = Some(Boot {
             translator,
-            partition: None,
+            partition,
         });
         AVAILABLE.shared_bound.store(0, Ordering::Release);
         AVAILABLE.capabilities.store(readable, Ordering::Release);
@@ -1874,6 +1880,46 @@ pub fn set_partition(partition: Box<dyn BlockDevice>) {
     });
 }
 
+/// The store's device lent to [`Fat32::open`], with the volume's first block
+/// already in hand.
+///
+/// `open` takes the reader it is given and gives nothing back when it fails,
+/// so a disk that could not answer one read took the boot's store with it and
+/// every later write failed as "the store's partition is not open". A reader
+/// that borrows the device cannot: the volume's first block is read before
+/// the open, and served from here, so `open` asks the disk for nothing.
+struct Lent<'a> {
+    device: &'a mut dyn BlockDevice,
+    first: Vec<u8>,
+}
+
+impl ReadAt for Lent<'_> {
+    type Error = BlockError;
+
+    fn len(&self) -> u64 {
+        self.device.identity().bytes()
+    }
+
+    fn read_at(&mut self, mut offset: u64, mut buffer: &mut [u8]) -> Result<(), BlockError> {
+        let size = self.first.len();
+        while !buffer.is_empty() {
+            let within = (offset % size as u64) as usize;
+            let lba = offset / size as u64;
+            let count = buffer.len().min(size - within);
+            if lba == 0 {
+                buffer[..count].copy_from_slice(&self.first[within..within + count]);
+            } else {
+                let mut block = vec![0u8; size];
+                self.device.read(lba, &mut block)?;
+                buffer[..count].copy_from_slice(&block[within..within + count]);
+            }
+            offset += count as u64;
+            buffer = &mut buffer[count..];
+        }
+        Ok(())
+    }
+}
+
 /// Run `f` on the store's partition with the device extents of `name`, a
 /// file in the store's directory. Only while the engine may write the
 /// store.
@@ -1883,18 +1929,33 @@ pub fn with_store_file<R>(
 ) -> Result<R, String> {
     BOOT.with(|boot| {
         let boot = boot.as_mut().ok_or("no translation store")?;
+        // The device stays the boot's for the call. Taking it out made every
+        // second caller — the writer beside the guest's own I/O, or the
+        // stop's — find none and fail at once as "not open", which is why
+        // the pipeline store never wrote the megabytes it kept: the call
+        // that took it was still using it, and the one that lost the race
+        // reported a store that was there all along.
         let partition = boot
             .partition
-            .take()
+            .as_deref_mut()
             .ok_or("the store's partition is not open")?;
-        let mut volume = Fat32::open(Bytes::new(partition)).map_err(|error| format!("{error}"))?;
+        // A read the disk cannot answer costs this call, not the boot's
+        // store: the volume's first block is read before the open and lent
+        // to it, so `Fat32::open` asks the disk for nothing.
+        let block = partition.identity().block_size as usize;
+        let mut first = vec![0u8; block];
+        partition
+            .read(0, &mut first)
+            .map_err(|error| format!("{error:?}"))?;
+        let mut volume = Fat32::open(Lent {
+            device: &mut *partition,
+            first,
+        })
+        .map_err(|error| format!("{error}"))?;
         let file = volume.file(&format!("{}/{name}", DIRECTORY.replace('\\', "/")));
-        let mut device = volume.into_inner().into_inner();
-        let result = file
-            .map(|file| f(&mut *device, &file.extents))
-            .map_err(|error| format!("{error}"));
-        boot.partition = Some(device);
-        result
+        drop(volume);
+        file.map(|file| f(partition, &file.extents))
+            .map_err(|error| format!("{error}"))
     })
 }
 
