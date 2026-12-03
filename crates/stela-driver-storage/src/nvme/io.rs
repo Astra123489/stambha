@@ -496,7 +496,14 @@ impl Controller {
                 retries,
                 aborted: false,
             },
-            Err(error) => Tag::Done(Err(self.poison(error))),
+            Err(error) => {
+                // The command never reached the controller, so its pages are
+                // still the CPU's: a tag that kept them would hold them for
+                // good, and enough such failures empty the pool, after which
+                // every write fails with `every NVMe bounce page is in use`.
+                self.release(tag);
+                Tag::Done(Err(self.poison(error)))
+            }
         };
     }
 

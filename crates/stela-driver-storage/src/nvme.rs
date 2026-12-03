@@ -248,9 +248,14 @@ const BOUNCE_BYTES: usize = 128 * 1024;
 /// earlier command left in the pool's pages, so a read-back of a write the
 /// disk did not take fails.
 const READ_POISON: u8 = 0xa5;
-/// The I/O bounce pages of one controller: as much memory as eight commands
-/// of [`BOUNCE_BYTES`] take, which many more small commands share.
-const POOL_PAGES: usize = 256;
+/// Commands whose pages the pool holds at once, each at its largest
+/// transfer: a store writing beside the guest's own I/O is not one command
+/// at a time, and a pool of seven commands' pages refused the eighth.
+const POOL_COMMANDS: usize = 8;
+/// The I/O bounce pages of one controller: as much memory as
+/// [`POOL_COMMANDS`] commands of [`BOUNCE_BYTES`] take, which many more
+/// small commands share.
+const POOL_PAGES: usize = POOL_COMMANDS * pages_for(BOUNCE_BYTES);
 const _: () = assert!(POOL_PAGES >= pages_for(BOUNCE_BYTES) && POOL_PAGES <= u16::MAX as usize);
 // Linux PCI NVME_MAX_BYTES bounds the logical command range independently of
 // payload storage. Write Zeroes transfers no host data through the bounce pool.
