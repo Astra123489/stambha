@@ -313,7 +313,7 @@ pub fn read(budget: u64, background: bool) -> Option<Opened> {
                     read_journal(&mut file, &translator, size, held_ram, demand, background)?;
                 (loaded, size, allocated, demand)
             }
-            None => (blank()?, 0, false, false),
+            None => (blank(partition)?, 0, false, false),
         };
         // Read on demand, the pack's records stay in the file: it grows to
         // the file's limit, its records to the indexes the RAM holds.
@@ -506,11 +506,22 @@ const BULK_BYTES: usize = 32 + 16 * pack::MAX_SEGMENTS;
 const BULK_CHUNK: u64 = 2 << 20;
 
 /// A handoff region of a placement and a blank commit slot.
-fn blank() -> Option<Loaded> {
+fn blank(partition: Option<[u8; 16]>) -> Option<Loaded> {
     let bytes = PLACEMENT_BYTES + SLOT_BYTES as usize;
     let physical = firmware::pages(bytes.div_ceil(PAGE)).ok()?;
     // SAFETY: firmware returned this exclusive allocation of `bytes` or more.
     unsafe { (physical as *mut u8).write_bytes(0, bytes) };
+    // A boot with no pack still has a store: the volume `store.cfg` was
+    // found on. The placement record says so with no segments, so `install`
+    // hands the engine that partition and the pipeline cache keeps its file
+    // — without it a missing pack cost the boot its shaders too, and every
+    // one of them was compiled again.
+    // SAFETY: the allocation is `bytes` and the record is within it.
+    let record = unsafe { core::slice::from_raw_parts_mut(physical as *mut u8, bytes) };
+    record[..8].copy_from_slice(&PLACEMENT_MAGIC);
+    if let Some(guid) = partition {
+        record[16..32].copy_from_slice(&guid);
+    }
     Some(Loaded {
         region: Region {
             physical: physical as u64,
