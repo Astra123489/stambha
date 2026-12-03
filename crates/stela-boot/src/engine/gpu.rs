@@ -5679,11 +5679,17 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
     // `host_core` is serving or this AP's guest already woke up.
     #[cfg(feature = "nvk")]
     {
-        let do_look = boot
-            || super::host_core::here()
-            || (!super::host_core::takes_pump() && !guest_work());
+        let host_core_serves = super::host_core::takes_pump();
+        let do_look = boot || super::host_core::here() || (!host_core_serves && !guest_work());
         if do_look {
             run_look(gpu);
+        } else if !host_core_serves && look_pending(host::rdtsc()) {
+            // No dedicated host core is polling `look_pending()`; re-arm the
+            // pump wake so PE 0 or another idle AP picks up the deferred look.
+            if !gpu.events.pending.swap(true, Ordering::AcqRel) {
+                PENDING_SINCE.store(host::rdtsc(), Ordering::Release);
+            }
+            call_for_work();
         }
     }
     lap(PumpPart::Look);
