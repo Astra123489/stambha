@@ -264,6 +264,10 @@ fn acpi_checksum_fault(signature: [u8; 4]) {
     ));
 }
 
+/// The loader's build, named in every boot log, so a log always says which
+/// image ran: bump it with each change worth telling apart in a log.
+const BUILD: &str = "store-borrow-1";
+
 #[uefi::entry]
 fn main() -> Status {
     // Before any Rust state exists: the system engine runs from this copy.
@@ -276,6 +280,9 @@ fn main() -> Status {
         "STELA UEFI MOUNT version={}\n",
         env!("CARGO_PKG_VERSION")
     ));
+    // The log is the only record of which image ran, and two builds of one
+    // version read alike in it: every boot names its own.
+    output::arguments(format_args!("STELA BUILD {BUILD}\n"));
     stela_runtime::pc::acpi::on_checksum_fault(acpi_checksum_fault);
     if !serial::present() {
         output::arguments(format_args!(
