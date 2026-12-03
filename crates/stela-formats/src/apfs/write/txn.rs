@@ -146,6 +146,9 @@ pub(super) struct Txn<D> {
     initial_alloc: u64,
     pub(super) fs_kind: Kind,
     pub(super) case_insensitive: bool,
+    /// Block zero was older than the newest valid checkpoint, which the
+    /// transaction started from.
+    pub(super) recovered: bool,
 }
 
 fn io<E: core::fmt::Debug>(error: E) -> WriteError {
@@ -173,6 +176,7 @@ impl<D: WriteAt> Txn<D> {
             initial_alloc: 0,
             fs_kind: Kind::Fs { hashed: false },
             case_insensitive: false,
+            recovered: false,
         };
         let end = base
             .checked_add(superblock.block_count.saturating_mul(block_size as u64))
@@ -184,27 +188,46 @@ impl<D: WriteAt> Txn<D> {
         if !object::checksum_valid(&zero) {
             return refused("block zero fails its checksum");
         }
-        if le64(&zero, 16)? != superblock.xid {
-            return refused(
-                "the container was not cleanly unmounted: block zero is older than the newest \
-                 checkpoint (is it mounted elsewhere?)",
-            );
-        }
-        // The newest checkpoint's superblock is the last block of its
-        // checkpoint in the descriptor ring; block zero is its copy.
-        let desc_base = le64(&zero, nx::DESC_BASE)?;
-        let desc_blocks = le32(&zero, nx::DESC_BLOCKS)?;
-        let desc_index = le32(&zero, nx::DESC_INDEX)?;
-        let desc_len = le32(&zero, nx::DESC_LEN)?;
-        if desc_blocks == 0 || desc_blocks & XP_NONCONTIGUOUS != 0 || desc_len == 0 {
-            return refused("this checkpoint descriptor area");
-        }
-        let nx_paddr = desc_base + u64::from((desc_index + desc_len - 1) % desc_blocks);
-        txn.nx = txn.read_object(nx_paddr)?;
-        // As apfsck compares them: the counters and flags may differ.
-        let same = |range: core::ops::Range<usize>| txn.nx[range.clone()] == zero[range];
-        if !same(0x08..0x3d8) || !same(0x4d8..0x4f0) || !same(0x4f8..block_size) {
-            return refused("block zero differs from the newest checkpoint superblock");
+        let zero_xid = le64(&zero, 16)?;
+        let nx_paddr = if superblock.paddr != 0 {
+            // The reader found a valid checkpoint newer than block zero: the
+            // container was not cleanly unmounted (a crash or a hard stop),
+            // and it is mounted from that checkpoint, as Apple's driver
+            // does. Its own descriptor fields locate it; its map and
+            // ephemeral objects are verified below.
+            if superblock.xid <= zero_xid {
+                return malformed("the reader chose a checkpoint older than block zero");
+            }
+            txn.recovered = true;
+            txn.nx = txn.read_object(superblock.paddr)?;
+            superblock.paddr
+        } else {
+            // Block zero is the newest valid superblock; it must be a copy of
+            // the last block of its checkpoint in the descriptor ring.
+            let desc_base = le64(&zero, nx::DESC_BASE)?;
+            let desc_blocks = le32(&zero, nx::DESC_BLOCKS)?;
+            let desc_index = le32(&zero, nx::DESC_INDEX)?;
+            let desc_len = le32(&zero, nx::DESC_LEN)?;
+            if desc_blocks == 0 || desc_blocks & XP_NONCONTIGUOUS != 0 || desc_len == 0 {
+                return refused("this checkpoint descriptor area");
+            }
+            let nx_paddr = desc_base + u64::from((desc_index + desc_len - 1) % desc_blocks);
+            let slot = txn.read_raw(nx_paddr)?;
+            if !object::checksum_valid(&slot) || le64(&slot, 16)? != zero_xid {
+                return refused(
+                    "block zero is newer than every valid checkpoint in the descriptor area",
+                );
+            }
+            txn.nx = slot;
+            // As apfsck compares them: the counters and flags may differ.
+            let same = |range: core::ops::Range<usize>| txn.nx[range.clone()] == zero[range];
+            if !same(0x08..0x3d8) || !same(0x4d8..0x4f0) || !same(0x4f8..block_size) {
+                return refused("block zero differs from the newest checkpoint superblock");
+            }
+            nx_paddr
+        };
+        if le64(&txn.nx, 16)? != superblock.xid {
+            return malformed("the checkpoint superblock changed while it was read");
         }
         txn.check_container(nx_paddr)?;
         txn.read_ephemeral()?;
@@ -282,9 +305,21 @@ impl<D: WriteAt> Txn<D> {
         let data_base = le64(&self.nx, nx::DATA_BASE)?;
         let data_blocks = le32(&self.nx, nx::DATA_BLOCKS)?;
         let max_maps = (bs - CPM_HEADER) / CPM_ENTRY;
+        // Every block of the checkpoint carries its checksum and its
+        // transaction, as Apple's driver and apfsck require of the
+        // checkpoint they mount; one that does not is never trusted.
+        let xid = le64(&self.nx, 16)?;
+        let unverified = |what: &str| -> Result<()> {
+            refused(format!(
+                "the newest checkpoint's {what} fails its checksum or transaction (xid {xid:#x})"
+            ))
+        };
         for i in 0..desc_len - 1 {
             let paddr = desc_base + u64::from((desc_index + i) % desc_blocks);
-            let cpm = self.read_object(paddr)?;
+            let cpm = self.read_raw(paddr)?;
+            if !object::checksum_valid(&cpm) || le64(&cpm, 16)? != xid {
+                return unverified("checkpoint-map block");
+            }
             if le32(&cpm, 24)? != OBJ_PHYSICAL | OBJECT_TYPE_CHECKPOINT_MAP {
                 return malformed("expected a checkpoint-mapping block");
             }
@@ -313,8 +348,8 @@ impl<D: WriteAt> Txn<D> {
                     chunk.copy_from_slice(&self.read_raw(data_base + u64::from(index))?);
                     index = (index + 1) % data_blocks;
                 }
-                if !object::checksum_valid(&data) {
-                    return Err(ApfsError::Checksum { paddr: mapped }.into());
+                if !object::checksum_valid(&data) || le64(&data, 16)? != xid {
+                    return unverified("ephemeral object");
                 }
                 if le64(&data, 8)? != oid
                     || le32(&data, 24)? != object_type

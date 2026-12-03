@@ -355,10 +355,10 @@ fn refusals_leave_the_device_unchanged() {
         assert_eq!(changed.0, before.0);
     }
 
-    // A container that was not cleanly unmounted: block zero lags.
+    // Block zero newer than every checkpoint of the descriptor area.
     let mut dirty = image.clone();
     let xid = u64::from_le_bytes(dirty.0[16..24].try_into().unwrap());
-    dirty.0[16..24].copy_from_slice(&(xid - 1).to_le_bytes());
+    dirty.0[16..24].copy_from_slice(&(xid + 5).to_le_bytes());
     checksum(&mut dirty.0[..block_size]);
     let volume = preboot(&mut dirty);
     let before = dirty.clone();
@@ -437,6 +437,21 @@ fn an_interrupted_commit_keeps_the_previous_checkpoint() {
         if budget % 7 == 0 || budget + 2 >= writes {
             let flags = if swapped { "-w" } else { "-cw" };
             apfsck(&after, &format!("interrupted-{budget}.img"), flags);
+        }
+        // Only block zero is stale after the last write fails: the next
+        // transaction starts from the new checkpoint and swaps back. Before
+        // that, every interrupted commit left block zero current.
+        let volume = preboot(&mut after);
+        let mut writer = Writer::open(&mut after, 0, &volume).unwrap();
+        assert_eq!(writer.recovered_from_unclean_unmount(), swapped, "{budget}");
+        writer
+            .swap_entries(&cryptex, "current", "proposed", NOW + 1)
+            .unwrap();
+        writer.commit(NOW + 1).unwrap();
+        assert!(block_zero_is_current(&mut after));
+        assert_cryptex(&mut after, GROUP, proposed, current);
+        if swapped {
+            apfsck(&after, &format!("interrupted-{budget}-next.img"), "-cw");
         }
     }
 }
@@ -732,4 +747,152 @@ fn removes_what_apple_wrote() {
     populate_cryptex(&mut image, GROUP);
     apfsck(&image, "remove-apple-after.img", "-cw");
     assert_cryptex(&mut image, GROUP, "current", "proposed");
+}
+
+/// The newest checkpoint's superblock in the descriptor area and the
+/// address of its first checkpoint-map block, as the reader finds them.
+fn newest_checkpoint(image: &mut Memory) -> (u64, u64) {
+    let superblock = Container::open(&mut *image, 0).unwrap().superblock;
+    let paddr = if superblock.paddr == 0 {
+        // Block zero is current: its own fields name the descriptor slot.
+        let block = &image.0[..4096];
+        let field = |at: usize| u32::from_le_bytes(block[at..at + 4].try_into().unwrap());
+        let base = u64::from_le_bytes(block[0x70..0x78].try_into().unwrap());
+        base + u64::from((field(0x88) + field(0x8c) - 1) % field(0x68))
+    } else {
+        superblock.paddr
+    };
+    let block = &image.0[paddr as usize * 4096..][..4096];
+    let field = |at: usize| u32::from_le_bytes(block[at..at + 4].try_into().unwrap());
+    let base = u64::from_le_bytes(block[0x70..0x78].try_into().unwrap());
+    (paddr, base + u64::from(field(0x88)))
+}
+
+/// Block zero as the newest checkpoint left it, compared as apfsck does.
+fn block_zero_is_current(image: &mut Memory) -> bool {
+    let (paddr, _) = newest_checkpoint(image);
+    let checkpoint = &image.0[paddr as usize * 4096..][..4096];
+    checkpoint == &image.0[..4096]
+}
+
+/// `image` after a committed transaction whose block zero never landed, as
+/// a hard stop leaves it.
+fn lagging(mut image: Memory, group: &str) -> Memory {
+    let old_zero = image.0[..4096].to_vec();
+    let volume = preboot(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    writer.create_dir(group, "after-crash", NOW).unwrap();
+    writer.commit(NOW).unwrap();
+    image.0[..4096].copy_from_slice(&old_zero);
+    assert!(!block_zero_is_current(&mut image));
+    image
+}
+
+#[test]
+fn writes_after_an_unclean_unmount() {
+    let mut clean = fixture();
+    populate_cryptex(&mut clean, GROUP);
+    let cryptex = format!("{GROUP}/cryptex1");
+    let mut image = lagging(clean, GROUP);
+    // apfsck reads such a container as Apple's driver does, as a crash.
+    apfsck(&image, "unclean-before.img", "-w");
+
+    let volume = preboot(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    assert!(writer.recovered_from_unclean_unmount());
+    writer
+        .swap_entries(&cryptex, "current", "proposed", NOW + 1)
+        .unwrap();
+    writer.commit(NOW + 1).unwrap();
+    apfsck(&image, "unclean-swapped.img", "-cw");
+    assert!(block_zero_is_current(&mut image));
+    assert_cryptex(&mut image, GROUP, "proposed", "current");
+    assert_eq!(
+        names(&mut image, GROUP)
+            .iter()
+            .filter(|n| *n == "after-crash")
+            .count(),
+        1
+    );
+
+    // The next transaction starts from a clean container.
+    let volume = preboot(&mut image);
+    let writer = Writer::open(&mut image, 0, &volume).unwrap();
+    assert!(!writer.recovered_from_unclean_unmount());
+}
+
+#[test]
+fn an_unclean_container_with_a_corrupt_checkpoint_map_is_refused() {
+    let mut clean = fixture();
+    populate_cryptex(&mut clean, GROUP);
+    let cryptex = format!("{GROUP}/cryptex1");
+    let mut image = lagging(clean, GROUP);
+    let (_, map) = newest_checkpoint(&mut image);
+    image.0[map as usize * 4096 + 100] ^= 0x40;
+    let before = image.clone();
+    let volume = preboot(&mut image);
+    let result = write::swap_entries(&mut image, 0, &volume, &cryptex, "current", "proposed", NOW);
+    assert!(
+        matches!(&result, Err(WriteError::Refused(why)) if why.contains("checkpoint-map")),
+        "{result:?}"
+    );
+    assert_eq!(image.0, before.0);
+
+    // An ephemeral object of that checkpoint under an older transaction id
+    // is refused the same way.
+    let mut image = lagging(fixture(), GROUP);
+    let (_, map) = newest_checkpoint(&mut image);
+    let block = &image.0[map as usize * 4096..][..4096];
+    let object = u64::from_le_bytes(block[40 + 32..40 + 40].try_into().unwrap()) as usize;
+    let object = &mut image.0[object * 4096..][..4096];
+    let xid = u64::from_le_bytes(object[16..24].try_into().unwrap());
+    object[16..24].copy_from_slice(&(xid - 1).to_le_bytes());
+    let sum = fletcher64(object);
+    object[..8].copy_from_slice(&sum.to_le_bytes());
+    let before = image.clone();
+    let volume = preboot(&mut image);
+    let result = Writer::open(&mut image, 0, &volume).err();
+    assert!(
+        matches!(&result, Some(WriteError::Refused(why)) if why.contains("ephemeral")),
+        "{result:?}"
+    );
+    assert_eq!(image.0, before.0);
+}
+
+#[test]
+fn writes_after_an_unclean_unmount_on_mkapfs_images() {
+    let Some(mut image) = mkapfs("mkapfs-unclean.img", 16384, &[]) else {
+        return;
+    };
+    let volume = any_volume(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    for name in ["a", "b"] {
+        writer.create_dir("/", name, NOW).unwrap();
+        writer
+            .create_file(name, "which", name.as_bytes(), NOW)
+            .unwrap();
+    }
+    writer.commit(NOW).unwrap();
+    let old_zero = image.0[..4096].to_vec();
+    let volume = any_volume(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    writer.create_dir("/", "c", NOW).unwrap();
+    writer.commit(NOW).unwrap();
+    image.0[..4096].copy_from_slice(&old_zero);
+    assert!(!block_zero_is_current(&mut image));
+
+    let volume = any_volume(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    assert!(writer.recovered_from_unclean_unmount());
+    writer.swap_entries("/", "a", "b", NOW + 1).unwrap();
+    writer.commit(NOW + 1).unwrap();
+    apfsck(&image, "mkapfs-unclean-swapped.img", "-cuw");
+    assert!(block_zero_is_current(&mut image));
+    assert_eq!(read_any(&mut image, "a/which").unwrap(), b"b");
+    assert_eq!(read_any(&mut image, "b/which").unwrap(), b"a");
+    // The transaction block zero missed is kept.
+    let mut container = Container::open(&mut image, 0).unwrap();
+    let volume = container.volumes().unwrap().remove(0);
+    let dir = volume.lookup(&mut container.device, "c", false).unwrap();
+    assert_eq!(dir.kind, FileKind::Directory);
 }

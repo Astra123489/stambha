@@ -219,6 +219,14 @@ impl<D: WriteAt> Writer<D> {
         self.txn.sm.queue_nodes
     }
 
+    /// Whether the container was not cleanly unmounted: block zero was older
+    /// than the newest valid checkpoint, which this transaction started from
+    /// after verifying its map and ephemeral objects. The commit writes block
+    /// zero again.
+    pub fn recovered_from_unclean_unmount(&self) -> bool {
+        self.txn.recovered
+    }
+
     /// Commit the transaction: record this writer in the volume's
     /// modification history at `now_ns`, then write the new checkpoint.
     /// Returns the device.
