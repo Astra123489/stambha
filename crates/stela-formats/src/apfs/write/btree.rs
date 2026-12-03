@@ -44,7 +44,6 @@ pub(super) enum TreeId {
     /// The volume's file-system tree.
     Fs,
     /// The volume's extent-reference tree.
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     ExtentRef,
     /// A free queue of the space manager, by `SFQ_*` index.
     FreeQueue(usize),
@@ -363,7 +362,7 @@ impl<D: WriteAt> Txn<D> {
     }
 
     /// The record with the greatest key not above `key`.
-    fn tree_floor(&mut self, tree: TreeId, key: &[u8]) -> Result<Option<Record>> {
+    pub(super) fn tree_floor(&mut self, tree: TreeId, key: &[u8]) -> Result<Option<Record>> {
         let (path, exact) = self.descend(tree, key)?;
         let &(leaf, position) = path.last().expect("a path reaches a leaf");
         let index = if exact {

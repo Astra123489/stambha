@@ -30,13 +30,13 @@ const DT_DIR: u16 = 4;
 const DT_LNK: u16 = 10;
 const DREC_TYPE_MASK: u16 = 0x000f;
 /// `sizeof(j_drec_val_t)` without extended fields.
-const DREC_VAL_BYTES: usize = 18;
+pub(super) const DREC_VAL_BYTES: usize = 18;
 const J_DREC_LEN_MASK: u32 = 0x0000_03ff;
 /// `sizeof(j_inode_val_t)` up to its extended fields.
 const INODE_VAL_BYTES: usize = 92;
 const INO_PARENT_ID: usize = 0;
-const INO_MOD_TIME: usize = 24;
-const INO_CHANGE_TIME: usize = 32;
+pub(super) const INO_MOD_TIME: usize = 24;
+pub(super) const INO_CHANGE_TIME: usize = 32;
 const INO_NLINK: usize = 56;
 const INO_MODE: usize = 80;
 const INO_EXT_TYPE_NAME: u8 = 4;
@@ -45,14 +45,14 @@ const S_IFDIR: u16 = 0o040000;
 const NAME_MAX: usize = 255;
 
 /// A directory record.
-struct Entry {
-    key: Vec<u8>,
+pub(super) struct Entry {
+    pub(super) key: Vec<u8>,
     name: Vec<u8>,
-    value: Vec<u8>,
+    pub(super) value: Vec<u8>,
 }
 
 impl Entry {
-    fn file_id(&self) -> Result<u64> {
+    pub(super) fn file_id(&self) -> Result<u64> {
         le64(&self.value, 0)
     }
 
@@ -65,7 +65,7 @@ fn hashed<D: WriteAt>(txn: &Txn<D>) -> bool {
     matches!(txn.fs_kind, super::node::Kind::Fs { hashed: true })
 }
 
-fn check_name(name: &str) -> Result<()> {
+pub(super) fn check_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -78,7 +78,7 @@ fn check_name(name: &str) -> Result<()> {
 }
 
 /// The records of directory `dir`, in key order.
-fn entries<D: WriteAt>(txn: &mut Txn<D>, dir: u64) -> Result<Vec<Entry>> {
+pub(super) fn entries<D: WriteAt>(txn: &mut Txn<D>, dir: u64) -> Result<Vec<Entry>> {
     let hashed = hashed(txn);
     let wanted = (dir, APFS_TYPE_DIR_REC);
     let mut found = Vec::new();
@@ -113,7 +113,7 @@ fn entries<D: WriteAt>(txn: &mut Txn<D>, dir: u64) -> Result<Vec<Entry>> {
 /// The entry `name` of directory `dir`: its exact name, or on a
 /// case-insensitive volume an ASCII name that differs in case only, as the
 /// reader looks names up.
-fn find<D: WriteAt>(txn: &mut Txn<D>, dir: u64, name: &str) -> Result<Option<Entry>> {
+pub(super) fn find<D: WriteAt>(txn: &mut Txn<D>, dir: u64, name: &str) -> Result<Option<Entry>> {
     let case_insensitive = txn.case_insensitive;
     let mut entries = entries(txn, dir)?;
     if let Some(index) = entries
@@ -137,7 +137,7 @@ fn find<D: WriteAt>(txn: &mut Txn<D>, dir: u64, name: &str) -> Result<Option<Ent
 
 /// The directory at `path` from the volume root. Symbolic links are refused
 /// rather than followed.
-fn resolve_dir<D: WriteAt>(txn: &mut Txn<D>, path: &str) -> Result<u64> {
+pub(super) fn resolve_dir<D: WriteAt>(txn: &mut Txn<D>, path: &str) -> Result<u64> {
     let mut dir = ROOT_DIR_INO_NUM;
     for component in path.split('/').filter(|c| !c.is_empty() && *c != ".") {
         if component == ".." {
@@ -159,11 +159,11 @@ fn resolve_dir<D: WriteAt>(txn: &mut Txn<D>, path: &str) -> Result<u64> {
     Ok(dir)
 }
 
-fn inode_key(ino: u64) -> Vec<u8> {
+pub(super) fn inode_key(ino: u64) -> Vec<u8> {
     j_header(ino, APFS_TYPE_INODE).to_le_bytes().to_vec()
 }
 
-fn read_inode<D: WriteAt>(txn: &mut Txn<D>, ino: u64) -> Result<Vec<u8>> {
+pub(super) fn read_inode<D: WriteAt>(txn: &mut Txn<D>, ino: u64) -> Result<Vec<u8>> {
     match txn.tree_get(TreeId::Fs, &inode_key(ino))? {
         Some((_, Some(value))) if value.len() >= INODE_VAL_BYTES => Ok(value),
         Some(_) => malformed("inode record"),
@@ -171,17 +171,17 @@ fn read_inode<D: WriteAt>(txn: &mut Txn<D>, ino: u64) -> Result<Vec<u8>> {
     }
 }
 
-fn write_inode<D: WriteAt>(txn: &mut Txn<D>, ino: u64, value: Vec<u8>) -> Result<()> {
+pub(super) fn write_inode<D: WriteAt>(txn: &mut Txn<D>, ino: u64, value: Vec<u8>) -> Result<()> {
     let key = inode_key(ino);
     txn.tree_replace(TreeId::Fs, &key, (key.clone(), Some(value)))
 }
 
 /// An extended field: type, flags and value.
-type XField = (u8, u8, Vec<u8>);
+pub(super) type XField = (u8, u8, Vec<u8>);
 
 /// The extended fields after the fixed part of an inode value
 /// (`xf_blob_t`); `None` when it has no blob.
-fn xfields(value: &[u8]) -> Result<Option<Vec<XField>>> {
+pub(super) fn xfields(value: &[u8]) -> Result<Option<Vec<XField>>> {
     let blob = &value[INODE_VAL_BYTES..];
     if blob.is_empty() {
         return Ok(None);

@@ -8,10 +8,9 @@
 //! pool unless this transaction already did; freed blocks, those old copies
 //! included, go to the free queue of their device under the new
 //! transaction, which keeps them allocated until a later transaction
-//! flushes the queue. Unlike linux-apfs-rw, this writer leaves the queue
-//! entries of earlier transactions in place: it never reuses a block an
-//! older checkpoint may still name, and the next mount of the container
-//! reclaims them as it would any other queue entry.
+//! flushes the queue. As in linux-apfs-rw, each transaction starts by
+//! flushing what earlier transactions queued: no block the checkpoint it
+//! follows names is among them, so a crash before the commit loses nothing.
 use super::{
     Result,
     btree::TreeId,
@@ -42,6 +41,7 @@ const SM_IP_BM_SIZE_IN_BLOCKS: usize = 0xa0;
 const SM_IP_BM_BLOCK_COUNT: usize = 0xa4;
 const SM_IP_BM_BASE: usize = 0xa8;
 const SM_IP_BASE: usize = 0xb0;
+const SM_FS_RESERVE_ALLOC_COUNT: usize = 0xc0;
 const SM_FQ: usize = 0xc8;
 const SFQ_BYTES: usize = 0x28;
 const SM_IP_BM_FREE_HEAD: usize = 0x140;
@@ -79,8 +79,10 @@ pub(super) struct State {
     /// The internal pool's allocation bitmap, one block per entry.
     ip_bitmaps: Vec<Vec<u8>>,
     ip_dirty: Vec<bool>,
-    /// The latest range freed, not yet in a free queue.
-    free_cache: Option<(u64, u64)>,
+    /// The ranges this transaction freed, queued on commit.
+    freed: Vec<(u64, u64)>,
+    /// The node count of each free queue before this transaction flushed it.
+    pub(super) queue_nodes: [u64; 2],
 }
 
 fn sm<D>(txn: &Txn<D>) -> &[u8] {
@@ -198,7 +200,8 @@ pub(super) fn open<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
         ip_blocks,
         ip_dirty: vec![false; bitmap_count],
         ip_bitmaps,
-        free_cache: None,
+        freed: Vec::new(),
+        queue_nodes: [0; 2],
     };
     Ok(())
 }
@@ -441,6 +444,7 @@ pub(super) fn flush_queues<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
     for queue in [SFQ_IP, SFQ_MAIN] {
         let tree = TreeId::FreeQueue(queue);
         let at = SM_FQ + queue * SFQ_BYTES;
+        txn.sm.queue_nodes[queue] = txn.tree_node_count(tree)?;
         let mut oldest = 0;
         while let Some((key, value)) = txn.tree_first(tree)? {
             let xid = le64(&key, 0)?;
@@ -477,34 +481,43 @@ pub(super) fn flush_queues<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
 }
 
 /// Free `count` blocks from `paddr` (`apfs_free_queue_insert`): they join
-/// the free queue of their device under this transaction. Consecutive
-/// ranges are merged before they reach the queue.
+/// the free queue of their device under this transaction, and stay
+/// allocated in the bitmaps until a later transaction flushes the queue.
 pub(super) fn free_blocks<D: WriteAt>(txn: &mut Txn<D>, paddr: u64, count: u64) -> Result<()> {
+    if count == 0 || in_ip(txn, paddr) != in_ip(txn, paddr + count - 1) {
+        return malformed("a freed range");
+    }
     // A block this transaction allocated and now frees is never written.
     for block in paddr..paddr + count {
         txn.dirty.remove(&block);
     }
-    let Some((base, length)) = txn.sm.free_cache else {
-        txn.sm.free_cache = Some((paddr, count));
-        return Ok(());
-    };
-    if in_ip(txn, paddr) == in_ip(txn, base) {
-        if paddr == base + length {
-            txn.sm.free_cache = Some((base, length + count));
-            return Ok(());
-        }
-        if paddr + count == base {
-            txn.sm.free_cache = Some((paddr, length + count));
-            return Ok(());
-        }
-    }
-    txn.sm.free_cache = Some((paddr, count));
-    queue_insert(txn, base, length)
+    txn.sm.freed.push((paddr, count));
+    Ok(())
 }
 
-pub(super) fn flush_free_cache<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
-    if let Some((base, length)) = txn.sm.free_cache.take() {
-        queue_insert(txn, base, length)?;
+/// Queue the ranges this transaction freed. linux-apfs-rw merges each range
+/// with the one freed just before it; merging them all in block order
+/// instead keeps a large removal within the queue's node limit. A block
+/// freed twice is refused.
+pub(super) fn queue_freed<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
+    let mut freed = core::mem::take(&mut txn.sm.freed);
+    freed.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (paddr, count) in freed {
+        match merged.last_mut() {
+            Some((base, length)) if paddr < *base + *length => {
+                return malformed("a block freed twice in one transaction");
+            }
+            Some((base, length))
+                if paddr == *base + *length && in_ip(txn, paddr) == in_ip(txn, *base) =>
+            {
+                *length += count;
+            }
+            _ => merged.push((paddr, count)),
+        }
+    }
+    for (paddr, count) in merged {
+        queue_insert(txn, paddr, count)?;
     }
     Ok(())
 }
@@ -581,4 +594,22 @@ pub(super) fn write_ip_bitmaps<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
         txn.sm.ip_dirty[i] = false;
     }
     Ok(())
+}
+
+/// Add `delta` to the blocks volumes allocated within their reserves
+/// (`sm_fs_reserve_alloc_count`).
+pub(super) fn add_reserved<D>(txn: &mut Txn<D>, delta: i64) -> Result<()> {
+    let raw = sm_mut(txn);
+    let Some(count) = le64(raw, SM_FS_RESERVE_ALLOC_COUNT)?.checked_add_signed(delta) else {
+        return malformed("the space manager's reserved allocation count");
+    };
+    put64(raw, SM_FS_RESERVE_ALLOC_COUNT, count);
+    Ok(())
+}
+
+/// The blocks volumes reserve and the blocks allocated within those
+/// reserves; tests set them up.
+#[cfg(test)]
+pub(super) fn reserves<D>(txn: &mut Txn<D>) -> &mut [u8] {
+    &mut sm_mut(txn)[SM_FS_RESERVE_ALLOC_COUNT - 8..SM_FS_RESERVE_ALLOC_COUNT + 8]
 }

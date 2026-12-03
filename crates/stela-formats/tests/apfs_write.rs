@@ -490,6 +490,13 @@ fn grows_and_swaps_on_mkapfs_images() {
                             .unwrap();
                     }
                 }
+                writer.create_dir("/", "doomed", NOW).unwrap();
+                for i in 0..600 {
+                    let data = format!("doomed {i}");
+                    writer
+                        .create_file("doomed", &format!("Item-{i:04}.txt"), data.as_bytes(), NOW)
+                        .unwrap();
+                }
             }
             writer
                 .create_dir("/", &format!("bulk{round}"), NOW)
@@ -529,6 +536,55 @@ fn grows_and_swaps_on_mkapfs_images() {
         assert_eq!(
             read_any(&mut image, "bulk2/Item-0699.txt").unwrap(),
             "file 2/699".repeat(5).as_bytes()
+        );
+
+        // Every other one-block file: the freed blocks are not adjacent, so
+        // the free queue spans several nodes, which the next transaction
+        // flushes back into the bitmaps.
+        let volume = any_volume(&mut image);
+        let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+        for i in (0..600).step_by(2) {
+            writer
+                .remove_tree("doomed", &format!("Item-{i:04}.txt"), NOW + 10)
+                .unwrap();
+        }
+        writer.commit(NOW + 10).unwrap();
+        apfsck(&image, &format!("mkapfs-{name}-removed-half.img"), "-cuw");
+        assert!(read_any(&mut image, "doomed/Item-0000.txt").is_err());
+        assert_eq!(
+            read_any(&mut image, "doomed/Item-0001.txt").unwrap(),
+            b"doomed 1"
+        );
+        let volume = any_volume(&mut image);
+        let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+        assert!(
+            writer.free_queue_nodes()[1] > 1,
+            "{:?}",
+            writer.free_queue_nodes()
+        );
+        writer.remove_tree("/", "doomed", NOW + 10).unwrap();
+        writer.commit(NOW + 10).unwrap();
+        apfsck(&image, &format!("mkapfs-{name}-removed.img"), "-cuw");
+        assert!(read_any(&mut image, "doomed/Item-0000.txt").is_err());
+        let volume = any_volume(&mut image);
+        let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+        writer
+            .remove_tree(&format!("{group}/cryptex1"), "proposed", NOW + 11)
+            .unwrap();
+        writer.commit(NOW + 11).unwrap();
+        apfsck(&image, &format!("mkapfs-{name}-removed-old.img"), "-cuw");
+        assert_eq!(
+            read_any(&mut image, &format!("{group}/cryptex1/current/os.dmg")).unwrap(),
+            cryptex_files("proposed")[1].1
+        );
+        // 700 files at once: their blocks merge into a few queue records.
+        let volume = any_volume(&mut image);
+        write::remove_tree(&mut image, 0, &volume, "/", "bulk0", NOW + 12).unwrap();
+        apfsck(&image, &format!("mkapfs-{name}-removed-bulk.img"), "-cuw");
+        assert!(read_any(&mut image, "bulk0/Item-0001.txt").is_err());
+        assert_eq!(
+            read_any(&mut image, "bulk1/Item-0001.txt").unwrap(),
+            "file 1/1".repeat(2).as_bytes()
         );
     }
 }
@@ -595,4 +651,74 @@ fn swaps_that_grow_inodes_split_their_leaves() {
         .lookup(&mut container.device, "split/s05", false)
         .unwrap();
     assert_eq!(long.name.as_deref(), Some("s05"));
+}
+
+#[test]
+fn removes_the_old_cryptex_after_the_swap() {
+    let mut image = fixture();
+    populate_cryptex(&mut image, GROUP);
+    let cryptex = format!("{GROUP}/cryptex1");
+    let volume = preboot(&mut image);
+    write::swap_entries(&mut image, 0, &volume, &cryptex, "current", "proposed", NOW).unwrap();
+    let volume = preboot(&mut image);
+    write::remove_tree(&mut image, 0, &volume, &cryptex, "proposed", NOW + 1).unwrap();
+    apfsck(&image, "remove-proposed.img", "-cw");
+    assert_eq!(names(&mut image, &cryptex), ["current"]);
+    for (name, data) in cryptex_files("proposed") {
+        assert_eq!(
+            read_file(&mut image, &format!("{cryptex}/current/{name}")),
+            data
+        );
+    }
+    // The next transaction returns the freed blocks to the bitmaps.
+    let volume = preboot(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    writer.create_dir(&cryptex, "proposed", NOW + 2).unwrap();
+    writer.commit(NOW + 2).unwrap();
+    apfsck(&image, "remove-proposed-next.img", "-cw");
+    assert_eq!(names(&mut image, &cryptex), ["current", "proposed"]);
+
+    // Removing what is not there changes nothing.
+    let before = image.clone();
+    let volume = preboot(&mut image);
+    assert!(matches!(
+        write::remove_tree(&mut image, 0, &volume, &cryptex, "missing", NOW),
+        Err(WriteError::NotFound(_))
+    ));
+    assert_eq!(image.0, before.0);
+}
+
+#[test]
+fn removes_what_apple_wrote() {
+    // Files hdiutil's APFS wrote: extents and physical extent records of
+    // Apple's making, a sparse file, an extended attribute, a symbolic
+    // link and a directory tree.
+    let mut image = fixture();
+    let removals = [
+        ("/", "pattern.bin"),
+        ("/", "sparse"),
+        ("/", "empty"),
+        (GROUP, "current"),
+        (GROUP, "boot"),
+    ];
+    for (step, (dir, name)) in (0u64..).zip(removals) {
+        let volume = preboot(&mut image);
+        write::remove_tree(&mut image, 0, &volume, dir, name, NOW + step).unwrap();
+        apfsck(&image, &format!("remove-apple-{step}.img"), "-cw");
+    }
+    assert!(
+        !names(&mut image, "/")
+            .iter()
+            .any(|n| n == "pattern.bin" || n == "sparse")
+    );
+    assert_eq!(names(&mut image, GROUP), ["System"]);
+    let plist = read_file(
+        &mut image,
+        &format!("{GROUP}/System/Library/CoreServices/SystemVersion.plist"),
+    );
+    assert!(plist.windows(7).any(|w| w == b"FIXTURE"));
+    // A later transaction flushes the queued blocks.
+    populate_cryptex(&mut image, GROUP);
+    apfsck(&image, "remove-apple-after.img", "-cw");
+    assert_cryptex(&mut image, GROUP, "current", "proposed");
 }

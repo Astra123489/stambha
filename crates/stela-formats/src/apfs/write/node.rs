@@ -33,12 +33,10 @@ pub(super) const OBJECT_TYPE_BLOCKREFTREE: u32 = 0x0f;
 
 const OBJ_ID_MASK: u64 = 0x0fff_ffff_ffff_ffff;
 const OBJ_TYPE_SHIFT: u32 = 60;
-#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 pub(super) const APFS_TYPE_EXTENT: u8 = 2;
 pub(super) const APFS_TYPE_INODE: u8 = 3;
 pub(super) const APFS_TYPE_XATTR: u8 = 4;
 pub(super) const APFS_TYPE_SIBLING_LINK: u8 = 5;
-#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 pub(super) const APFS_TYPE_DSTREAM_ID: u8 = 6;
 pub(super) const APFS_TYPE_FILE_EXTENT: u8 = 8;
 pub(super) const APFS_TYPE_DIR_REC: u8 = 9;

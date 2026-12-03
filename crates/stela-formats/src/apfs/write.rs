@@ -33,6 +33,7 @@ mod btree;
 mod fs;
 mod hash;
 mod node;
+mod remove;
 mod spaceman;
 mod txn;
 
@@ -158,6 +159,20 @@ impl<D: WriteAt> Writer<D> {
         self.guard(result)
     }
 
+    /// Remove the entry `name` of the directory at `dir_path` and, if it
+    /// is a directory, everything under it: inodes, directory records,
+    /// extended attributes and data streams, whose blocks go to the free
+    /// queue once no physical extent record references them. The whole
+    /// tree is checked before anything changes; hard links, clones sharing
+    /// a data stream, encrypted extents, directory statistics and document
+    /// identifiers are refused. The directory's change and modification
+    /// times become `now_ns`.
+    pub fn remove_tree(&mut self, dir_path: &str, name: &str, now_ns: u64) -> Result<()> {
+        self.check()?;
+        let result = remove::remove_tree(&mut self.txn, dir_path, name, now_ns);
+        self.guard(result)
+    }
+
     /// Create the directory `name` in the directory at `parent_path`;
     /// returns its inode number. For building test images.
     #[cfg(any(test, feature = "test-support"))]
@@ -194,6 +209,13 @@ impl<D: WriteAt> Writer<D> {
         self.guard(result)
     }
 
+    /// How many nodes each free queue (internal pool, main device) had
+    /// before this transaction returned their blocks to the bitmaps.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn free_queue_nodes(&self) -> [u64; 2] {
+        self.txn.sm.queue_nodes
+    }
+
     /// Commit the transaction: record this writer in the volume's
     /// modification history at `now_ns`, then write the new checkpoint.
     /// Returns the device.
@@ -215,6 +237,21 @@ pub fn swap_entries<D: WriteAt>(
 ) -> Result<()> {
     let mut writer = Writer::open(device, offset, volume)?;
     writer.swap_entries(dir_path, name_a, name_b, now_ns)?;
+    writer.commit(now_ns)?;
+    Ok(())
+}
+
+/// [`Writer::remove_tree`] in a transaction of its own, committed at once.
+pub fn remove_tree<D: WriteAt>(
+    device: D,
+    offset: u64,
+    volume: &Volume,
+    dir_path: &str,
+    name: &str,
+    now_ns: u64,
+) -> Result<()> {
+    let mut writer = Writer::open(device, offset, volume)?;
+    writer.remove_tree(dir_path, name, now_ns)?;
     writer.commit(now_ns)?;
     Ok(())
 }
@@ -293,6 +330,60 @@ mod tests {
         })
         .unwrap();
         assert!(checked > 10, "{checked} names");
+    }
+
+    #[test]
+    fn allocations_within_a_volume_reserve_are_counted() {
+        let mut device = Memory(fixture());
+        // Give the volume a reserve above what it holds.
+        let mut txn = fixture_txn(&mut device);
+        let alloc = le64(txn.vsb(), txn::vsb::ALLOC_COUNT).unwrap();
+        let reserve = alloc + 20;
+        txn.vsb_set(txn::vsb::RESERVE_BLOCK_COUNT, reserve);
+        let counts = spaceman::reserves(&mut txn);
+        assert_eq!(counts, &[0; 16]);
+        put64(counts, 0, reserve);
+        put64(counts, 8, alloc);
+        txn.commit(1).unwrap();
+        // A file of 64 blocks fills the reserve.
+        let volume = Container::open(&mut device, 0)
+            .unwrap()
+            .volume_with_role(APFS_VOL_ROLE_PREBOOT)
+            .unwrap();
+        let mut writer = Writer::open(&mut device, 0, &volume).unwrap();
+        writer.create_file("/", "big", &[7; 64 * 4096], 2).unwrap();
+        writer.commit(2).unwrap();
+        let mut txn = fixture_txn(&mut device);
+        let alloc = le64(txn.vsb(), txn::vsb::ALLOC_COUNT).unwrap();
+        assert!(alloc > reserve);
+        let counts = spaceman::reserves(&mut txn);
+        assert_eq!(
+            (le64(counts, 0).unwrap(), le64(counts, 8).unwrap()),
+            (reserve, reserve)
+        );
+        drop(txn);
+        // And removing it gives the reserve back.
+        let volume = Container::open(&mut device, 0)
+            .unwrap()
+            .volume_with_role(APFS_VOL_ROLE_PREBOOT)
+            .unwrap();
+        remove_tree(&mut device, 0, &volume, "/", "big", 3).unwrap();
+        let mut txn = fixture_txn(&mut device);
+        let alloc = le64(txn.vsb(), txn::vsb::ALLOC_COUNT).unwrap();
+        assert!(alloc < reserve);
+        let counts = spaceman::reserves(&mut txn);
+        assert_eq!(le64(counts, 8).unwrap(), alloc);
+        drop(txn);
+        if let Some(apfsck) = std::env::var_os("STELA_APFSCK") {
+            let path = std::env::temp_dir().join("stela-apfs-reserve.img");
+            std::fs::write(&path, &device.0.0).unwrap();
+            let status = std::process::Command::new(apfsck)
+                .arg("-cw")
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
     }
 
     #[test]

@@ -79,6 +79,8 @@ pub(super) mod nx {
 pub(super) mod vsb {
     pub(in super::super) const INCOMPAT: usize = 0x38;
     pub(in super::super) const UNMOUNT_TIME: usize = 0x40;
+    pub(in super::super) const RESERVE_BLOCK_COUNT: usize = 0x48;
+    pub(in super::super) const QUOTA_BLOCK_COUNT: usize = 0x50;
     pub(in super::super) const ALLOC_COUNT: usize = 0x58;
     pub(in super::super) const ROOT_TREE_TYPE: usize = 0x74;
     pub(in super::super) const EXTENTREF_TREE_TYPE: usize = 0x78;
@@ -90,9 +92,7 @@ pub(super) mod vsb {
     pub(in super::super) const REVERT_TO_SBLOCK_OID: usize = 0xa8;
     #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     pub(in super::super) const NEXT_OBJ_ID: usize = 0xb0;
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     pub(in super::super) const NUM_FILES: usize = 0xb8;
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     pub(in super::super) const NUM_DIRECTORIES: usize = 0xc0;
     pub(in super::super) const NUM_SNAPSHOTS: usize = 0xd8;
     pub(in super::super) const TOTAL_BLOCKS_ALLOCED: usize = 0xe0;
@@ -141,6 +141,8 @@ pub(super) struct Txn<D> {
     pub(super) vol_oid: u64,
     /// Where the volume superblock now is: a block of `dirty`.
     pub(super) vsb_paddr: u64,
+    /// The volume's `apfs_fs_alloc_count` when the transaction began.
+    initial_alloc: u64,
     pub(super) fs_kind: Kind,
     pub(super) case_insensitive: bool,
 }
@@ -167,6 +169,7 @@ impl<D: WriteAt> Txn<D> {
             sm: spaceman::State::default(),
             vol_oid: 0,
             vsb_paddr: 0,
+            initial_alloc: 0,
             fs_kind: Kind::Fs { hashed: false },
             case_insensitive: false,
         };
@@ -375,6 +378,7 @@ impl<D: WriteAt> Txn<D> {
         // Copy the volume superblock and its object map, as every
         // linux-apfs-rw transaction does when it starts.
         self.vsb_paddr = self.cow_virtual(TreeId::NxOmap, oid)?;
+        self.initial_alloc = le64(self.vsb(), vsb::ALLOC_COUNT)?;
         self.omap_phys_writable(TreeId::VolOmap)?;
         Ok(())
     }
@@ -619,7 +623,19 @@ impl<D: WriteAt> Txn<D> {
 
     /// Record this writer in the volume's modification history
     /// (`apfs_update_software_info`) and set its unmount time.
-    fn finish_volume(&mut self, now_ns: u64) {
+    fn finish_volume(&mut self, now_ns: u64) -> Result<()> {
+        // The space manager counts each volume's allocations up to its
+        // reserve (apfsck checks it; linux-apfs-rw leaves it alone).
+        let alloc = le64(self.vsb(), vsb::ALLOC_COUNT)?;
+        let quota = le64(self.vsb(), vsb::QUOTA_BLOCK_COUNT)?;
+        if quota != 0 && alloc > quota && alloc > self.initial_alloc {
+            return refused("the volume's block quota");
+        }
+        let reserve = le64(self.vsb(), vsb::RESERVE_BLOCK_COUNT)?;
+        if reserve != 0 {
+            let delta = alloc.min(reserve) as i64 - self.initial_alloc.min(reserve) as i64;
+            spaceman::add_reserved(self, delta)?;
+        }
         let xid = self.xid;
         let vsb = self.vsb_mut();
         let entry = MODIFIED_NAMELEN + 16;
@@ -630,14 +646,15 @@ impl<D: WriteAt> Txn<D> {
         put64(vsb, history + MODIFIED_NAMELEN, now_ns);
         put64(vsb, history + MODIFIED_NAMELEN + 8, xid);
         put64(vsb, vsb::UNMOUNT_TIME, now_ns);
+        Ok(())
     }
 
     /// Write the transaction as a new checkpoint (`apfs_transaction_commit_nx`
     /// and `apfs_checkpoint_end`), then copy its superblock to block zero
     /// (`apfs_make_super_copy`).
     pub(super) fn commit(mut self, now_ns: u64) -> Result<D> {
-        self.finish_volume(now_ns);
-        spaceman::flush_free_cache(&mut self)?;
+        self.finish_volume(now_ns)?;
+        spaceman::queue_freed(&mut self)?;
         spaceman::write_ip_bitmaps(&mut self)?;
         let bs = self.block_size;
         let xid = self.xid;
