@@ -256,7 +256,12 @@ const POOL_COMMANDS: usize = 8;
 /// [`POOL_COMMANDS`] commands of [`BOUNCE_BYTES`] take, which many more
 /// small commands share.
 const POOL_PAGES: usize = POOL_COMMANDS * pages_for(BOUNCE_BYTES);
-const _: () = assert!(POOL_PAGES >= pages_for(BOUNCE_BYTES) && POOL_PAGES <= u16::MAX as usize);
+/// The most the pool takes: eight megabytes of staging, which a writer
+/// beside the guest's own I/O shares without starving either.
+const POOL_MOST: usize = 2048;
+const _: () = assert!(
+    POOL_PAGES >= pages_for(BOUNCE_BYTES) && POOL_PAGES <= POOL_MOST && POOL_MOST <= u16::MAX as usize
+);
 // Linux PCI NVME_MAX_BYTES bounds the logical command range independently of
 // payload storage. Write Zeroes transfers no host data through the bounce pool.
 const MAX_COMMAND_BYTES: usize = 8 * 1024 * 1024;
@@ -450,9 +455,20 @@ impl Pool {
     }
 
     fn legacy(dma: &mut dyn DmaAllocator) -> Result<Self, BlockError> {
-        let pages = (0..POOL_PAGES)
-            .map(|_| dma.allocate(PAGE, PAGE).map(Buffer::Legacy))
-            .collect::<Result<_, _>>()?;
+        // As many pages as the allocator will give, up to a bound. The pool
+        // is the only memory a command's data passes through, and a pool of
+        // exactly the commands one writer needs ran dry while the pipeline
+        // store wrote its cache beside the guest's own I/O — after which
+        // every write failed with `every NVMe bounce page is in use` until
+        // the next boot.
+        let mut pages = Vec::with_capacity(POOL_MOST);
+        while pages.len() < POOL_MOST {
+            match dma.allocate(PAGE, PAGE) {
+                Ok(buffer) => pages.push(Buffer::Legacy(buffer)),
+                Err(error) if pages.len() < POOL_PAGES => return Err(error.into()),
+                Err(_) => break,
+            }
+        }
         Ok(Self::new(pages))
     }
 
