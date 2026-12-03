@@ -350,7 +350,14 @@ pub(super) fn install(
             environment.host,
             &target.partition,
             *first,
-        ),
+        )
+        // `attach` rewrites the first entry that names the loader and leaves
+        // any other alone, so a second install grew a second "Stambha" in the
+        // firmware's menu. The one it just wrote is the one `description`
+        // names, so the prune keeps that and drops the leftovers.
+        .and_then(|attached| {
+            super::esp_boot::prune(description, false).map(|_| attached)
+        }),
     };
     // The record goes in whatever the entry did, so `remove` can take the
     // files back even when the firmware refused the entry.
@@ -545,10 +552,17 @@ fn store_plan(target: &Target, loader: u64) -> Option<super::translations::Store
     const MIB: u64 = 1 << 20;
     let room = target.free.saturating_sub(loader + super::MARGIN);
     let pipeline_bytes = super::translations::pipeline_bytes(room);
-    let pack_bytes = (room.saturating_sub(pipeline_bytes) / MIB * MIB).clamp(
-        super::translations::MIN_PACK_BYTES,
-        super::translations::DEFAULT_PACK_BYTES,
-    );
+    let pack_bytes = (room.saturating_sub(pipeline_bytes) / MIB * MIB)
+        .clamp(
+            super::translations::MIN_PACK_BYTES,
+            super::translations::DEFAULT_PACK_BYTES,
+        )
+        // The smallest bound, not the largest that fits: a writable pack of
+        // hundreds of megabytes saturated this machine's NVMe write path
+        // ("every NVMe bounce page is in use") and left the guest far slower
+        // than a store is worth. The pack only has to exist for the store's
+        // partition to be kept; the pipeline cache beside it does the work.
+        .min(super::translations::MIN_PACK_BYTES);
     (room >= pack_bytes + pipeline_bytes).then(|| super::translations::Store {
         volume: target.root.clone(),
         pack_bytes,
