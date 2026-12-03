@@ -38,6 +38,7 @@ const NX_INCOMPAT_FUSION: u64 = 0x0000_0100;
 
 const APFS_INCOMPAT_CASE_INSENSITIVE: u64 = 0x0000_0001;
 const APFS_INCOMPAT_NORMALIZATION_INSENSITIVE: u64 = 0x0000_0008;
+const APFS_INCOMPAT_EXTENT_PREALLOC_FLAG: u64 = 0x0000_0080;
 const APFS_FS_UNENCRYPTED: u64 = 0x0000_0001;
 const APFS_FS_SPILLEDOVER: u64 = 0x0000_0010;
 const APFS_FS_RUN_SPILLOVER_CLEANER: u64 = 0x0000_0020;
@@ -390,7 +391,12 @@ impl<D: WriteAt> Txn<D> {
             return malformed("not a volume superblock");
         }
         let incompat = le64(vsb, vsb::INCOMPAT)?;
-        let known = APFS_INCOMPAT_CASE_INSENSITIVE | APFS_INCOMPAT_NORMALIZATION_INSENSITIVE;
+        // `APFS_INCOMPAT_EXTENT_PREALLOC_FLAG` only lets file extents carry
+        // a preallocated flag, as linux-apfs-rw reads it; removal refuses
+        // such extents.
+        let known = APFS_INCOMPAT_CASE_INSENSITIVE
+            | APFS_INCOMPAT_NORMALIZATION_INSENSITIVE
+            | APFS_INCOMPAT_EXTENT_PREALLOC_FLAG;
         if incompat & 0x20 != 0 {
             return refused("sealed volumes");
         }

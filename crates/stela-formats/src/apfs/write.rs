@@ -7,8 +7,11 @@
 //! transactions and checkpoints (`transaction.c`), object copy-on-write
 //! (`object.c`), B-tree insert, replace and remove with node splits
 //! (`btree.c`, `node.c`), object maps, the space manager's chunk bitmaps,
-//! internal pool and free queues (`spaceman.c`), and directory records and
-//! inodes (`dir.c`, `inode.c`, `xfield.c`, `key.c`).
+//! internal pool and free queues (`spaceman.c`), directory records and
+//! inodes (`dir.c`, `inode.c`, `xfield.c`, `key.c`), and the removal of
+//! extended attributes, data streams and physical extents (`xattr.c`,
+//! `extents.c`). The operations are [`Writer::swap_entries`] and
+//! [`Writer::remove_tree`].
 //!
 //! Every change happens in memory first: modified nodes and objects are
 //! copied to newly allocated blocks under a new transaction identifier, the

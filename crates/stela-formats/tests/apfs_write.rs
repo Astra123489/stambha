@@ -310,8 +310,15 @@ fn refusals_leave_the_device_unchanged() {
     };
     let volume_block = |image: &mut Memory| preboot(image).paddr as usize * block_size;
 
-    // An encrypted volume, one with snapshots, a sealed one.
-    for (offset, bit) in [(0x108, None), (0xd8, Some(1u64)), (0x38, Some(0x20))] {
+    // An encrypted volume, one with snapshots, a sealed one, one with an
+    // unknown incompatible feature; the extent-preallocation flag is known.
+    for (offset, bit) in [
+        (0x108, None),
+        (0xd8, Some(1u64)),
+        (0x38, Some(0x20)),
+        (0x38, Some(0x200)),
+        (0x38, Some(0x80)),
+    ] {
         let mut changed = image.clone();
         let at = volume_block(&mut changed);
         let block = &mut changed.0[at..at + block_size];
@@ -337,6 +344,10 @@ fn refusals_leave_the_device_unchanged() {
             "proposed",
             NOW,
         );
+        if bit == Some(0x80) {
+            assert_eq!(result, Ok(()));
+            continue;
+        }
         assert!(
             matches!(result, Err(WriteError::Refused(_))),
             "{offset:#x}: {result:?}"
