@@ -1831,6 +1831,10 @@ pub fn install(region: &'static mut [u8]) -> Option<Guid> {
         // failed as "the store's partition is not open" — the pipeline
         // store's whole cache among them.
         let partition = boot.as_mut().and_then(|boot| boot.partition.take());
+        output::arguments(format_args!(
+            "STORE install partition={}\n",
+            partition.is_some()
+        ));
         *boot = Some(Boot {
             translator,
             partition,
@@ -1859,8 +1863,14 @@ pub fn set_partition(partition: Box<dyn BlockDevice>) {
         Err(unstaged) => unstaged,
     };
     let translator = BOOT.with(|boot| {
-        let boot = boot.as_mut()?;
+        let Some(boot) = boot.as_mut() else {
+            output::arguments(format_args!(
+                "STORE set without a boot: the store's device is dropped\n"
+            ));
+            return None;
+        };
         boot.partition = Some(partition);
+        output::arguments(format_args!("STORE set partition=true\n"));
         AVAILABLE
             .capabilities
             .fetch_or(WRITE_PACK, Ordering::Release);
