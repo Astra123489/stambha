@@ -41,6 +41,8 @@
 //! and reaches the guest as its absolute pointer's position, with the
 //! mouse's first three buttons ([`HostInput::host_cursor`]), so the display
 //! can show the pointer where the host's is (`stela_soc::dcp::host_cursor`).
+//! With `--trackpad` too, one finger alone on a touchpad moves it the same
+//! way, the guest's trackpad seeing that finger still.
 use super::storage::{Inputs, RestoreRoot};
 use crate::output;
 use alloc::vec::Vec;
