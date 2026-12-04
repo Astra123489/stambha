@@ -2429,11 +2429,10 @@ impl Heartbeat {
                 let source = |counts: &parallel::Counts, at: usize| counts.itlb_sources[at];
                 let refilled = source(now, stela_engine::machine::engine::ITLB_REFILLED)
                     .saturating_sub(source(before, stela_engine::machine::engine::ITLB_REFILLED));
-                let batches = source(now, stela_engine::machine::engine::ITLB_REFILL_BATCHES)
-                    .saturating_sub(source(
-                        before,
-                        stela_engine::machine::engine::ITLB_REFILL_BATCHES,
-                    ));
+                let batches =
+                    source(now, stela_engine::machine::engine::ITLB_REFILL_BATCHES).saturating_sub(
+                        source(before, stela_engine::machine::engine::ITLB_REFILL_BATCHES),
+                    );
                 fetches.push_str(&format!(
                     " {pe}:{}/{}/{}/{}/{}/{}/{}",
                     percent(now.compile_ticks.saturating_sub(before.compile_ticks)),
@@ -2842,8 +2841,18 @@ impl Heartbeat {
                 line.push_str(&format!(
                     " {pe}:{same}/{new}/{same_asid}/{new_asid}/{next_same}/{next_other}/{next_none}"
                 ));
-                for [pc, x16, x30, from, root, next, asids, region, next_region, at] in
-                    trigger.samples
+                for [
+                    pc,
+                    x16,
+                    x30,
+                    from,
+                    root,
+                    next,
+                    asids,
+                    region,
+                    next_region,
+                    at,
+                ] in trigger.samples
                 {
                     if pc != 0 {
                         let asid = |shift: u32| (asids >> shift) & 0xffff;
