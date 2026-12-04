@@ -2148,6 +2148,8 @@ extern "C" fn stela_libc_now_ns() -> u64 {
 static INTEL_CCS: AtomicBool = AtomicBool::new(false);
 
 /// Keeps Intel's CCS compression on for the Vulkan devices opened after it.
+/// Only a build with Intel's driver (feature `intel`) sets it.
+#[cfg(feature = "intel")]
 pub(in crate::engine) fn keep_intel_ccs(on: bool) {
     INTEL_CCS.store(on, Ordering::Relaxed);
 }
