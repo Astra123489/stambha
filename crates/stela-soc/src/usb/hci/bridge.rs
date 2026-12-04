@@ -1,18 +1,19 @@
 //! A host controller lent to the guest behind Apple's module
 //! (`--bluetooth-lend`): the function keeps the module's identity, a shadow
 //! of the controller model ([`Model`]) answers every vendor command and
-//! every command the milestone keeps local, and only the standard commands
-//! on [`policy`]'s list go to the host's controller, whose answers the guest
-//! gets.
+//! every command the milestones keep local, and only the standard commands
+//! on [`policy`]'s lists go to the host's controller, whose answers the
+//! guest gets.
 //!
-//! The bridge decides, packet by packet, and does no I/O: [`Bridge::command`]
-//! and [`Bridge::chip_event`] return [`Step`]s, an event for the guest or a
-//! command for the host's controller, which the function queues for its
-//! owner to carry.
+//! The bridge decides, packet by packet, and does no I/O: [`Bridge::command`],
+//! [`Bridge::acl`] and [`Bridge::chip_event`] return [`Step`]s, an event for
+//! the guest or a command or ACL data for the host's controller, which the
+//! function queues for its owner to carry.
 //!
-//! - The shadow executes every command, so it always holds the state the
-//!   guest set. Its own later events (an inquiry or page that ends) are
-//!   discarded while the bridge forwards.
+//! - The shadow executes every command the model implements, so it always
+//!   holds the state the guest set. Its own later events (an inquiry or
+//!   page that ends) are discarded while the bridge forwards. A command the
+//!   model lacks (`policy::LENT`) never reaches it.
 //! - One forwarded command is in flight. The guest always sees one command
 //!   credit, as from the model; later commands wait their turn.
 //! - Every forwarded command is answered by [`DEADLINE`]. If the host's
@@ -22,22 +23,37 @@
 //!   and the shadow answers everything after it, for the rest of the boot.
 //!   Nothing goes to the host's controller again. So bluetoothd's bring-up,
 //!   and Setup's first screen, which waits for it, never wait on a stalled
-//!   controller.
+//!   controller. A fallback ends what the controller ran for the guest: an
+//!   inquiry completes, a name request or page times out, and each open
+//!   connection is disconnected (Connection Timeout), so bluetoothd waits on
+//!   none of them, and their data are the shadow's from then on, each packet
+//!   given back with Number Of Completed Packets.
 //! - The controller's events reach the guest as they are, but for its
 //!   vendor events, credits alone and answers to commands no longer in
-//!   flight, which are dropped, and a Hardware Error, which falls back. Its
-//!   ACL data is dropped: milestone 1 lends no connection. After a guest
-//!   bus reset or a new configuration, which reach the shadow but never the
-//!   controller (a USB reset would lose its patched firmware), its events
-//!   stay out until the guest's next HCI Reset is answered.
+//!   flight, which are dropped, its Number Of Completed Packets, which
+//!   becomes the guest's own ([`acl`]), and a Hardware Error, which falls
+//!   back. After a guest bus reset or a new configuration, which reach the
+//!   shadow but never the controller (a USB reset would lose its patched
+//!   firmware), its events stay out until the guest's next HCI Reset is
+//!   answered.
 //! - Milestone 2 runs the guest's LE scan on the controller ([`scan`]):
 //!   Apple's multi-core scan commands, and the standard ones, become the
 //!   controller's LE Set Scan Parameters and Enable, one guest command
 //!   being one to three of the controller's, and its advertising reports
 //!   reach the guest as LE Advertising Reports while the guest's scan
-//!   runs. An LE connection the guest asks for is refused at once, with
-//!   Command Disallowed: milestone 2 lends no connection, and the shadow
-//!   would initiate until cancelled.
+//!   runs.
+//! - Milestone 3 pairs and uses mice and keyboards: connections, classic
+//!   and LE, are the controller's, as are their pairing, authentication and
+//!   encryption; the data of each connection the controller reported cross
+//!   both ways under the controller's own buffer credits ([`acl`]). The
+//!   guest's address is the controller's: Read BD_ADDR is forwarded, and
+//!   the shadow takes what the controller said, and keeps it over a bus
+//!   reset, so a fallback later in the boot leaves the guest the address
+//!   its pairings are bound to. A Write BD_ADDR of the guest is the
+//!   module's alone (no vendor command reaches the controller); bluetoothd
+//!   26B123 was never seen to send one.
+//! - Each pairing step that crosses the bridge is a line of its log
+//!   ([`notes`]), its peer's address masked and no secret named.
 //! - The owner carries packets to and from the controller through a
 //!   [`Link`] and the [`HostController`] trait.
 use super::model::Model;
@@ -45,11 +61,14 @@ use crate::counter::FREQUENCY_HZ;
 use alloc::{collections::VecDeque, vec, vec::Vec};
 use core::fmt;
 
+pub mod acl;
 pub mod link;
+pub mod notes;
 pub mod policy;
 pub mod scan;
 
 pub use link::{HostController, Link};
+pub use notes::Note;
 pub use policy::ChipCommand;
 
 /// System counts the host's controller has to answer a forwarded command:
@@ -65,11 +84,13 @@ const COMMAND_COMPLETE: u8 = 0x0e;
 const COMMAND_STATUS: u8 = 0x0f;
 
 /// What the bridge does with a packet: an event for the guest, or a command
-/// for the host's controller.
+/// or ACL data for the host's controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     Guest(Vec<u8>),
     Chip(ChipCommand),
+    /// ACL data for one of the controller's connections ([`acl`]).
+    ChipAcl(Vec<u8>),
 }
 
 /// Why the bridge fell back to the model.
@@ -153,8 +174,9 @@ pub struct Counters {
     /// Events of the host's controller the guest got.
     pub passed: u64,
     /// Packets of the host's controller dropped: vendor events, credits
-    /// alone, stale answers, what comes while it is kept out after a guest
-    /// reset, and everything after the fallback.
+    /// alone, stale answers, ACL data for no connection the guest knows,
+    /// what comes while it is kept out after a guest reset, and everything
+    /// after the fallback.
     pub dropped: u64,
     /// HCI Resets of the guest after the first the controller answered.
     pub restarts: u64,
@@ -168,8 +190,11 @@ pub struct Counters {
     /// malformed.
     pub le_reports_forwarded: u64,
     pub le_reports_dropped: u64,
-    /// LE connections the guest asked for, refused.
-    pub le_connections_refused: u64,
+    /// The connections' data ([`acl`]), and how many are open now.
+    pub acl: acl::Counters,
+    pub connections: usize,
+    /// Connections the fallback ended for the guest.
+    pub connections_ended: u64,
 }
 
 /// What the controller does for the command in flight.
@@ -190,11 +215,22 @@ struct Pending {
     chip_opcode: u16,
     parameters: Vec<u8>,
     kind: Kind,
-    /// The shadow's answer, the first of its events, given on a fallback.
+    /// The shadow's answer, the first of its events, given on a fallback;
+    /// for a command the model lacks, its refusal (`policy::refusal`).
     shadow: Vec<Vec<u8>>,
     deadline: u64,
     /// The command, while it waits for one of the controller's credits.
     unsent: Option<ChipCommand>,
+}
+
+impl Pending {
+    /// The guest's command, whole.
+    fn packet(&self) -> Vec<u8> {
+        let mut packet = self.opcode.to_le_bytes().to_vec();
+        packet.push(self.parameters.len() as u8);
+        packet.extend_from_slice(&self.parameters);
+        packet
+    }
 }
 
 /// The bridge.
@@ -213,6 +249,9 @@ pub struct Bridge {
     written: Option<[u8; 6]>,
     /// Whether the controller reported another address than that.
     address_differs: bool,
+    /// The controller's own address, once Read BD_ADDR gave it: the
+    /// shadow's after a bus reset too.
+    chip_address: Option<[u8; 6]>,
     /// The controller's procedures the guest saw start and not yet end.
     running: Vec<Running>,
     /// Whether the controller answered an HCI Reset: the start-up ran.
@@ -222,26 +261,43 @@ pub struct Bridge {
     credits: u8,
     /// The guest's scan parameters and the controller's scan.
     scan: scan::Scan,
+    /// The controller's connections and their data.
+    acl: acl::Acl,
+    /// The pairing log until taken, and the lines it had this boot.
+    notes: Vec<Note>,
+    noted: usize,
     counters: Counters,
 }
 
 // Commands and events the shadow follows (Bluetooth Core v5.4 Vol 4 Part E
-// 7.1.1-7.1.2, 7.1.19-7.1.20, 7.3.2, 7.4.6, 7.7.1, 7.7.7).
+// 7.1.1-7.1.2, 7.1.5, 7.1.7, 7.1.19-7.1.20, 7.3.2, 7.4.6, 7.7.1, 7.7.3,
+// 7.7.5, 7.7.7, 7.7.65.1, 7.7.65.10, 7.8.12-7.8.13).
 const INQUIRY: u16 = 0x0401;
 const INQUIRY_CANCEL: u16 = 0x0402;
+const CREATE_CONNECTION: u16 = 0x0405;
+const CREATE_CONNECTION_CANCEL: u16 = 0x0408;
 const REMOTE_NAME_REQUEST: u16 = 0x0419;
 const REMOTE_NAME_REQUEST_CANCEL: u16 = 0x041a;
 const RESET: u16 = 0x0c03;
+const READ_BUFFER_SIZE: u16 = 0x1005;
 const READ_BD_ADDR: u16 = 0x1009;
-/// LE Create Connection and its cancel (7.8.12-7.8.13).
+const LE_READ_BUFFER_SIZE: u16 = 0x2002;
 const LE_CREATE_CONNECTION: u16 = 0x200d;
 const LE_CREATE_CONNECTION_CANCEL: u16 = 0x200e;
 /// The module's Write BD_ADDR (Linux `btbcm_set_bdaddr`).
 const WRITE_BD_ADDR: u16 = 0xfc01;
 const INQUIRY_COMPLETE: u8 = 0x01;
+const CONNECTION_COMPLETE: u8 = 0x03;
+const DISCONNECTION_COMPLETE: u8 = 0x05;
 const REMOTE_NAME_REQUEST_COMPLETE: u8 = 0x07;
-/// Page Timeout (Vol 1 Part F 1.3).
+const LE_META: u8 = 0x3e;
+const LE_CONNECTION_COMPLETE: u8 = 0x01;
+const LE_ENHANCED_CONNECTION_COMPLETE: u8 = 0x0a;
+/// An ACL link (Connection Complete's link type).
+const ACL_LINK: u8 = 0x01;
+/// Page Timeout and Connection Timeout (Vol 1 Part F 1.3).
 const PAGE_TIMEOUT: u8 = 0x04;
+const CONNECTION_TIMEOUT: u8 = 0x08;
 
 /// A procedure of the controller the guest saw start and not yet end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,6 +305,8 @@ enum Running {
     Inquiry,
     /// A remote name request to this address.
     Name([u8; 6]),
+    /// A page to this address (Create Connection).
+    Page([u8; 6]),
 }
 /// A vendor's own event (7.7.65 leaves code 0xFF to vendors).
 const VENDOR_EVENT: u8 = 0xff;
@@ -314,8 +372,24 @@ fn guest(events: Vec<Vec<u8>>) -> Vec<Step> {
     events.into_iter().map(Step::Guest).collect()
 }
 
+fn chip_acl(fragments: Vec<Vec<u8>>) -> impl Iterator<Item = Step> {
+    fragments.into_iter().map(Step::ChipAcl)
+}
+
+/// The six bytes at `at` of `p`, when it has them.
+fn address_at(p: &[u8], at: usize) -> Option<[u8; 6]> {
+    p.get(at..at + 6)?.try_into().ok()
+}
+
+/// A connection handle in an event's or command's two bytes.
+fn handle(low: u8, high: u8) -> u16 {
+    u16::from_le_bytes([low, high]) & 0x0fff
+}
+
 impl Bridge {
-    /// A bridge whose shadow's power-on BD_ADDR is `address`.
+    /// A bridge whose shadow's power-on BD_ADDR is `address`: the host
+    /// controller's own, when its driver read it, so even a fallback before
+    /// the guest reads the address gives the guest the controller's.
     pub fn new(address: [u8; 6]) -> Self {
         Self {
             shadow: Model::new(address),
@@ -325,10 +399,14 @@ impl Bridge {
             resync: false,
             written: None,
             address_differs: false,
+            chip_address: None,
             running: Vec::new(),
             started: false,
             credits: 1,
             scan: scan::Scan::default(),
+            acl: acl::Acl::default(),
+            notes: Vec::new(),
+            noted: 0,
             counters: Counters::default(),
         }
     }
@@ -345,9 +423,13 @@ impl Bridge {
     }
 
     /// A guest USB bus reset: the shadow powers on again, as the model
-    /// does, and the controller is kept out until the next HCI Reset.
+    /// does, with the controller's address once it gave it, and the
+    /// controller is kept out until the next HCI Reset.
     pub fn reset(&mut self) {
         self.shadow.power_on();
+        if let Some(address) = self.chip_address {
+            self.shadow_only(WRITE_BD_ADDR, &address, 0);
+        }
         self.written = None;
         self.resync();
     }
@@ -357,7 +439,8 @@ impl Bridge {
     /// kept out until the next HCI Reset. The controller's credit comes back
     /// with them, as Linux's `hci_dev_do_reset` sets `cmd_cnt` to one: the
     /// answer that would give it back is dropped while the function is not
-    /// configured, and the next HCI Reset would wait for it for good.
+    /// configured, and the next HCI Reset would wait for it for good. The
+    /// connections the guest knew are gone for it.
     pub fn resync(&mut self) {
         // A scan change cut short leaves the controller's scan unknown.
         if self
@@ -369,23 +452,43 @@ impl Bridge {
         }
         self.backlog.clear();
         self.running.clear();
+        self.acl.forget();
         self.credits = 1;
         self.resync = true;
     }
 
-    /// ACL data from the guest. Milestone 1 forwards no connection, so the
-    /// shadow owns every one: it returns the buffer, as the model does.
-    pub fn acl(&mut self, packet: &[u8]) -> Vec<Step> {
-        guest(self.shadow.acl(packet))
+    /// ACL data from the guest: for one of the controller's connections,
+    /// queued for its buffers ([`acl`]); for any other handle, the
+    /// shadow's, which returns the buffer, as the model does. Whether the
+    /// shadow took it.
+    pub fn acl(&mut self, packet: &[u8]) -> (Vec<Step>, bool) {
+        if self.fallen.is_none() {
+            match self.acl.send(packet) {
+                acl::Taken::Queued(sent) => {
+                    self.note(notes::smp(true, packet));
+                    return (chip_acl(sent).collect(), false);
+                }
+                acl::Taken::Dropped => {
+                    let handle = handle(packet[0], packet[1]);
+                    let event = acl::completed_event(&[(handle, 1)]);
+                    return (vec![Step::Guest(event)], false);
+                }
+                acl::Taken::NotLent => {}
+            }
+        }
+        (guest(self.shadow.acl(packet)), true)
     }
 
-    /// Whether ACL data from the controller reaches the guest: never in
-    /// milestone 1, which lends no connection. The guest's connections are
-    /// all the shadow's, so the controller's data names none the guest
-    /// knows, and its handle could be one of the shadow's.
-    pub fn chip_acl(&mut self) -> bool {
-        self.counters.dropped += 1;
-        false
+    /// Whether ACL data from the controller reaches the guest: only for a
+    /// connection the guest was told of, while the controller is not kept
+    /// out and the bridge has not fallen back.
+    pub fn chip_acl(&mut self, packet: &[u8]) -> bool {
+        if self.fallen.is_some() || self.resync || !self.acl.from_chip(packet) {
+            self.counters.dropped += 1;
+            return false;
+        }
+        self.note(notes::smp(false, packet));
+        true
     }
 
     /// Why the bridge fell back to the model, once it has.
@@ -396,6 +499,8 @@ impl Bridge {
     pub fn counters(&self) -> Counters {
         Counters {
             le_scan: self.scan.chip,
+            acl: self.acl.counters(),
+            connections: self.acl.handles().len(),
             ..self.counters
         }
     }
@@ -409,6 +514,25 @@ impl Bridge {
     /// before, each once.
     pub fn take_unknown(&mut self) -> Vec<u16> {
         self.shadow.take_unknown()
+    }
+
+    /// The pairing log since it was last taken.
+    pub fn take_notes(&mut self) -> Vec<Note> {
+        core::mem::take(&mut self.notes)
+    }
+
+    /// Logs `note`, up to [`notes::NOTES`] lines a boot.
+    fn note(&mut self, note: Option<Note>) {
+        let Some(note) = note else {
+            return;
+        };
+        if self.noted < notes::NOTES {
+            self.notes.push(note);
+        }
+        self.noted += 1;
+        if self.noted == notes::NOTES {
+            self.notes.push(Note::ended());
+        }
     }
 
     /// Whether another command can wait for its turn.
@@ -430,20 +554,27 @@ impl Bridge {
         if opcode(packet) == WRITE_BD_ADDR && packet.len() == 3 + 6 {
             self.written = packet[3..].try_into().ok();
         }
-        let shadow = self.shadow.command(packet, now);
+        let route = policy::forward(packet);
+        // A command the model lacks never reaches the shadow: its answer,
+        // should the controller give none, is the refusal.
+        let lent = match route {
+            Some((_, policy::Forward::Lent(shape))) => Some(shape),
+            _ => None,
+        };
+        let shadow = match lent {
+            Some(shape) => vec![policy::refusal(packet, shape)],
+            None => self.shadow.command(packet, now),
+        };
         if self.fallen.is_some() {
             return guest(shadow);
         }
-        let accepted = shadow
-            .first()
-            .and_then(|e| Completion::of(e))
-            .is_some_and(|c| c.status == 0);
-        if opcode(packet) == LE_CREATE_CONNECTION {
-            self.counters.local += 1;
-            return self.refuse_connection(shadow, accepted, now);
-        }
+        let accepted = lent.is_none()
+            && shadow
+                .first()
+                .and_then(|e| Completion::of(e))
+                .is_some_and(|c| c.status == 0);
         let request = accepted.then(|| self.scan.note(packet)).flatten();
-        let (command, kind) = match (request, policy::forward(packet)) {
+        let (command, kind) = match (request, route) {
             (Some(request), _) => {
                 let mut steps = self.scan.steps(request);
                 let Some(first) = steps.rest.pop_front() else {
@@ -494,28 +625,6 @@ impl Bridge {
         steps
     }
 
-    /// The guest's LE Create Connection, which the shadow `accepted` and
-    /// answered with `shadow`: refused with Command Disallowed, as milestone
-    /// 2 lends no connection, the shadow's initiating ended, so the guest
-    /// never waits on a connection that cannot come. A command the shadow
-    /// refused keeps the shadow's answer.
-    fn refuse_connection(&mut self, shadow: Vec<Vec<u8>>, accepted: bool, now: u64) -> Vec<Step> {
-        if !accepted {
-            return guest(shadow);
-        }
-        self.shadow_only(LE_CREATE_CONNECTION_CANCEL, &[], now);
-        self.counters.le_connections_refused += 1;
-        let [low, high] = LE_CREATE_CONNECTION.to_le_bytes();
-        vec![Step::Guest(vec![
-            COMMAND_STATUS,
-            4,
-            scan::COMMAND_DISALLOWED,
-            1,
-            low,
-            high,
-        ])]
-    }
-
     /// The command waiting for a credit, once the controller has one.
     fn send_held(&mut self) -> Vec<Step> {
         if self.credits == 0 {
@@ -541,9 +650,10 @@ impl Bridge {
 
     /// Falls back for good; the guest gets the shadow's answer to the
     /// command in flight, then the end of each procedure the controller was
-    /// running (an inquiry completes, a name request times out), which the
-    /// shadow then no longer runs, and the commands that waited are the
-    /// shadow's.
+    /// running (an inquiry completes, a name request or page times out),
+    /// which the shadow then no longer runs, and of each connection the
+    /// guest was told of (Connection Timeout), and the commands that waited
+    /// are the shadow's.
     fn fall(&mut self, cause: Cause, now: u64) -> Vec<Step> {
         let pending = self.pending.take();
         self.fallen.get_or_insert(Fallback {
@@ -564,9 +674,24 @@ impl Bridge {
                     end.resize(2 + 255, 0);
                     end
                 }
+                Running::Page(peer) => {
+                    self.shadow_only(CREATE_CONNECTION_CANCEL, &peer, now);
+                    let mut end = vec![CONNECTION_COMPLETE, 11, PAGE_TIMEOUT, 0, 0];
+                    end.extend_from_slice(&peer);
+                    end.extend_from_slice(&[ACL_LINK, 0]);
+                    end
+                }
             };
             steps.push(Step::Guest(end));
         }
+        for open in self.acl.handles() {
+            let [low, high] = open.to_le_bytes();
+            let end = vec![DISCONNECTION_COMPLETE, 4, 0, low, high, CONNECTION_TIMEOUT];
+            self.note(notes::event(&end));
+            self.counters.connections_ended += 1;
+            steps.push(Step::Guest(end));
+        }
+        self.acl.forget();
         steps.extend(self.next(now));
         steps
     }
@@ -574,8 +699,9 @@ impl Bridge {
     /// One event from the host's controller. The answer to the command in
     /// flight becomes the guest's; a vendor event, credits alone or a stale
     /// answer is dropped, as is everything while the controller is kept out
-    /// or after the fallback; a Hardware Error falls back, and the guest,
-    /// whose controller the model now is, never sees it; every other event
+    /// or after the fallback; Number Of Completed Packets becomes the
+    /// guest's ([`acl`]); a Hardware Error falls back, and the guest, whose
+    /// controller the model now is, never sees it; every other event
     /// reaches the guest as it is.
     pub fn chip_event(&mut self, event: &[u8], now: u64) -> Vec<Step> {
         if self.fallen.is_some() || event.first() == Some(&VENDOR_EVENT) {
@@ -609,20 +735,33 @@ impl Bridge {
             };
             return self.answer(pending, &completion, now);
         }
-        let reports = scan::reports(event);
         if self.resync {
             self.counters.dropped += 1;
-            if let Some(reports) = reports {
+            if let Some(reports) = scan::reports(event) {
                 self.counters.le_reports_dropped += reports.forwarded + reports.dropped;
             }
             return Vec::new();
         }
-        if let Some(reports) = reports {
+        if event.first() == Some(&acl::NUMBER_OF_COMPLETED_PACKETS) {
+            let (completed, sent) = self.acl.completed(event);
+            match completed {
+                Some(_) => self.counters.passed += 1,
+                None => self.counters.dropped += 1,
+            }
+            return guest(completed.into_iter().collect())
+                .into_iter()
+                .chain(chip_acl(sent))
+                .collect();
+        }
+        if let Some(reports) = scan::reports(event) {
             return self.reports(reports);
         }
-        self.follow(event, now);
+        let sent = self.follow(event, now);
+        self.note(notes::event(event));
         self.counters.passed += 1;
-        vec![Step::Guest(event.to_vec())]
+        let mut steps = vec![Step::Guest(event.to_vec())];
+        steps.extend(chip_acl(sent));
+        steps
     }
 
     /// The controller's advertising reports: the guest's while its scan
@@ -642,8 +781,10 @@ impl Bridge {
     }
 
     /// The shadow ends what the controller's event ends, so that after a
-    /// fallback it gives the guest no second end of it.
-    fn follow(&mut self, event: &[u8], now: u64) {
+    /// fallback it gives the guest no second end of it; and the bridge
+    /// follows the controller's connections, whose data it carries. The ACL
+    /// fragments a closed connection lets go now.
+    fn follow(&mut self, event: &[u8], now: u64) -> Vec<Vec<u8>> {
         match *event {
             [INQUIRY_COMPLETE, ..] => {
                 self.running.retain(|r| *r != Running::Inquiry);
@@ -654,8 +795,39 @@ impl Bridge {
                 self.running.retain(|r| *r != Running::Name(peer));
                 self.shadow_only(REMOTE_NAME_REQUEST_CANCEL, &peer, now);
             }
+            // Status, handle, address, link type, encryption.
+            [CONNECTION_COMPLETE, 11, status, low, high, ref rest @ ..] if rest.len() >= 7 => {
+                let peer = address_at(rest, 0).expect("six bytes");
+                if self.running.contains(&Running::Page(peer)) {
+                    self.running.retain(|r| *r != Running::Page(peer));
+                    self.shadow_only(CREATE_CONNECTION_CANCEL, &peer, now);
+                }
+                if status == 0 && rest[6] == ACL_LINK {
+                    self.acl.open(handle(low, high), acl::Transport::Classic);
+                }
+            }
+            [DISCONNECTION_COMPLETE, 4, 0, low, high, _] => {
+                return self.acl.close(handle(low, high));
+            }
+            // LE (Enhanced) Connection Complete: the guest initiated it, so
+            // the shadow initiates no more.
+            [
+                LE_META,
+                _,
+                LE_CONNECTION_COMPLETE | LE_ENHANCED_CONNECTION_COMPLETE,
+                status,
+                low,
+                high,
+                ..,
+            ] => {
+                self.shadow_only(LE_CREATE_CONNECTION_CANCEL, &[], now);
+                if status == 0 {
+                    self.acl.open(handle(low, high), acl::Transport::Le);
+                }
+            }
             _ => {}
         }
+        Vec::new()
     }
 
     /// Runs a command in the shadow alone, its events discarded.
@@ -668,11 +840,11 @@ impl Bridge {
 
     /// The shadow follows what the controller's answer to `pending` says:
     /// the address it has, and a procedure it refused; and the bridge, the
-    /// procedures it runs.
+    /// procedures it runs and the buffers it has.
     fn follow_answer(&mut self, pending: &Pending, chip: &Completion<'_>, now: u64) {
         let shadow = pending.shadow.first().and_then(|e| Completion::of(e));
         let shadow_succeeded = shadow.is_some_and(|s| s.status == 0);
-        let peer: Option<[u8; 6]> = pending.parameters.get(..6).and_then(|p| p.try_into().ok());
+        let peer = address_at(&pending.parameters, 0);
         match (pending.opcode, peer) {
             (INQUIRY, _) if chip.status == 0 && !self.running.contains(&Running::Inquiry) => {
                 self.running.push(Running::Inquiry);
@@ -680,12 +852,16 @@ impl Bridge {
             (REMOTE_NAME_REQUEST, Some(peer)) if chip.status == 0 => {
                 self.running.push(Running::Name(peer));
             }
+            (CREATE_CONNECTION, Some(peer)) if chip.status == 0 => {
+                self.running.push(Running::Page(peer));
+            }
             (INQUIRY_CANCEL, _) if chip.status == 0 => {
                 self.running.retain(|r| *r != Running::Inquiry);
             }
             (RESET, _) if chip.status == 0 => {
                 self.running.clear();
                 self.scan.reset();
+                self.acl.reset();
                 self.started = true;
             }
             _ => {}
@@ -693,19 +869,29 @@ impl Bridge {
         match pending.opcode {
             RESET if chip.status == 0 => self.resync = false,
             READ_BD_ADDR if chip.status == 0 && chip.returns.len() == 6 => {
-                let address = &chip.returns[..6];
+                let address: [u8; 6] = chip.returns.try_into().expect("six bytes");
                 if self.written.is_some_and(|written| written != address) {
                     self.address_differs = true;
                 }
-                self.shadow_only(WRITE_BD_ADDR, address, now);
+                self.chip_address = Some(address);
+                self.shadow_only(WRITE_BD_ADDR, &address, now);
             }
+            READ_BUFFER_SIZE if chip.status == 0 => self.acl.classic_buffers(chip.returns),
+            LE_READ_BUFFER_SIZE if chip.status == 0 => self.acl.le_buffers(chip.returns),
             INQUIRY if chip.status != 0 && shadow_succeeded => {
                 self.shadow_only(INQUIRY_CANCEL, &[], now);
             }
-            REMOTE_NAME_REQUEST
-                if chip.status != 0 && shadow_succeeded && pending.parameters.len() >= 6 =>
+            REMOTE_NAME_REQUEST | CREATE_CONNECTION
+                if chip.status != 0 && shadow_succeeded && peer.is_some() =>
             {
-                self.shadow_only(REMOTE_NAME_REQUEST_CANCEL, &pending.parameters[..6], now);
+                let cancel = match pending.opcode {
+                    REMOTE_NAME_REQUEST => REMOTE_NAME_REQUEST_CANCEL,
+                    _ => CREATE_CONNECTION_CANCEL,
+                };
+                self.shadow_only(cancel, &pending.parameters[..6], now);
+            }
+            LE_CREATE_CONNECTION if chip.status != 0 && shadow_succeeded => {
+                self.shadow_only(LE_CREATE_CONNECTION_CANCEL, &[], now);
             }
             _ => {}
         }
@@ -720,6 +906,7 @@ impl Bridge {
         match policy::answer(kind, shadow.as_ref(), chip) {
             Ok(returns) => {
                 self.follow_answer(&pending, chip, now);
+                self.note(notes::command(&pending.packet(), chip.status));
                 self.counters.passed += 1;
                 let mut steps = vec![Step::Guest(chip.event(&returns))];
                 steps.extend(self.next(now));

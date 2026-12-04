@@ -26,6 +26,8 @@ use crate::{
 };
 use alloc::{string::ToString, vec, vec::Vec};
 
+mod pairing;
+
 const ADDRESS: [u8; 6] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x02];
 /// A service turn every millisecond.
 const TURN: u64 = FREQUENCY_HZ / 1000;
@@ -237,11 +239,11 @@ fn macoss_start_up_through_a_lent_controller_completes_as_apples_module() {
             assert_eq!(answer, &expected[0], "the module's identity");
         }
     }
-    assert_eq!((local, rig.chip.received.len()), (26, 21));
+    assert_eq!((local, rig.chip.received.len()), (23, 24));
     assert!(rig.chip.opcodes().iter().all(|&op| !policy::vendor(op)));
     assert_eq!(rig.hci.fallback(), None);
     let counters = rig.hci.bridge_counters().unwrap();
-    assert_eq!((counters.forwarded, counters.dropped), (21, 2));
+    assert_eq!((counters.forwarded, counters.dropped), (24, 2));
     assert_eq!((counters.le_scans, counters.le_scan), (1, None));
     // The capture holds both sides, and reads back as it was written.
     let captured = rig.hci.take_captured();
@@ -341,7 +343,7 @@ fn the_bridge_falls_back_at_any_start_up_step_and_the_start_up_still_completes()
             steps.push((op, nth));
         }
     }
-    assert_eq!(steps.len(), 18);
+    assert_eq!(steps.len(), 21);
     for (sent, &(op, nth)) in steps.iter().enumerate() {
         for cause in [Cause::Timeout, Cause::Refused(0x1f), Cause::HostFailed] {
             let mut chip = Chip::new();
@@ -437,7 +439,7 @@ fn bluetoothd_restarting_its_start_up_twice_falls_back_to_the_model() {
     );
     assert_eq!(
         rig.chip.received.len(),
-        2 * 21,
+        2 * 24,
         "the second restart is the model's"
     );
 }

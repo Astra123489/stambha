@@ -92,8 +92,7 @@ pub fn command(packet: &[u8], status: u8) -> Option<Note> {
     let p = &packet[3..];
     let detail = match opcode {
         // An address first, and a plain byte after it for some.
-        0x0405 | 0x0408 | 0x040b | 0x040c | 0x040d | 0x040e | 0x042c | 0x042d | 0x042e
-        | 0x042f
+        0x0405 | 0x0408 | 0x040b | 0x040c | 0x040d | 0x040e | 0x042c | 0x042d | 0x042e | 0x042f
             if p.len() >= 6 =>
         {
             format!(" peer={}", peer(&p[..6]))
@@ -294,7 +293,11 @@ pub fn smp(from_guest: bool, packet: &[u8]) -> Option<Note> {
     };
     Some(Note(format!(
         "pair: smp {} handle={:#06x} {name}{detail}",
-        if from_guest { "from the guest" } else { "from the peer" },
+        if from_guest {
+            "from the guest"
+        } else {
+            "from the peer"
+        },
         header & 0x0fff
     )))
 }
@@ -359,7 +362,10 @@ mod tests {
                 assert!(!line.contains(secret), "{line} shows {secret}");
             }
         }
-        assert_eq!(lines[3], "pair: le start encryption handle=0x0040, answered status 0x00");
+        assert_eq!(
+            lines[3],
+            "pair: le start encryption handle=0x0040, answered status 0x00"
+        );
     }
 
     #[test]
@@ -396,7 +402,9 @@ mod tests {
     /// channels say nothing.
     #[test]
     fn smp_shows_its_codes_and_capabilities_and_no_value() {
-        let request = [0x40, 0x20, 11, 0, 7, 0, 6, 0, 0x01, 3, 0, 0x2d, 16, 0x0b, 0x0b];
+        let request = [
+            0x40, 0x20, 11, 0, 7, 0, 6, 0, 0x01, 3, 0, 0x2d, 16, 0x0b, 0x0b,
+        ];
         assert_eq!(
             smp(true, &request).unwrap().to_string(),
             "pair: smp from the guest handle=0x0040 pairing request io=3 oob=0 auth=0x2d \
@@ -405,9 +413,17 @@ mod tests {
         let mut confirm = vec![0x40, 0x20, 21, 0, 17, 0, 6, 0, 0x03];
         confirm.extend_from_slice(&[0xdd; 16]);
         let line = smp(false, &confirm).unwrap().to_string();
-        assert_eq!(line, "pair: smp from the peer handle=0x0040 pairing confirm");
+        assert_eq!(
+            line,
+            "pair: smp from the peer handle=0x0040 pairing confirm"
+        );
         let failed = [0x40, 0x20, 6, 0, 2, 0, 6, 0, 0x05, 0x05];
-        assert!(smp(false, &failed).unwrap().to_string().ends_with("pairing failed reason=0x05"));
+        assert!(
+            smp(false, &failed)
+                .unwrap()
+                .to_string()
+                .ends_with("pairing failed reason=0x05")
+        );
         // ATT on channel 4, and a continuation, say nothing.
         assert_eq!(smp(true, &[0x40, 0x20, 5, 0, 1, 0, 4, 0, 0x0a]), None);
         assert_eq!(smp(true, &[0x40, 0x10, 5, 0, 1, 0, 6, 0, 0x01]), None);

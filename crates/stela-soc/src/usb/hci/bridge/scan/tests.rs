@@ -21,6 +21,7 @@ fn events(steps: Vec<Step>) -> Vec<Vec<u8>> {
         .map(|step| match step {
             Step::Guest(event) => event,
             Step::Chip(command) => panic!("{:02x?} went to the chip", command.bytes()),
+            Step::ChipAcl(data) => panic!("{data:02x?} went to the chip"),
         })
         .collect()
 }
@@ -316,33 +317,40 @@ fn a_scan_change_cut_short_stops_the_controller_first_next_time() {
     );
 }
 
-/// An LE connection is refused at once with Command Disallowed: nothing
-/// reaches the controller, nothing follows, and a cancel finds nothing to
-/// cancel. On the model alone, the default, the same command initiates
-/// until cancelled, as it always did.
+/// An LE connection is the controller's (milestone 3): the command goes to
+/// it whatever the shadow makes of it, the controller's answer and its LE
+/// Connection Complete reach the guest, and the shadow, which initiated
+/// too, initiates no more. On the model alone, the default without a host
+/// controller, the same command initiates until cancelled, as it always
+/// did.
 #[test]
-fn an_le_connection_is_refused_at_once_and_never_waits() {
+fn an_le_connection_goes_to_the_controller() {
     // Scan 60 ms every 30 ms, any advertiser at a public address, own
     // public address, 30-50 ms connection interval, 5 s timeout.
     let create =
         h("0d 20 19 60 00 30 00 00 00 c1 c2 c3 c4 c5 c6 00 18 00 28 00 00 00 f4 01 00 00 00 00");
     let mut bridge = Bridge::new(ADDRESS);
-    assert_eq!(events(bridge.command(&create, 0)), [h("0f 04 0c 01 0d 20")]);
-    assert!(events(bridge.advance(u64::MAX)).is_empty());
+    assert_eq!(chip(bridge.command(&create, 0)), create);
     assert_eq!(
-        events(bridge.command(&h("0e 20 00"), 0)),
-        [h("0e 04 01 0e 20 0c")]
+        events(bridge.chip_event(&h("0f 04 00 02 0d 20"), 0)),
+        [h("0f 04 00 01 0d 20")]
     );
-    let counters = bridge.counters();
-    assert_eq!(
-        (counters.forwarded, counters.le_connections_refused),
-        (0, 1)
+    let complete = h("3e 13 01 00 40 00 00 00 c1 c2 c3 c4 c5 c6 18 00 00 00 f4 01 00");
+    assert_eq!(events(bridge.chip_event(&complete, 0)), [complete.clone()]);
+    assert!(
+        !bridge.shadow.air().initiating,
+        "the shadow initiates no more"
     );
-    // Parameters the shadow refuses keep its answer.
+    assert_eq!(bridge.counters().connections, 1);
+    // Parameters the shadow refuses still go: the controller decides.
     let mut bad = create.clone();
     bad[5] = 0x70;
-    assert_eq!(events(bridge.command(&bad, 0)), [h("0f 04 12 01 0d 20")]);
-    assert_eq!(bridge.counters().le_connections_refused, 1);
+    assert_eq!(chip(bridge.command(&bad, 0)), bad);
+    assert_eq!(
+        events(bridge.chip_event(&h("0f 04 12 01 0d 20"), 0)),
+        [h("0f 04 12 01 0d 20")]
+    );
+    assert_eq!(bridge.fallen(), None);
     // The model alone.
     let mut model = super::super::super::model::Model::new(ADDRESS);
     assert_eq!(model.command(&create, 0), [h("0f 04 00 01 0d 20")]);

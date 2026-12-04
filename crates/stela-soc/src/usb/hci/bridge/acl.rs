@@ -332,7 +332,8 @@ impl Acl {
         let [NUMBER_OF_COMPLETED_PACKETS, length, count, ref pairs @ ..] = *event else {
             return (None, Vec::new());
         };
-        if usize::from(length) != 1 + 4 * usize::from(count) || pairs.len() != 4 * usize::from(count)
+        if usize::from(length) != 1 + 4 * usize::from(count)
+            || pairs.len() != 4 * usize::from(count)
         {
             return (None, Vec::new());
         }

@@ -11,7 +11,10 @@
 //! says so once. A host controller is not lent to the guest unless the boot
 //! asks for it (`--bluetooth-lend`): it then sits behind the same module,
 //! which falls back to the model when the controller fails or stalls, and
-//! [`lend_line`] names it instead.
+//! [`lend_line`] names it instead. A lent controller connects and pairs:
+//! the log names the address the guest starts with
+//! ([`lend_address_line`]), each pairing step after [`PAIRING_PREFIX`],
+//! and its connections' counts ([`connections_line`]).
 use alloc::{format, string::String};
 
 /// The line for a boot that logs the guest's Bluetooth packets
@@ -103,11 +106,44 @@ pub fn le_reports_line(forwarded: u64, dropped: u64) -> String {
     format!("BLUETOOTH LEND le reports forwarded={forwarded} dropped={dropped}\n")
 }
 
-/// The line for the guest's LE connections refused so far.
-pub fn le_connection_refused_line(refused: u64) -> String {
+/// The line for the address the guest's lent controller starts with:
+/// the host controller's own, masked as the capture masks one, when its
+/// driver read it; otherwise the board's model address until bluetoothd
+/// reads the controller's. Pairings are bound to the address, so a tester
+/// can see it stays the same from boot to boot.
+pub fn lend_address_line(masked: Option<&str>) -> String {
+    match masked {
+        Some(address) => format!(
+            "BLUETOOTH LEND the guest's address is the controller's own, {address}; it stays \
+             after a fallback, so pairings keep their address\n"
+        ),
+        None => String::from(
+            "BLUETOOTH LEND the controller's driver gave no address: the guest has the \
+             controller's once bluetoothd reads it, the model's before\n",
+        ),
+    }
+}
+
+/// What starts each line of a lent controller's pairing log
+/// (`stela_soc::usb::hci::bridge::notes`), each a `pair:` line.
+pub const PAIRING_PREFIX: &str = "BLUETOOTH LEND ";
+
+/// The line for a lent controller's connections and their data so far:
+/// open now, opened, closed, ended by a fallback, then ACL fragments to the
+/// controller and the guest's packets they carried, the controller's
+/// packets the guest got, and those dropped either way.
+pub fn connections_line(
+    open: usize,
+    opened: u64,
+    closed: u64,
+    ended: u64,
+    acl: [u64; 5],
+) -> String {
+    let [to_chip, packets_out, to_guest, dropped_in, dropped_out] = acl;
     format!(
-        "BLUETOOTH LEND le connection refused ({refused} so far): the lent controller scans \
-         but connects to nothing yet\n"
+        "BLUETOOTH LEND connections open={open} opened={opened} closed={closed} \
+         ended_by_fallback={ended} acl to_chip={to_chip} (packets={packets_out}) \
+         to_guest={to_guest} dropped_in={dropped_in} dropped_out={dropped_out}\n"
     )
 }
 
@@ -229,11 +265,29 @@ mod tests {
             le_reports_line(12, 1),
             "BLUETOOTH LEND le reports forwarded=12 dropped=1\n"
         );
-        let refused = le_connection_refused_line(2);
-        assert!(refused.starts_with("BLUETOOTH LEND le connection refused (2 so far)"));
-        for line in [refused, le_scan_off_line(1)] {
+        assert!(le_scan_off_line(1).ends_with('\n'));
+    }
+
+    /// The address line names the controller's address masked, or says
+    /// the guest has it once bluetoothd reads it.
+    #[test]
+    fn the_address_line_says_whose_address_the_guest_has() {
+        let line = lend_address_line(Some("a5:a4:a3:..:..:a1"));
+        assert!(line.contains("the controller's own, a5:a4:a3:..:..:a1"));
+        assert!(lend_address_line(None).contains("once bluetoothd reads it"));
+        for line in [line, lend_address_line(None)] {
+            assert!(line.starts_with("BLUETOOTH LEND "));
             assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
         }
+    }
+
+    #[test]
+    fn the_connections_line_counts_connections_and_data() {
+        assert_eq!(
+            connections_line(1, 2, 1, 0, [10, 4, 7, 0, 0]),
+            "BLUETOOTH LEND connections open=1 opened=2 closed=1 ended_by_fallback=0 acl \
+             to_chip=10 (packets=4) to_guest=7 dropped_in=0 dropped_out=0\n"
+        );
     }
 
     /// Scans are logged one by one at first, then sparsely.
