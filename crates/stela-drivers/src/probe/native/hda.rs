@@ -58,6 +58,9 @@ pub struct Host {
     pub codecs: Vec<Codec>,
     pub codec_failures: Vec<CodecFailure>,
     pub discovery_error: Option<audio::Error>,
+    /// The identity controls (TCSEL, snoop) that read back other than
+    /// written, which Linux's `azx_init_pci` goes on past as this does.
+    pub control_readbacks: hda::pci::ControlReadbacks,
 }
 /// What an output pin is to its codec, as Linux's parser assigns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,6 +390,7 @@ pub(in crate::probe) unsafe fn attach(
         codecs: discovery.codecs,
         codec_failures: discovery.codec_failures,
         discovery_error: discovery.discovery_error,
+        control_readbacks: discovery.control_readbacks,
     })
 }
 

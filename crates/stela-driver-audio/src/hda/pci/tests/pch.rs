@@ -311,11 +311,11 @@ fn snoop_without_pcie_still_refuses_bodies_over_it() {
 
 #[test]
 fn snoop_failure_stops_at_the_failed_control() {
-    for variant in 0..3 {
+    // A word that keeps No Snoop is kept, not refused (below).
+    for variant in [0, 2] {
         let (mut function, timer, bar) = pch_fixture(0x9ca0, 2, 9);
         match variant {
             0 => function.config().set16(SCH_HDA_DEVC, u16::MAX),
-            1 => function.config().reject_snoop = true,
             _ => function.config().failed_snoop_read = true,
         }
         assert_eq!(
@@ -323,7 +323,6 @@ fn snoop_failure_stops_at_the_failed_control() {
             match variant {
                 0 => Rejection::read(Site::ControlUnreadable, SCH_HDA_DEVC, u16::MAX),
                 // DEVC 0x7a55 with No Snoop clear is 0x7255.
-                1 => Rejection::wrote(Site::ControlNotAccepted, SCH_HDA_DEVC, 0x7255u16, 0x7a55),
                 _ => Rejection::wrote(Site::ControlNotAccepted, SCH_HDA_DEVC, 0x7255u16, u16::MAX),
             }
         );
@@ -388,4 +387,29 @@ fn dsp_and_unknown_profiles_rejected() {
             Err(AttachError::UnsupportedController)
         );
     }
+}
+
+/// Linux reads the SCH snoop word back only to print it: a DEVC that keeps
+/// No Snoop is kept for the log and the function prepared.
+#[test]
+fn snoop_word_that_keeps_no_snoop_is_kept_as_linux_does() {
+    let (mut function, timer, bar) = pch_fixture(0x9ca0, 2, 9);
+    function.config().reject_snoop = true;
+    let prepared = prepare_model(&mut function, &timer, bar).unwrap();
+    assert_eq!(
+        prepared
+            .control_readbacks()
+            .iter()
+            .copied()
+            .collect::<alloc::vec::Vec<_>>(),
+        [ControlReadback {
+            offset: SCH_HDA_DEVC,
+            wrote: 0x7255,
+            read: 0x7a55,
+        }]
+    );
+    assert_ne!(
+        function.config().get16(regs::COMMAND) & regs::COMMAND_MASTER,
+        0
+    );
 }

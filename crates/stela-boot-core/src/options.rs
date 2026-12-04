@@ -507,12 +507,13 @@ pub const TIER2_CHECK: &str = "--tier2-check";
 pub const PACK_PRELOAD: &str = "--pack-preload";
 
 /// Shows the guest's pointer where the host's is, at the display's rate
-/// (`--host-cursor on|off`, off unless given): a mouse's motion is
+/// (`--host-cursor on|off`, on unless off is given): a mouse's motion is
 /// accelerated on the host into the guest's absolute pointer, and the
 /// display moves the pointer's layer at each vblank, whatever macOS's own
-/// frame rate (`stela_soc::dcp::host_cursor`). Not with `--trackpad`,
-/// whose touch frames move the guest's pointer itself. A hand-written
-/// opt-in setup never writes, so the options revision stays 13.
+/// frame rate (`stela_soc::dcp::host_cursor`). With `--trackpad`, one
+/// finger alone on the touchpad moves the host's pointer the same way, and
+/// two or more reach the guest's trackpad. A hand-written opt-in setup
+/// never writes, so the options revision stays 13.
 pub const HOST_CURSOR: &str = "--host-cursor";
 
 /// Cables an emulated Magic Trackpad 2 fed by the host's precision

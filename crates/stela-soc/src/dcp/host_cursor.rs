@@ -37,6 +37,18 @@
 //!   share, once one alone is left (motion along a straight line leaves
 //!   several, which later placements narrow).
 //!
+//! With `--trackpad`, the touchpad's frames go to the guest's trackpad,
+//! which moves its pointer by one finger's travel itself, with macOS's
+//! acceleration the host cannot follow. So one confident finger alone on
+//! the pad moves the host's pointer instead, along the mouse's curve, and
+//! the guest's trackpad sees that finger still (each contact less the
+//! travel the host took): a tap still clicks, at the host's position. Two
+//! or more fingers (scrolling, gestures, a right click) reach the guest's
+//! trackpad as they move. A press that starts under one finger goes with
+//! the tablet, as a mouse's does, so a click or drag lands at the host's
+//! position; one that starts under more stays on the trackpad until
+//! released ([`Pointer::convert`]).
+//!
 //! Positions are in the scanout's pixels; the guest's tablet covers the
 //! screen, so a position is given as the tablet value whose pixel it is
 //! whichever of the two usual scalings (by the logical maximum, or by one
@@ -44,7 +56,10 @@
 use super::super::scanout::{Layer, Rect};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use stela_drivers::input::{Input, POINTER_MAX};
+use stela_drivers::input::{
+    Input, POINTER_MAX,
+    multitouch::{Finger, Frame},
+};
 
 /// The positions given the guest that a placement is matched against: at a
 /// mouse's 1000 reports a second, half a second of motion.
@@ -64,6 +79,10 @@ const NEAR: i32 = 2;
 const FRACTION: u32 = 8;
 /// The pointer buttons the tablet interface carries: left, right, middle.
 const TABLET_BUTTONS: u8 = 0b111;
+/// A touchpad finger's travel, in micrometres, taken as one mouse count:
+/// 800 counts an inch, a usual mouse's resolution, so one finger's travel
+/// follows the mouse's curve ([`Pointer::gain`]).
+const TOUCH_UM_PER_COUNT: i64 = 32;
 
 /// What the input service and the display share: whether the host cursor
 /// is on, the screen, the host's position, the positions given and the
@@ -305,6 +324,126 @@ pub struct Pointer {
     /// tablet's three (side and extra) last given the mouse.
     tablet_buttons: Option<u8>,
     side_buttons: u8,
+    /// The tablet buttons the mouse holds, and those a touchpad press
+    /// given the tablet holds; the tablet is given both.
+    mouse_tablet: u8,
+    touch_tablet: u8,
+    touch: Touch,
+}
+
+/// Where a touchpad press goes, chosen as it starts and kept until every
+/// button is released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Press {
+    Tablet,
+    Trackpad,
+}
+
+/// The `--trackpad` frames' side of [`Pointer`].
+#[derive(Debug, Default)]
+struct Touch {
+    /// The one confident finger moving the host's pointer: its contact
+    /// and where it was in the last frame, in micrometres.
+    steering: Option<(u8, u32, u32)>,
+    /// When the last frame that moved the pointer was scanned, in the
+    /// pad's microseconds; zero before one.
+    last_us: u64,
+    /// Each contact's travel the host took, `(id, dx, dy)` in
+    /// micrometres: the guest's trackpad sees the contact that much short.
+    taken: Vec<(u8, i64, i64)>,
+    press: Option<Press>,
+}
+
+impl Touch {
+    /// Take `frame`: the host pointer's travel in 1/256 pixels at the
+    /// mouse's curve, if one finger alone moved; the frame the guest's
+    /// trackpad is given; and whether the frame's press goes with the
+    /// tablet.
+    fn take(&mut self, frame: &Frame) -> (Option<(i32, i32)>, Frame, bool) {
+        let fingers = frame.fingers();
+        // A contact that left the pad takes its travel with it.
+        self.taken
+            .retain(|(id, ..)| fingers.iter().any(|finger| finger.id == *id));
+        let mut confident = fingers
+            .iter()
+            .filter(|finger| finger.tip && finger.confident);
+        let one = match (confident.next(), confident.next()) {
+            (Some(finger), None) => Some(*finger),
+            _ => None,
+        };
+        let mut travel = None;
+        if let (Some(finger), Some((id, x, y))) = (one, self.steering)
+            && finger.id == id
+        {
+            let dx = i64::from(finger.x_um) - i64::from(x);
+            let dy = i64::from(finger.y_um) - i64::from(y);
+            if dx != 0 || dy != 0 {
+                match self.taken.iter_mut().find(|(taken, ..)| *taken == id) {
+                    Some((_, x, y)) => (*x, *y) = (*x + dx, *y + dy),
+                    None => self.taken.push((id, dx, dy)),
+                }
+                let gain = i64::from(self.gain(dx, dy, frame.time_us));
+                let scale = |by: i64| {
+                    (by * gain / TOUCH_UM_PER_COUNT).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                        as i32
+                };
+                travel = Some((scale(dx), scale(dy)));
+            }
+        }
+        self.steering = one.map(|finger| (finger.id, finger.x_um, finger.y_um));
+        let seen: Vec<Finger> = fingers
+            .iter()
+            .map(|finger| {
+                let (dx, dy) = self
+                    .taken
+                    .iter()
+                    .find(|(id, ..)| *id == finger.id)
+                    .map_or((0, 0), |&(_, x, y)| (x, y));
+                let at =
+                    |at: u32, by: i64| (i64::from(at) - by).clamp(0, i64::from(u32::MAX)) as u32;
+                Finger {
+                    x_um: at(finger.x_um, dx),
+                    y_um: at(finger.y_um, dy),
+                    ..*finger
+                }
+            })
+            .collect();
+        if frame.buttons == 0 {
+            self.press = None;
+        } else if self.press.is_none() {
+            self.press = Some(if one.is_some() {
+                Press::Tablet
+            } else {
+                Press::Trackpad
+            });
+        }
+        let tablet = self.press == Some(Press::Tablet);
+        let buttons = if tablet { 0 } else { frame.buttons };
+        (travel, Frame::new(frame.time_us, buttons, &seen), tablet)
+    }
+
+    /// The mouse curve's gain ([`Pointer::gain`]) for `dx`, `dy`
+    /// micrometres of travel in a frame scanned at `time_us`.
+    fn gain(&mut self, dx: i64, dy: i64, time_us: u64) -> i32 {
+        let (a, b) = (dx.unsigned_abs(), dy.unsigned_abs());
+        let um = a.max(b) + a.min(b) / 2;
+        let elapsed = match self.last_us {
+            0 => 50_000,
+            last => time_us.saturating_sub(last).clamp(1_000, 50_000),
+        };
+        self.last_us = time_us.max(1);
+        // Counts a millisecond, in 1/256.
+        let speed =
+            u128::from(um) * 256 * 1000 / (TOUCH_UM_PER_COUNT as u128 * u128::from(elapsed));
+        curve(speed.min(1 << 20) as i32)
+    }
+}
+
+/// The gain, in 1/256 pixels a count, at `speed` counts a millisecond in
+/// 1/256: one pixel a count up to one count a millisecond, then half a
+/// pixel more for each count a millisecond faster, up to four.
+fn curve(speed: i32) -> i32 {
+    ((1 << FRACTION) + (speed - 256).max(0) / 2).min(4 << FRACTION)
 }
 
 impl Pointer {
@@ -313,7 +452,9 @@ impl Pointer {
     /// motion moves the host's position, given as one absolute move per run
     /// of motion; a host tablet's move sets it; a mouse's first three
     /// buttons go with the tablet, so a click is seen at the tablet's
-    /// position, and its side buttons stay on the mouse.
+    /// position, and its side buttons stay on the mouse. A touch frame's
+    /// one finger moves it too ([`Touch::take`]), the frame going on to
+    /// the guest's trackpad with that finger still.
     pub fn convert(&mut self, shared: &Shared, inputs: &mut Vec<Input>, now: u64, tsc_hz: u64) {
         if !shared.on() {
             return;
@@ -324,7 +465,10 @@ impl Pointer {
         if !inputs.iter().any(|input| {
             matches!(
                 input,
-                Input::Motion { .. } | Input::Move { .. } | Input::MouseButtons(_)
+                Input::Motion { .. }
+                    | Input::Move { .. }
+                    | Input::MouseButtons(_)
+                    | Input::Touch(_)
             )
         }) {
             return;
@@ -356,15 +500,28 @@ impl Pointer {
                 }
                 Input::MouseButtons(held) => {
                     give(&mut moved, &mut converted);
-                    let tablet_held = held & TABLET_BUTTONS;
-                    if self.tablet_buttons.replace(tablet_held) != Some(tablet_held) {
-                        converted.push(Input::Buttons(tablet_held));
-                    }
+                    self.mouse_tablet = held & TABLET_BUTTONS;
+                    self.give_buttons(&mut converted);
                     let side = held & !TABLET_BUTTONS;
                     if side != self.side_buttons {
                         self.side_buttons = side;
                         converted.push(Input::MouseButtons(side));
                     }
+                }
+                Input::Touch(frame) => {
+                    let (travel, seen, tablet) = self.touch.take(&frame);
+                    if let Some((dx, dy)) = travel {
+                        moved = Some(shared.advance(dx, dy, 1, width, height));
+                    }
+                    // The position first, so a press lands where it is.
+                    give(&mut moved, &mut converted);
+                    self.touch_tablet = if tablet {
+                        frame.buttons & TABLET_BUTTONS
+                    } else {
+                        0
+                    };
+                    self.give_buttons(&mut converted);
+                    converted.push(Input::Touch(seen));
                 }
                 other => {
                     give(&mut moved, &mut converted);
@@ -374,6 +531,16 @@ impl Pointer {
         }
         give(&mut moved, &mut converted);
         *inputs = converted;
+    }
+
+    /// Give the tablet the buttons the mouse and a touchpad press hold,
+    /// when they changed.
+    fn give_buttons(&mut self, converted: &mut Vec<Input>) {
+        let held = self.mouse_tablet | self.touch_tablet;
+        // None held is what the tablet starts with: nothing to give.
+        if self.tablet_buttons.replace(held).unwrap_or(0) != held {
+            converted.push(Input::Buttons(held));
+        }
     }
 
     /// The gain of the motion in `inputs`, in 1/256 pixels a count, from
@@ -405,8 +572,7 @@ impl Pointer {
         self.last_motion = now.max(1);
         // Counts a millisecond, in 1/256.
         let speed = u128::from(counts) * 256 * u128::from(tsc_hz) / (1000 * u128::from(elapsed));
-        let speed = speed.min(1 << 20) as i32;
-        ((1 << FRACTION) + (speed - 256).max(0) / 2).min(4 << FRACTION)
+        curve(speed.min(1 << 20) as i32)
     }
 }
 

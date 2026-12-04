@@ -281,6 +281,8 @@ pub(super) struct Discovery {
     pub codecs: Vec<Codec>,
     pub codec_failures: Vec<hda::CodecFailure>,
     pub discovery_error: Option<audio::Error>,
+    /// The identity controls that read back other than written.
+    pub control_readbacks: hda::pci::ControlReadbacks,
 }
 impl<R: NativeRegisters, T: audio::Timer + Clone> Native<R, T> {
     pub fn new(inputs: Inputs<R, T>) -> Result<Self, Failure<R, T>> {
@@ -473,10 +475,18 @@ impl<R: NativeRegisters, T: audio::Timer + Clone> Native<R, T> {
                 }
                 codecs.push(Codec { graph, setup });
             }
+            let control_readbacks = self
+                .owner
+                .resources()
+                .pci
+                .as_ref()
+                .map(|pci| pci.borrow().control_readbacks())
+                .unwrap_or_default();
             Ok(Discovery {
                 codecs,
                 codec_failures,
                 discovery_error,
+                control_readbacks,
             })
         })();
         match result {

@@ -10,7 +10,8 @@
 //! latency is late by one slice at most. A pointer report is a mouse's or
 //! a touchpad's motion, or, with `--trackpad`, a touch frame whose one
 //! finger moved: the guest's trackpad moves its pointer by one finger's
-//! travel.
+//! travel. With the host cursor on, that travel is the host's instead,
+//! given as an absolute move, which is then the report.
 //!
 //! With `--host-cursor on` the report has a `HOST CURSOR` line too: the
 //! host's pointer against the guest's ([`host_cursor`]). A moved present

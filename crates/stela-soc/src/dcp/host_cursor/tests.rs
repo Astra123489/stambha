@@ -2,6 +2,7 @@ use super::*;
 use crate::scanout::{PixelFormat, Surface};
 use alloc::boxed::Box;
 use alloc::vec;
+use stela_drivers::input::multitouch::{Finger, Frame};
 
 const SCREEN: (u32, u32) = (2560, 1600);
 const TSC_HZ: u64 = 1_000_000_000;
@@ -157,6 +158,325 @@ fn fast_motion_gains_up_to_four_pixels_a_count() {
     let mut fastest = vec![Input::Motion { dx: 100, dy: 0 }];
     pointer.convert(shared, &mut fastest, TSC_HZ + 4 * TSC_HZ / 1000, TSC_HZ);
     assert_eq!(shared.position(), (1712, 800));
+}
+
+fn finger(id: u8, x_um: u32, y_um: u32) -> Finger {
+    Finger {
+        id,
+        x_um,
+        y_um,
+        tip: true,
+        confident: true,
+    }
+}
+
+fn frame(time_us: u64, buttons: u8, fingers: &[Finger]) -> Input {
+    Input::Touch(Frame::new(time_us, buttons, fingers))
+}
+
+/// Convert one touch frame scanned at `time_us`.
+fn touch(
+    pointer: &mut Pointer,
+    shared: &Shared,
+    time_us: u64,
+    buttons: u8,
+    fingers: &[Finger],
+) -> Vec<Input> {
+    let mut inputs = vec![frame(time_us, buttons, fingers)];
+    pointer.convert(shared, &mut inputs, time_us * 1000 + 1, TSC_HZ);
+    inputs
+}
+
+#[test]
+fn one_finger_moves_the_host_pointer_and_the_guest_trackpad_sees_it_still() {
+    let shared = shared();
+    let mut pointer = Pointer::default();
+    // Landing moves nothing.
+    assert_eq!(
+        touch(
+            &mut pointer,
+            shared,
+            1_000_000,
+            0,
+            &[finger(3, 50_000, 40_000)]
+        ),
+        [frame(1_000_000, 0, &[finger(3, 50_000, 40_000)])]
+    );
+    assert_eq!(shared.given(), 0);
+    // 320 um right and 160 um up over 50 ms: ten and five counts, slow,
+    // a pixel a count; the guest's trackpad sees the finger where it landed.
+    assert_eq!(
+        touch(
+            &mut pointer,
+            shared,
+            1_050_000,
+            0,
+            &[finger(3, 50_320, 39_840)]
+        ),
+        [
+            Input::Move {
+                x: tablet(1290, 2560),
+                y: tablet(795, 1600)
+            },
+            frame(1_050_000, 0, &[finger(3, 50_000, 40_000)]),
+        ]
+    );
+    assert_eq!(shared.position(), (1290, 795));
+    // A frame with the finger where it was gives no move.
+    assert_eq!(
+        touch(
+            &mut pointer,
+            shared,
+            1_060_000,
+            0,
+            &[finger(3, 50_320, 39_840)]
+        ),
+        [frame(1_060_000, 0, &[finger(3, 50_000, 40_000)])]
+    );
+}
+
+#[test]
+fn a_fast_finger_follows_the_mouse_curve() {
+    let shared = shared();
+    let mut pointer = Pointer::default();
+    touch(
+        &mut pointer,
+        shared,
+        1_000_000,
+        0,
+        &[finger(1, 10_000, 50_000)],
+    );
+    touch(
+        &mut pointer,
+        shared,
+        1_050_000,
+        0,
+        &[finger(1, 10_032, 50_000)],
+    );
+    assert_eq!(shared.position(), (1281, 800));
+    // 1600 um in 10 ms: five counts a millisecond, three pixels a count.
+    touch(
+        &mut pointer,
+        shared,
+        1_060_000,
+        0,
+        &[finger(1, 11_632, 50_000)],
+    );
+    assert_eq!(shared.position(), (1431, 800));
+}
+
+#[test]
+fn two_fingers_reach_the_guest_trackpad_as_they_move_less_the_travel_taken() {
+    let shared = shared();
+    let mut pointer = Pointer::default();
+    touch(
+        &mut pointer,
+        shared,
+        1_000_000,
+        0,
+        &[finger(1, 50_000, 40_000)],
+    );
+    touch(
+        &mut pointer,
+        shared,
+        1_050_000,
+        0,
+        &[finger(1, 51_000, 40_000)],
+    );
+    let given = shared.given();
+    let position = shared.position();
+    // A second finger lands: no move, and the first keeps the place the
+    // guest saw it at, then scrolls on from there.
+    assert_eq!(
+        touch(
+            &mut pointer,
+            shared,
+            1_060_000,
+            0,
+            &[finger(1, 51_000, 40_000), finger(2, 70_000, 40_000)]
+        ),
+        [frame(
+            1_060_000,
+            0,
+            &[finger(1, 50_000, 40_000), finger(2, 70_000, 40_000)]
+        )]
+    );
+    assert_eq!(
+        touch(
+            &mut pointer,
+            shared,
+            1_070_000,
+            0,
+            &[finger(1, 51_000, 42_000), finger(2, 70_000, 42_000)]
+        ),
+        [frame(
+            1_070_000,
+            0,
+            &[finger(1, 50_000, 42_000), finger(2, 70_000, 42_000)]
+        )]
+    );
+    assert_eq!((shared.given(), shared.position()), (given, position));
+    // Lifted, the first finger's travel goes with it: it lands anew where
+    // it touches.
+    touch(&mut pointer, shared, 1_080_000, 0, &[]);
+    assert_eq!(
+        touch(
+            &mut pointer,
+            shared,
+            1_090_000,
+            0,
+            &[finger(1, 51_000, 42_000)]
+        ),
+        [frame(1_090_000, 0, &[finger(1, 51_000, 42_000)])]
+    );
+}
+
+#[test]
+fn a_palm_beside_one_finger_does_not_stop_it_and_moves_nothing_alone() {
+    let shared = shared();
+    let mut pointer = Pointer::default();
+    let palm = |x_um| Finger {
+        confident: false,
+        ..finger(9, x_um, 90_000)
+    };
+    touch(&mut pointer, shared, 1_000_000, 0, &[palm(10_000)]);
+    touch(&mut pointer, shared, 1_050_000, 0, &[palm(20_000)]);
+    assert_eq!(shared.given(), 0);
+    touch(
+        &mut pointer,
+        shared,
+        1_060_000,
+        0,
+        &[palm(20_000), finger(1, 50_000, 40_000)],
+    );
+    touch(
+        &mut pointer,
+        shared,
+        1_110_000,
+        0,
+        &[palm(20_000), finger(1, 50_320, 40_000)],
+    );
+    assert_eq!(shared.position(), (1290, 800));
+}
+
+#[test]
+fn a_press_under_one_finger_goes_with_the_tablet_until_released() {
+    let shared = shared();
+    let mut pointer = Pointer::default();
+    touch(
+        &mut pointer,
+        shared,
+        1_000_000,
+        0,
+        &[finger(1, 50_000, 40_000)],
+    );
+    // Pressed and dragged: the tablet holds the button, the trackpad none.
+    assert_eq!(
+        touch(
+            &mut pointer,
+            shared,
+            1_010_000,
+            1,
+            &[finger(1, 50_000, 40_000)]
+        ),
+        [
+            Input::Buttons(1),
+            frame(1_010_000, 0, &[finger(1, 50_000, 40_000)])
+        ]
+    );
+    assert_eq!(
+        touch(
+            &mut pointer,
+            shared,
+            1_060_000,
+            1,
+            &[finger(1, 50_320, 40_000)]
+        ),
+        [
+            Input::Move {
+                x: tablet(1290, 2560),
+                y: tablet(800, 1600)
+            },
+            frame(1_060_000, 0, &[finger(1, 50_000, 40_000)])
+        ]
+    );
+    // A second finger joining the drag keeps the press on the tablet.
+    assert_eq!(
+        touch(
+            &mut pointer,
+            shared,
+            1_070_000,
+            1,
+            &[finger(1, 50_320, 40_000), finger(2, 70_000, 40_000)]
+        ),
+        [frame(
+            1_070_000,
+            0,
+            &[finger(1, 50_000, 40_000), finger(2, 70_000, 40_000)]
+        )]
+    );
+    assert_eq!(
+        touch(
+            &mut pointer,
+            shared,
+            1_080_000,
+            0,
+            &[finger(1, 50_320, 40_000)]
+        ),
+        [
+            Input::Buttons(0),
+            frame(1_080_000, 0, &[finger(1, 50_000, 40_000)])
+        ]
+    );
+}
+
+#[test]
+fn a_press_under_two_fingers_stays_on_the_trackpad() {
+    let shared = shared();
+    let mut pointer = Pointer::default();
+    let two = [finger(1, 50_000, 40_000), finger(2, 70_000, 40_000)];
+    assert_eq!(
+        touch(&mut pointer, shared, 1_000_000, 1, &two),
+        [frame(1_000_000, 1, &two)]
+    );
+    // One finger lifts while the press holds: still the trackpad's.
+    assert_eq!(
+        touch(&mut pointer, shared, 1_010_000, 1, &two[..1]),
+        [frame(1_010_000, 1, &two[..1])]
+    );
+    assert_eq!(
+        touch(&mut pointer, shared, 1_020_000, 0, &two[..1]),
+        [frame(1_020_000, 0, &two[..1])]
+    );
+}
+
+#[test]
+fn a_mouse_and_a_touchpad_press_share_the_tablet_buttons() {
+    let shared = shared();
+    let mut pointer = Pointer::default();
+    let mut inputs = vec![Input::MouseButtons(0b010)];
+    pointer.convert(shared, &mut inputs, 1, TSC_HZ);
+    assert_eq!(inputs, [Input::Buttons(0b010)]);
+    touch(
+        &mut pointer,
+        shared,
+        1_000_000,
+        0,
+        &[finger(1, 50_000, 40_000)],
+    );
+    assert_eq!(
+        touch(
+            &mut pointer,
+            shared,
+            1_010_000,
+            1,
+            &[finger(1, 50_000, 40_000)]
+        )[0],
+        Input::Buttons(0b011)
+    );
+    let mut inputs = vec![Input::MouseButtons(0)];
+    pointer.convert(shared, &mut inputs, 2_000_000_000, TSC_HZ);
+    assert_eq!(inputs, [Input::Buttons(0b001)]);
 }
 
 /// Give the guest each position, as the input service does.

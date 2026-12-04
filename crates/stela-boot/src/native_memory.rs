@@ -62,8 +62,9 @@ static LOW_DMA_END: AtomicU64 = AtomicU64::new(0);
 /// passthrough domain.
 const LOW_DMA_PAGES: [usize; 3] = [4096, 2048, 1024];
 
-/// Larger low DMA pool requested only when the PCI census sees an MT7925
-/// (`14c3:7925` / `14c3:0717`) or an MT7922 (`14c3:7922` / `14c3:0616`):
+/// Larger low DMA pool requested only when the PCI census sees a MediaTek
+/// chip the driver takes (`crate::storage::mt792x_present`), an MT7921 or
+/// MT7922 as an MT7925:
 /// an MT7925 installs 256 WM TX, 128 FWDL TX, 512 event RX and 1536 data RX
 /// buffers as individual 4 KiB page-aligned allocations (~20 MiB in the heap
 /// before in-flight TX buffers and bring-up retries, exceeding 16 MiB), and

@@ -107,7 +107,13 @@ impl Control {
         };
         usize::from(offset)..usize::from(offset + bytes)
     }
-    fn apply(self, config: &mut impl ConfigSpace) -> Result<(), AttachError> {
+    /// Linux `azx_init_pci` writes each control and goes on whatever it
+    /// reads back: `update_pci_byte` never reads it again, and the SCH snoop
+    /// word's read-back is only printed. A control that keeps another value
+    /// (an AMD 1022:15e3 reads its ATI snoop byte at 0x42 as 0 after the
+    /// write) is returned for the log, not refused. A word that reads all
+    /// ones after the write is a function that went away, and is refused.
+    fn apply(self, config: &mut impl ConfigSpace) -> Result<Option<ControlReadback>, AttachError> {
         match self {
             Self::Byte {
                 offset,
@@ -122,12 +128,11 @@ impl Control {
                 config.write8(offset, next)?;
                 let observed = config.read8(offset)?;
                 if observed != next {
-                    return Err(Rejection::wrote(
-                        Site::ControlNotAccepted,
+                    return Ok(Some(ControlReadback {
                         offset,
-                        next,
-                        observed,
-                    ));
+                        wrote: next.into(),
+                        read: observed.into(),
+                    }));
                 }
             }
             Self::Word {
@@ -141,11 +146,11 @@ impl Control {
                 }
                 let next = previous & !mask | value;
                 if next == previous {
-                    return Ok(());
+                    return Ok(None);
                 }
                 config.write16(offset, next)?;
                 let observed = config.read16(offset)?;
-                if observed == u16::MAX || observed != next {
+                if observed == u16::MAX {
                     return Err(Rejection::wrote(
                         Site::ControlNotAccepted,
                         offset,
@@ -153,9 +158,63 @@ impl Control {
                         observed,
                     ));
                 }
+                if observed != next {
+                    return Ok(Some(ControlReadback {
+                        offset,
+                        wrote: next.into(),
+                        read: observed.into(),
+                    }));
+                }
             }
         }
-        Ok(())
+        Ok(None)
+    }
+}
+
+/// An identity control (TCSEL, a snoop byte or word, NVIDIA coherence) that
+/// read back other than written, kept as Linux keeps it ([`Control::apply`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ControlReadback {
+    pub offset: u16,
+    pub wrote: u32,
+    pub read: u32,
+}
+
+impl core::fmt::Debug for ControlReadback {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "control at {:#04x} wrote {:#x} read {:#x}",
+            self.offset, self.wrote, self.read
+        )
+    }
+}
+
+/// The controls of one preparation that read back other than written: at
+/// most three, NVIDIA's count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ControlReadbacks([Option<ControlReadback>; 3]);
+
+impl ControlReadbacks {
+    fn push(&mut self, readback: ControlReadback) {
+        if let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(readback);
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ControlReadback> {
+        self.0.iter().flatten()
+    }
+
+    /// Apply `controls` in order, keeping what each read back.
+    fn apply(controls: &[Control], config: &mut impl ConfigSpace) -> Result<Self, AttachError> {
+        let mut readbacks = Self::default();
+        for control in controls {
+            if let Some(readback) = control.apply(config)? {
+                readbacks.push(readback);
+            }
+        }
+        Ok(readbacks)
     }
 }
 impl Setup {
@@ -264,7 +323,8 @@ pub enum Site {
     ClockGateUnreadable,
     /// An identity snoop/TCSEL control read all ones before its write.
     ControlUnreadable,
-    /// An identity snoop/TCSEL control read back other than written.
+    /// An identity snoop word read all ones after its write: the function
+    /// went away. Other read-backs are kept ([`ControlReadback`]).
     ControlNotAccepted,
     /// MSI or MSI-X Message Control read all ones.
     InterruptUnreadable,
@@ -484,6 +544,7 @@ pub struct Prepared {
     address: Address,
     base: u64,
     bytes: u64,
+    readbacks: ControlReadbacks,
 }
 
 impl Identity {
@@ -516,6 +577,11 @@ impl Prepared {
 
     pub fn bar_range(&self) -> core::ops::Range<u64> {
         self.base..self.base + self.bytes
+    }
+
+    /// The identity controls that read back other than written.
+    pub fn control_readbacks(&self) -> ControlReadbacks {
+        self.readbacks
     }
 
     /// # Safety
@@ -1040,9 +1106,7 @@ unsafe fn prepare_inner<C: ConfigSpace>(
         }
         // The exact identity selects ICH TCSEL, PCH TCSEL+word snoop, or
         // ATI/AMD byte snoop. These fields and access widths are not interchangeable.
-        for control in controls {
-            control.apply(config)?;
-        }
+        let readbacks = ControlReadbacks::apply(controls, config)?;
         for (offset, enable) in [(caps.msi, 1), (caps.msix, 1 << 15)] {
             if let Some(offset) = offset {
                 let previous = config.read16(offset + 2)?;
@@ -1092,6 +1156,7 @@ unsafe fn prepare_inner<C: ConfigSpace>(
             address,
             base,
             bytes,
+            readbacks,
         })
     })();
     // Failure may follow a real config or minimum-delay effect. Preserve its
