@@ -285,6 +285,8 @@ void objc_setAssociatedObject(id object, const void *key, id value, uintptr_t po
 id objc_getAssociatedObject(id object, const void *key);
 
 #define DISPATCH_TIME_NOW (0ull)
+#define NSEC_PER_SEC 1000000000ull
+void dispatch_after(uint64_t when, dispatch_queue_t queue, void (^block)(void));
 #define DISPATCH_TIME_FOREVER (~0ull)
 typedef struct dispatch_queue_attr_s *dispatch_queue_attr_t;
 typedef struct dispatch_semaphore_s *dispatch_semaphore_t;

@@ -103,6 +103,11 @@ static void report_open(io_service_t accelerator, NSString *step)
 	os_unfair_lock _lock;
 	/* Committed command buffers, by serial. */
 	NSMutableArray *_inFlight;
+	/* The serial the watchdog last found at the head of `_inFlight`, and
+	 * whether it is running: a buffer that stays there is one the service
+	 * never reached, and everything behind it waits. */
+	uint64_t _watchOldest;
+	BOOL _watching;
 	/* What refused command buffers signal, as [event, value]: the service
 	 * still applies it, in order, and each completion publishes it. */
 	NSMutableArray *_settling;
@@ -581,6 +586,80 @@ static void completed(void *reference, int result, void *count)
 		[buffer didSchedule];
 		[self completionsReached:self->_seen];
 	});
+	[self startWatching];
+}
+
+/* `value` in decimal, appended to `out` at `at`, which it answers past. */
+static size_t put_decimal(char *out, size_t at, uint64_t value)
+{
+	char digits[24];
+	size_t count = 0;
+	do {
+		digits[count++] = (char)('0' + value % 10);
+		value /= 10;
+	} while (value);
+	while (count) {
+		out[at++] = digits[--count];
+	}
+	return at;
+}
+
+/* `text` appended to `out` at `at`, which it answers past. */
+static size_t put_text(char *out, size_t at, const char *text)
+{
+	while (*text) {
+		out[at++] = *text++;
+	}
+	return at;
+}
+
+/* A command buffer the service never reaches holds every later one of its
+ * queue behind it, and the app behind those: name it in the log, but only
+ * once it has stayed at the head for a whole look, so a buffer that is
+ * merely in flight is not reported. */
+- (void)watchInFlight
+{
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), _completions, ^{
+		[self watchInFlight];
+		os_unfair_lock_lock(&self->_lock);
+		NSUInteger count = self->_inFlight.count;
+		uint64_t oldest = 0;
+		if (count) {
+			oldest = ((StelaGPUCommandBuffer *)[self->_inFlight objectAtIndex:0])->_serial;
+		}
+		uint64_t seen = self->_seen;
+		bool lost = self->_lost;
+		bool stuck = count > 0 && oldest == self->_watchOldest;
+		self->_watchOldest = oldest;
+		os_unfair_lock_unlock(&self->_lock);
+		if (!stuck) {
+			return;
+		}
+		StelaFailure failure = {.status = 0, .fault = 0, .reason = {0}};
+		size_t at = 0;
+		at = put_text(failure.reason, at, "in_flight=");
+		at = put_decimal(failure.reason, at, (uint64_t)count);
+		at = put_text(failure.reason, at, " oldest_serial=");
+		at = put_decimal(failure.reason, at, oldest);
+		at = put_text(failure.reason, at, " service_reached=");
+		at = put_decimal(failure.reason, at, seen);
+		at = put_text(failure.reason, at, lost ? " lost, over 5s" : ", over 5s");
+		failure.reason[at] = '\0';
+		stela_report("a command buffer the service has not reached", &failure);
+	});
+}
+
+- (void)startWatching
+{
+	os_unfair_lock_lock(&_lock);
+	bool started = _watching;
+	_watching = YES;
+	os_unfair_lock_unlock(&_lock);
+	if (!started) {
+		dispatch_async(_completions, ^{
+			[self watchInFlight];
+		});
+	}
 }
 
 - (void)settle:(StelaGPUEvent *)event at:(uint64_t)value
