@@ -131,6 +131,11 @@ pub enum Log {
     },
     /// Cumulative presentation progress in the bounded log.
     PresentSummary { total: u64, last_swap: u32 },
+    /// The display's sleep (`on` false) or wake turned the scanout's
+    /// monitor off or on, `surfaces` the layers then on screen, bottom to
+    /// top; the next [`iomfb::POWER_TRACED_SWAPS`] presents are logged
+    /// ([`Self::Presented`]).
+    Power { on: bool, surfaces: Vec<Surface> },
     /// How swaps reached the scanout over a window of the counter.
     Pacing(Box<iomfb::Pacing>),
     /// A named refusal, with the call's interface row.
@@ -282,6 +287,14 @@ impl core::fmt::Display for Log {
             Log::PresentSummary { total, last_swap } => {
                 write!(f, "DCP present summary total={total} last_swap={last_swap}")
             }
+            Log::Power { on, surfaces } => write!(
+                f,
+                "DCP DISPLAY {}: the monitor turns {}; on screen surfaces={surfaces:x?}; the \
+                 next {} presents are logged",
+                if *on { "wake" } else { "sleep" },
+                if *on { "on" } else { "off" },
+                iomfb::POWER_TRACED_SWAPS,
+            ),
             Log::Pacing(pacing) => write!(f, "{pacing}"),
             Log::Refused(text) => write!(f, "DCP refused {text}"),
             Log::Published {

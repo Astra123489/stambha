@@ -1680,7 +1680,8 @@ fn pacing_reports_rate_gaps_stalls_lateness_and_queue_depth() {
             && line.contains(" burst_fps=")
             && line.contains(" overlapped=1/1 ")
             && line.ends_with(
-                " composed=gpu:0/cpu:0 gpu_frames=flipped:0/replaced:0 gpu_ms=0.00/0.00 gpu_copied_layers=0"
+                " composed=gpu:0/cpu:0 gpu_frames=flipped:0/replaced:0 gpu_ms=0.00/0.00 \
+                 gpu_copied_layers=0 gpu_overdrawn=0"
             ),
         "{line}"
     );
