@@ -230,9 +230,7 @@ impl<
         if !bars_match(config, &snapshot.bars)? {
             return Err(AttachError::InvalidBar.into());
         }
-        for control in r.identity.setup.controls() {
-            control.apply(config)?;
-        }
+        r.readbacks = super::ControlReadbacks::apply(r.identity.setup.controls(), config)?;
         // The original adapter has always used polled delivery. Keep every PCI
         // interrupt path masked before making MMIO available again.
         for (offset, enable) in [(caps.msi, 1), (caps.msix, 1 << 15)] {

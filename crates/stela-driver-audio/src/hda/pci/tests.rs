@@ -234,6 +234,7 @@ pub(in crate::hda) fn modern_prepared_model(address: Address) -> Prepared {
         address,
         base: 0xfebf_0000,
         bytes: 0x4000,
+        readbacks: Default::default(),
     }
 }
 

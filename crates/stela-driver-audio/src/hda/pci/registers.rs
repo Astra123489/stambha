@@ -27,6 +27,7 @@ pub struct PciRegisters<R, F> {
     pub(super) base: u64,
     pub(super) bytes: usize,
     pub(super) suspended: Option<super::power::Snapshot>,
+    pub(super) readbacks: super::ControlReadbacks,
 }
 
 pub(super) fn associated<C: ConfigSpace>(
@@ -77,6 +78,7 @@ impl Prepared {
             base: self.base,
             bytes: self.bytes as usize,
             suspended: None,
+            readbacks: self.readbacks,
         })
     }
 
@@ -158,10 +160,17 @@ impl Prepared {
             base: self.base,
             bytes: self.bytes as usize,
             suspended: None,
+            readbacks: self.readbacks,
         })
     }
 }
 impl<R, F> PciRegisters<R, F> {
+    /// The identity controls that read back other than written, at
+    /// preparation or the last resume.
+    pub fn control_readbacks(&self) -> super::ControlReadbacks {
+        self.readbacks
+    }
+
     /// Return only PCI association metadata and its BAR provider. This grants
     /// no engine/IRQ/root completion; the function owner is returned explicitly.
     pub fn into_parts(self) -> (Prepared, F, R) {
@@ -171,6 +180,7 @@ impl<R, F> PciRegisters<R, F> {
                 address: self.address,
                 base: self.base,
                 bytes: self.bytes as u64,
+                readbacks: self.readbacks,
             },
             self.function,
             self.inner,

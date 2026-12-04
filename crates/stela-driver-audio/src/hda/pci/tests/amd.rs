@@ -151,7 +151,9 @@ fn dsp_and_gpu_profiles_rejected() {
 
 #[test]
 fn rejected_snoop_keeps_mastering_disabled() {
-    for variant in 0..3 {
+    // A snoop byte that reads back other than written is kept, not refused
+    // (rejections.rs); an overlapping capability and an unreadable byte are.
+    for variant in [0, 2] {
         let (mut function, timer, bar) = fixture(0);
         set_identity(&mut function, AMD, 0x780d);
         match variant {
@@ -159,7 +161,6 @@ fn rejected_snoop_keeps_mastering_disabled() {
                 function.config().words[13] = 0x40;
                 function.config().words[16] = 0x0003_0001;
             }
-            1 => function.config().reject_vendor_control = true,
             _ => function.config().words[16] = 0x00ff_0000,
         }
         let result = prepare_model(&mut function, &timer, bar).unwrap_err();
@@ -176,11 +177,7 @@ fn rejected_snoop_keeps_mastering_disabled() {
         } else {
             assert_eq!(
                 result,
-                if variant == 1 {
-                    Rejection::wrote(Site::ControlNotAccepted, ATI_SNOOP_CONTROL, 2u8, 0)
-                } else {
-                    Rejection::read(Site::ControlUnreadable, ATI_SNOOP_CONTROL, 0xffu8)
-                }
+                Rejection::read(Site::ControlUnreadable, ATI_SNOOP_CONTROL, 0xffu8)
             );
             assert_eq!(
                 function.config().get16(regs::COMMAND)

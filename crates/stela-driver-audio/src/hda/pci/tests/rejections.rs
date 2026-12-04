@@ -47,16 +47,42 @@ fn unreadable_bar_names_its_offset() {
     assert!(function.config().writes.is_empty());
 }
 
+/// The ASUS TUF A16's 1022:15e3 read its ATI snoop byte at 0x42 back as 0
+/// after the write of 2. Linux's `update_pci_byte` never reads it again, so
+/// the function is prepared, decoding and mastering, and the read-back kept.
 #[test]
-fn snoop_refusal_names_the_amd_control() {
+fn amd_snoop_byte_that_reads_back_zero_is_kept_as_linux_does() {
     let (mut function, timer, bar) = amd_raven();
     function.config().reject_vendor_control = true;
+    let prepared = prepare_model(&mut function, &timer, bar).unwrap();
+    let readbacks: alloc::vec::Vec<_> = prepared.control_readbacks().iter().copied().collect();
     assert_eq!(
-        format!(
-            "{:?}",
-            prepare_model(&mut function, &timer, bar).unwrap_err()
-        ),
-        "ConfigurationRejected(ControlNotAccepted at 0x42 wrote 0x2 read 0x0)"
+        readbacks,
+        [ControlReadback {
+            offset: ATI_SNOOP_CONTROL,
+            wrote: 2,
+            read: 0,
+        }]
+    );
+    assert_eq!(
+        format!("{:?}", readbacks[0]),
+        "control at 0x42 wrote 0x2 read 0x0"
+    );
+    let command = function.config().get16(regs::COMMAND);
+    assert_eq!(
+        command & (regs::COMMAND_MEMORY | regs::COMMAND_MASTER | regs::COMMAND_INTX_DISABLE),
+        regs::COMMAND_MEMORY | regs::COMMAND_MASTER | regs::COMMAND_INTX_DISABLE
+    );
+}
+
+#[test]
+fn accepted_amd_snoop_keeps_no_readback() {
+    let (mut function, timer, bar) = amd_raven();
+    let prepared = prepare_model(&mut function, &timer, bar).unwrap();
+    assert_eq!(prepared.control_readbacks().iter().count(), 0);
+    assert_eq!(
+        function.config().get16(ATI_SNOOP_CONTROL) as u8 & ATI_SNOOP_MASK,
+        2
     );
 }
 
