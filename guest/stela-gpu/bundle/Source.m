@@ -195,6 +195,17 @@ static NSString *cache_directory(void)
 	return directory;
 }
 
+/* The source the compiler is given. Sources the OpenGL compatibility compiler
+ * generates leave out the standard library and its namespace, expecting the
+ * compiler to add them: without them `floor` and `texture2d` are undeclared,
+ * the library never builds, and Resolve reports a kernel build failure and
+ * throws out of its board manager. The include has a guard and a repeated
+ * namespace directive is legal, so a source that has its own is unaffected. */
+static NSString *with_standard_library(NSString *source)
+{
+	return [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n%@", source];
+}
+
 NSData *stela_compile_source(NSString *source, id options, NSError **error)
 {
 	static long once;
@@ -233,8 +244,17 @@ NSData *stela_compile_source(NSString *source, id options, NSError **error)
 	}
 	NSData *air = nil;
 	char *log = NULL;
+	/* The cache keys the source as the app wrote it, so adding the standard
+	 * library here does not invalidate what earlier compiles stored. */
+	NSString *body = with_standard_library(source);
 	os_unfair_lock_lock(&lock);
-	BOOL compiled = compile_once(source.UTF8String, line, triple, NULL, &air);
+	BOOL compiled = compile_once(body.UTF8String, line, triple, NULL, &air);
+	if (!compiled) {
+		/* A source that carries its own prologue in a form this one upsets
+		 * still compiles as the app wrote it: never refuse one the compiler
+		 * would have taken. */
+		compiled = compile_once(source.UTF8String, line, triple, NULL, &air);
+	}
 	/*
 	 * The log's allocation has no public disposer, so only a refused source
 	 * asks for one, and keeps it.
@@ -243,6 +263,20 @@ NSData *stela_compile_source(NSString *source, id options, NSError **error)
 		compile_once(source.UTF8String, line, triple, &log, &air);
 	}
 	os_unfair_lock_unlock(&lock);
+	/* A refused source is a failed library in the app, which a deadlock or an
+	 * exception follows: name it here, where the boot log keeps it. */
+	if (!compiled) {
+		StelaFailure failure = {.status = 0, .fault = 0, .reason = {0}};
+		const char *why = log ? log : "the compiler refused the source";
+		size_t at = 0;
+		while (why[at] && at < sizeof failure.reason - 1) {
+			char c = why[at];
+			failure.reason[at] = (c == '\n' || c == '\r') ? ' ' : c;
+			at++;
+		}
+		failure.reason[at] = '\0';
+		stela_report("a Metal source that did not compile", &failure);
+	}
 	if (compiled && path) {
 		/* Bounded: a source that never repeats must not fill the disk. */
 		NSArray *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory
