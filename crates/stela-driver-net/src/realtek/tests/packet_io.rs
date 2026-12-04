@@ -328,9 +328,6 @@ fn an_out_of_order_completion_seen_once_moves_nothing() {
 #[test]
 fn a_frame_whose_data_lands_after_its_status_is_taken_late() {
     let _clock = crate::test_clock::virtualize();
-    let nominal = crate::Clock {
-        ticks_per_microsecond: 1,
-    };
     let mut registers = vec![0u32; 64];
     let mut memory = vec![0u64; (DESCRIPTORS * (RECEIVE_BUFFER + BUFFER) + (1 << 16)) / 8];
     let linux = receive_config(46) | RX_ACCEPT;
