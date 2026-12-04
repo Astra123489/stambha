@@ -8,7 +8,7 @@ static EMPTY: HandoffProvider<'static> = HandoffProvider::new(None);
 
 fn bios(observations: Observations) -> NativeBios {
     // SAFETY: no session, so nothing is evaluated.
-    unsafe { NativeBios::new(None, None, &EMPTY, observations, false) }
+    unsafe { NativeBios::new(None, None, &EMPTY, observations) }
 }
 
 #[test]
@@ -126,7 +126,6 @@ fn prefetch_evaluates_named_methods_and_advertised_dsm_functions_once() {
     );
 
     let mut bios = NativeBios {
-        companion: None,
         namespace: true,
         cached: Some(cached),
         firmware: &EMPTY,
@@ -148,7 +147,6 @@ fn prefetch_evaluates_named_methods_and_advertised_dsm_functions_once() {
 #[test]
 fn missing_companion_with_available_namespace_returns_not_found() {
     let mut bios = NativeBios {
-        companion: None,
         namespace: true,
         cached: None,
         firmware: &EMPTY,
@@ -156,4 +154,32 @@ fn missing_companion_with_available_namespace_returns_not_found() {
     };
     assert_eq!(bios.evaluate(Request::Glai), Err(IoError::NotFound));
     assert_eq!(bios.evaluate(Request::Dsm(0)), Err(IoError::NotFound));
+}
+
+/// David's 3750H laptop stopped with "ACPICA called outside its owned
+/// native continuation" once a network was saved: its AX210 (8086:2725),
+/// outside the 51f1 bring-up, read its companion's methods on the radio's
+/// service turn. Every request is now answered from what probe read; one
+/// probe never read is absent, never evaluated late.
+#[test]
+fn every_function_answers_from_what_probe_read() {
+    let cached = prefetch(|request| match request {
+        Request::PowerTable(Variable::Wrds) => Ok(Object::Package(alloc::vec![Object::Integer(1)])),
+        Request::Dsm(0) => Ok(Object::Integer(1 << 3)),
+        Request::Dsm(3) => Ok(Object::Integer(7)),
+        _ => Err(IoError::NotFound),
+    });
+    let mut bios = NativeBios {
+        namespace: true,
+        cached: Some(cached),
+        firmware: &EMPTY,
+        observations: Observations::default(),
+    };
+    assert_eq!(
+        bios.evaluate(Request::PowerTable(Variable::Wrds)),
+        Ok(Object::Package(alloc::vec![Object::Integer(1)]))
+    );
+    assert_eq!(bios.evaluate(Request::Dsm(3)), Ok(Object::Integer(7)));
+    // Function 5 is never read at probe, so it is absent.
+    assert_eq!(bios.evaluate(Request::Dsm(5)), Err(IoError::NotFound));
 }
