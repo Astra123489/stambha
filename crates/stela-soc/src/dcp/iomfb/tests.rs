@@ -3533,3 +3533,161 @@ fn the_host_cursor_moves_the_pointer_at_each_vblank_without_a_swap() {
     complete(&mut methods, lost, true);
     assert!(!shared.take().locked);
 }
+
+/// A 60 Hz panel's every vblank shows the host's newest pointer position
+/// while the host's pointer moves faster than the vblanks come (two mouse
+/// reports a vblank, or two touchpad frames of one finger with
+/// `--trackpad`, each through [`Pointer::convert`]), the guest keeps a
+/// desktop frame drawing on the GPU (a fenced swap every third vblank,
+/// ready two vblanks later) and places its own pointer every other vblank
+/// for a position three vblanks old. One present a vblank, each one moving
+/// the pointer, whether a guest swap is in it or not, and each counted as
+/// drawn: the host cursor runs at the panel's rate whatever the guest's.
+/// So it does when each present is composed outside the devices' lock, as
+/// on a board the PEs share.
+#[test]
+fn the_host_cursor_follows_every_vblank_while_the_guest_draws() {
+    use super::super::host_cursor::{Pointer, STILL_TICKS, Shared};
+    use stela_drivers::input::{
+        Input,
+        multitouch::{Finger, Frame},
+    };
+    const VBLANKS: u64 = 60;
+    const TSC_HZ: u64 = 1_000_000;
+    let mut ram = guest_ram();
+    for (trackpad, deferred) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut methods = Methods::new(Box::new(Rows::default()), interface());
+        methods.set_swap_tracing(false);
+        let shared: &'static Shared = Box::leak(Box::new(Shared::new()));
+        shared.enable();
+        methods.set_host_cursor(shared);
+        let period = methods.refresh_ticks;
+        let drain = |methods: &mut Methods| {
+            while let Some(callback) = methods.take_callback() {
+                (callback.then)(methods, &[]).unwrap();
+            }
+        };
+        let pointer = |methods: &Methods| {
+            let destination = methods.shown.unwrap()[1].unwrap().destination;
+            (destination.x as i32, destination.y as i32)
+        };
+        // Every page reads the same guest page: what the pixels are does
+        // not matter here.
+        let mut present = |methods: &mut Methods, now: u64| {
+            if deferred {
+                let compose = methods
+                    .compose(now, DART_PAGE, |_| Ok(GUEST))
+                    .expect("a frame to compose");
+                compose.run(&mut ram);
+                assert!(methods.finish_compose(0).unwrap());
+            } else {
+                methods.present(now, |_, _| true).unwrap();
+            }
+        };
+        // The hotspot (6, 4) is learned with the host's pointer still.
+        shared.place(256, 256);
+        methods.refresh(period);
+        methods.refresh(period + STILL_TICKS + period);
+        let first = start_client_swap(&mut methods, 0xc0de);
+        let mut input = submission(first, &[(0, 512, 512, 0x1000), (1, 16, 16, 0x9000)]);
+        place(&mut input, 1, rect(0, 0, 16, 16), rect(250, 252, 16, 16));
+        returned(methods.call(*b"A407", &input, 0xc));
+        let mut now = 2 * period + STILL_TICKS + period;
+        present(&mut methods, now);
+        drain(&mut methods);
+        let counts = shared.take();
+        assert_eq!((counts.locked, counts.hotspot), (true, (6, 4)));
+
+        let mut host = Pointer::default();
+        let mut tsc = 1_000_000;
+        let mut finger_um = (40_000, 40_000);
+        let mut positions = Vec::new();
+        let mut drawing: Vec<(u32, u32, u64)> = Vec::new();
+        let mut presents = 0;
+        for vblank in 1..=VBLANKS {
+            // Two reports between this vblank and the last.
+            for _ in 0..2 {
+                tsc += TSC_HZ / 125;
+                let mut inputs = if trackpad {
+                    finger_um = (finger_um.0 + 100, finger_um.1 + 40);
+                    let finger = Finger {
+                        id: 1,
+                        x_um: finger_um.0,
+                        y_um: finger_um.1,
+                        tip: true,
+                        confident: true,
+                    };
+                    vec![Input::Touch(Frame::new(tsc, 0, &[finger]))]
+                } else {
+                    vec![Input::Motion { dx: 3, dy: 1 }]
+                };
+                host.convert(shared, &mut inputs, tsc, TSC_HZ);
+            }
+            positions.push(shared.position());
+            // The guest's desktop frame, drawing for two vblanks.
+            if vblank % 3 == 1 {
+                let id = start_swap(&mut methods);
+                let surface = 100 + vblank as u32;
+                let frame = 0x10_0000 + vblank * 0x10_0000;
+                returned(methods.call(
+                    *b"A407",
+                    &fenced_submission(id, &[(0, 512, 512, frame)], 1, [surface, 0, 0, 0]),
+                    0xc,
+                ));
+                drawing.push((id, surface, vblank + 2));
+            }
+            for &(id, surface, _) in drawing.iter().filter(|&&(.., due)| due == vblank) {
+                let notice = Packed::new()
+                    .u32(id)
+                    .u32(surface)
+                    .u64(0x1234)
+                    .u32(0)
+                    .finish(0x14)
+                    .unwrap();
+                returned(methods.call(*b"A470", &notice, 4));
+            }
+            drawing.retain(|&(.., due)| due > vblank);
+            // The guest's pointer, behind: where it was given three
+            // vblanks ago, less the hotspot.
+            if vblank % 2 == 0 && vblank > 3 {
+                let (x, y) = positions[vblank as usize - 4];
+                let id = start_client_swap(&mut methods, 0xc0de);
+                let mut input = submission(id, &[(1, 16, 16, 0x9000)]);
+                place(
+                    &mut input,
+                    1,
+                    rect(0, 0, 16, 16),
+                    rect(x as u32 - 6, y as u32 - 4, 16, 16),
+                );
+                returned(methods.call(*b"A407", &input, 0xc));
+            }
+            now += period;
+            methods.refresh(now);
+            assert!(
+                methods.frame_ready(now),
+                "vblank {vblank} trackpad={trackpad} deferred={deferred}"
+            );
+            present(&mut methods, now);
+            presents += 1;
+            drain(&mut methods);
+            let (x, y) = shared.position();
+            assert_eq!(
+                pointer(&methods),
+                (x - 6, y - 4),
+                "vblank {vblank} trackpad={trackpad} deferred={deferred}"
+            );
+        }
+        assert_eq!(presents, VBLANKS);
+        let counts = shared.take();
+        assert!(counts.locked, "trackpad={trackpad}");
+        assert_eq!(counts.drawn, VBLANKS, "trackpad={trackpad}");
+        assert_eq!(counts.given_unlocked, 0, "trackpad={trackpad}");
+        // Some vblanks had a guest swap to show, others the host's pointer
+        // alone; each moved it.
+        assert!(
+            0 < counts.alone && counts.alone < VBLANKS,
+            "{counts:?} trackpad={trackpad}"
+        );
+        assert!(counts.given >= 2 * VBLANKS - 1, "{counts:?}");
+    }
+}
