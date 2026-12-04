@@ -227,6 +227,22 @@ pub fn devices_with_memory<C: ConsoleSink + 'static>(
         )?;
     }
     let restore_usb = add_usbs(&mut devices, board, &darts, usb, input, restore, log)?;
+    if let Some(pcie) = board.pcie.as_ref() {
+        let routes = pcie
+            .ports
+            .iter()
+            .filter_map(|port| Some((port.index, port.endpoint?.iommu)))
+            .map(|(port, group)| Ok((port, darts.native(group, 0)?)))
+            .collect::<Result<Vec<_>>>()?;
+        devices.add_pcie(pcie, &routes)?;
+        log(format_args!(
+            "DEVICES apcie config={:#x}+{:#x} ports={} msi-offset={:#x}\n",
+            pcie.config.0,
+            pcie.config.1,
+            pcie.ports.len(),
+            pcie.msi_offset
+        ));
+    }
     if let Some(aes) = board.aes {
         let ranges: Vec<Range> = aes
             .ranges

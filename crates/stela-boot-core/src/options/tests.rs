@@ -711,6 +711,24 @@ fn the_bluetooth_lend_round_trips_and_is_off_by_default() {
     assert_eq!(options.to_string(), line);
 }
 
+/// The guest's PCIe Wi-Fi path is off unless asked for, even with
+/// `--input`, and either stage survives the line a setup writes.
+#[test]
+fn the_native_wifi_options_round_trip_and_are_off_by_default() {
+    assert!(!System::default().wifi_native && !System::default().wifi_native_port);
+    let plain = round_trip("--system --input");
+    assert!(!plain.wifi_native && !plain.wifi_native_port);
+    let line = format!("--system --storage {DISK} --input {BLUETOOTH_LEND} {WIFI_NATIVE}");
+    let options = round_trip(&line);
+    assert!(options.wifi_native && !options.wifi_native_port);
+    assert_eq!(options.to_string(), line);
+    let line = format!("--system --storage {DISK} {WIFI_NATIVE_PORT}");
+    let options = round_trip(&line);
+    assert!(options.wifi_native_port && !options.wifi_native);
+    assert_eq!(options.to_string(), line);
+    assert!(!System::default().to_string().contains("wifi-native"));
+}
+
 /// The guest's USB speaker is off unless asked for, and `--audio-check`,
 /// whose name starts the same, is a different option.
 #[test]

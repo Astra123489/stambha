@@ -430,6 +430,10 @@ impl Service {
                 if let Some(frame) = reusable {
                     devices.network_recycle(frame);
                 }
+                // The guest's native Wi-Fi function, when it has one,
+                // scans and joins through the host adapter's network.
+                let (wifi, up) = network.wifi_network();
+                devices.wlan_serve(network.mac().0, wifi, up);
                 network.deliver(devices);
             });
             split.add(4, delivering, host::rdtsc());

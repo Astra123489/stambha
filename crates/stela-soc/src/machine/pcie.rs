@@ -1,0 +1,147 @@
+//! The PCIe root complex (`crate::apcie`) a `--wifi-native` boot presents,
+//! the function behind each root port, and the DART each function's DMA
+//! reaches RAM through.
+
+use super::*;
+use crate::Result;
+use crate::apcie::Apcie;
+use crate::apcie::function::{Function, Placeholder};
+use crate::bcm4387::Bcm4387;
+use stela_contracts::refuse;
+use stela_soc_data::board::{EndpointKind, PcieController};
+
+/// The MAC the BCM4387 reports until macOS sets its own (`cur_etheraddr`):
+/// locally administered, so it never claims a vendor's address.
+const WLAN_MAC: [u8; 6] = [0x02, 0x53, 0x54, 0x4d, 0x42, 0x01];
+
+/// The root complex and, per root port with a function, the DART its DMA
+/// goes through.
+pub(super) struct PcieMaster {
+    pub(super) apcie: DeviceId,
+    pub(super) darts: Vec<(u32, DeviceId)>,
+}
+
+impl AppleDevices {
+    /// Place `controller`, each port's function reaching RAM through the
+    /// DART `darts` gives for that port.
+    pub fn add_pcie(&mut self, controller: &PcieController, darts: &[(u32, DartId)]) -> Result<()> {
+        if self.pcie.is_some() {
+            return Err(refuse!("the board has a second PCIe root complex"));
+        }
+        let apcie = Apcie::new(controller, |port| match port.endpoint?.kind {
+            EndpointKind::Placeholder => Some(Box::new(Placeholder::new()) as Box<dyn Function>),
+            EndpointKind::Bcm4387 => Some(Box::new(Bcm4387::new(WLAN_MAC)) as Box<dyn Function>),
+        });
+        let device = self.bus.add(Box::new(apcie));
+        let windows = controller
+            .windows
+            .iter()
+            .copied()
+            .chain(core::iter::once(controller.config))
+            .chain(
+                controller
+                    .memory
+                    .iter()
+                    .map(|&(_, cpu, bytes)| (cpu, bytes)),
+            );
+        for (physical, bytes) in windows {
+            // The model decodes absolute addresses: each window's device
+            // offset is its guest physical address.
+            self.bus
+                .map(device, physical, bytes, physical)
+                .map_err(|error| refuse!("PCIe window placement: {error}", ?error))?;
+        }
+        self.pcie = Some(PcieMaster {
+            apcie: device,
+            darts: darts.iter().map(|&(port, dart)| (port, dart.0)).collect(),
+        });
+        Ok(())
+    }
+
+    /// Each function's DMA work, through the DART stream its requester ID
+    /// maps to, then the wires it changed. A function whose port has no
+    /// mapping or bus mastering yet waits.
+    pub(super) fn transfer_pcie(
+        &mut self,
+        cpu: usize,
+        memory: &mut dyn Memory,
+        now: u64,
+    ) -> Result<(), DeviceError> {
+        let Some(master) = &self.pcie else {
+            return Ok(());
+        };
+        let apcie_id = master.apcie;
+        let routes = master.darts.clone();
+        for (port, dart_id) in routes {
+            let (apcie, dart) = self
+                .bus
+                .pair_mut::<Apcie, Dart>(apcie_id, dart_id)
+                .expect("a PCIe master names its root complex and a DART");
+            let Some(stream) = apcie.function_stream(port) else {
+                continue;
+            };
+            let Some(function) = apcie.function_mut(port) else {
+                continue;
+            };
+            if !function.pending() {
+                continue;
+            }
+            let mut access = Access::new(cpu, now, &mut self.latch);
+            let result = {
+                let mut dma = stela_contracts::dma::Port {
+                    iommu: dart,
+                    stream: stream as usize,
+                    memory,
+                    access: &mut access,
+                };
+                function.service(&mut dma)
+            };
+            apcie.update_wires(&mut access);
+            result.map_err(DeviceError::TransferRefused)?;
+        }
+        Ok(())
+    }
+
+    /// The BCM4387 behind port `index`, when the board presents one, for the
+    /// boot's bridge to the host's radio.
+    pub fn wlan_mut(&mut self, index: u32) -> Option<&mut Bcm4387> {
+        let master = self.pcie.as_ref()?;
+        self.bus
+            .device_mut::<Apcie>(master.apcie)?
+            .function_mut(index)?
+            .as_any_mut()
+            .downcast_mut::<Bcm4387>()
+    }
+
+    /// Answer the BCM4387's scans and joins from the host station
+    /// (`Bcm4387::serve_host`); nothing without the native Wi-Fi function.
+    pub fn wlan_serve(&mut self, host: [u8; 6], network: Option<&[u8]>, up: bool) {
+        if let Some(chip) = self.wlan_mut(0) {
+            chip.serve_host(host, network, up);
+        }
+    }
+
+    /// The root complex's boot-log lines since the last call.
+    pub fn take_pcie_log(&mut self) -> Vec<String> {
+        let Some(master) = &self.pcie else {
+            return Vec::new();
+        };
+        let Some(apcie) = self.bus.device_mut::<Apcie>(master.apcie) else {
+            return Vec::new();
+        };
+        let (mut lines, dropped) = apcie.take_log();
+        if dropped > 0 {
+            lines.push(format!("APCIE {dropped} more lines not kept\n"));
+        }
+        let ports: Vec<u32> = master.darts.iter().map(|&(port, _)| port).collect();
+        for port in ports {
+            if let Some(chip) = apcie
+                .function_mut(port)
+                .and_then(|function| function.as_any_mut().downcast_mut::<Bcm4387>())
+            {
+                lines.extend(chip.take_trace());
+            }
+        }
+        lines
+    }
+}

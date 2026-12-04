@@ -7,6 +7,7 @@ mod buses;
 mod call_gates;
 mod coprocessors;
 mod memory_control;
+mod pcie;
 mod power;
 mod processors;
 pub mod t6000_pmgr;
@@ -248,6 +249,8 @@ pub struct AppleDevices {
     /// One wired-OR owner per physical DART input, across logical groups.
     dart_irqs: Vec<(AicInput, dart::SharedIrq)>,
     usb_masters: Vec<UsbMaster>,
+    /// The PCIe root complex of a `--wifi-native` boot.
+    pcie: Option<pcie::PcieMaster>,
     cpu_start: Option<CpuStarter>,
     reset_vectors: Vec<Option<DeviceId>>,
     /// Each PE's CLPC sampler counters (`platform::apple::core_counters`),
@@ -796,6 +799,7 @@ impl AppleDevices {
             frame_presented: false,
             dart_irqs: Vec::new(),
             usb_masters: Vec::new(),
+            pcie: None,
             cpu_start: None,
             reset_vectors: Vec::new(),
             core_counters: Vec::new(),
@@ -1631,7 +1635,10 @@ impl Devices for AppleDevices {
                 3 => self.transfer_gfx(cpu, memory, now),
                 4 => self.transfer_sep(cpu, memory, now),
                 5 => self.transfer_dcp(cpu, memory, now),
-                _ => self.transfer_usb(cpu, memory, now),
+                // The PCIe functions share the last slot with USB.
+                _ => self
+                    .transfer_usb(cpu, memory, now)
+                    .and(self.transfer_pcie(cpu, memory, now)),
             };
             lap.end(&mut self.transfer_times, index + 1);
         }
