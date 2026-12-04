@@ -85,6 +85,24 @@ impl PciIdentity {
     }
 }
 
+/// Whether the MediaTek driver takes a function of `vendor`:`device`
+/// ([`PciIdentity::chip`]). Each chip it names installs its Connac rings
+/// as an MT7925's, about 20 MiB of 4 KiB buffers that a 32-bit ring needs
+/// below 4 GiB, so the boot reserves its larger low DMA pool for them
+/// (stela-boot's `MT792X_LOW_DMA_PAGES`). An MT7921 (14c3:7961) on the
+/// 16 MiB pool failed `Ring(Memory(OutOfMemory))` as the MT7922 had.
+pub fn takes(vendor: u16, device: u16) -> bool {
+    PciIdentity {
+        vendor,
+        device,
+        subsystem_vendor: 0,
+        subsystem_device: 0,
+        revision: 0,
+    }
+    .chip()
+    .is_some()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Identity {
     pub pci: PciIdentity,
@@ -182,6 +200,26 @@ mod tests {
             revision: 3,
         }
     }
+    #[test]
+    fn every_chip_the_driver_takes_gets_the_larger_low_dma_pool() {
+        for (vendor, device) in [
+            (0x14c3, 0x7961),
+            (0x14c3, 0x0608),
+            (0x14c3, 0x7922),
+            (0x14c3, 0x0616),
+            (0x0b48, 0x7922),
+            (0x14c3, 0x7925),
+            (0x14c3, 0x0717),
+        ] {
+            assert!(takes(vendor, device), "{vendor:04x}:{device:04x}");
+        }
+        // The MT7902 and MT7920 have no chip here; another vendor's 7922
+        // is not ITTIM's.
+        for (vendor, device) in [(0x14c3, 0x7902), (0x14c3, 0x7920), (0x8086, 0x7922)] {
+            assert!(!takes(vendor, device), "{vendor:04x}:{device:04x}");
+        }
+    }
+
     #[test]
     fn exact_ids_require_real_chip_and_bound_observations() {
         for (device, raw, chip) in [

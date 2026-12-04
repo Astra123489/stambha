@@ -234,18 +234,15 @@ fn root_bridges() -> Vec<(u16, core::ops::RangeInclusive<u8>)> {
 /// functions.
 const CENSUS_LINES: usize = 256;
 
-/// MediaTek PCI vendor ID and the MT7925 (`mt7925e_device_table`) and
-/// MT7922 (`mt7921e`'s table) device IDs whose rings need the larger low
-/// DMA pool. On a MECHREVO laptop's MT7922 (#57) the 16 MiB pool failed
-/// `Ring(Memory(OutOfMemory))` as an MT7925's did.
-const MEDIATEK: u16 = 0x14c3;
-const MT792X_DEVICES: [u16; 4] = [0x7925, 0x0717, 0x7922, 0x0616];
-
-/// Whether the firmware PCI census saw an MT7925 or MT7922 Wi-Fi
-/// controller, which needs a larger 32-bit passthrough DMA pool below 4 GiB.
+/// Whether the firmware PCI census saw a MediaTek Wi-Fi controller the
+/// driver takes (MT7921, MT7922 or MT7925), whose rings need a larger
+/// 32-bit passthrough DMA pool below 4 GiB
+/// (`stela_drivers::net::wifi::mediatek::identity::takes`). On 16 MiB an
+/// MT7925, a MECHREVO laptop's MT7922 (#57) and a Ryzen 5 5500U laptop's
+/// MT7921 (14c3:7961) each failed `Ring(Memory(OutOfMemory))`.
 static MT792X_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Whether the PCI census observed one of [`MT792X_DEVICES`].
+/// Whether the PCI census observed such a controller.
 pub(crate) fn mt792x_present() -> bool {
     MT792X_PRESENT.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -261,7 +258,7 @@ fn report_census(functions: &[crate::pci_io::FunctionObservation]) {
     }
     if functions.iter().any(|function| {
         let identity = function.identity();
-        identity.vendor == MEDIATEK && MT792X_DEVICES.contains(&identity.device)
+        stela_drivers::net::wifi::mediatek::identity::takes(identity.vendor, identity.device)
     }) {
         MT792X_PRESENT.store(true, core::sync::atomic::Ordering::Relaxed);
     }
