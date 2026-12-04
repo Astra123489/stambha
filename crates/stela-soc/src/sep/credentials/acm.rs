@@ -25,6 +25,28 @@
 //! global set (`addCredential` 0xfffffe0009290c80, "scope ==
 //! kACMScopeContext" with scope 1).
 //!
+//! **Data.** ContextSetData (`Exec_ACMContextSetData` 0xfffffe0009289f48)
+//! and ContextGetData (`Exec_ACMContextGetData` 0xfffffe0009289c30) keep
+//! one item per data type in the context's storage (`Storage_SetData`
+//! 0xfffffe00092e14fc, `Storage_GetDataProperty` 0xfffffe00092e010c), whose
+//! fifteen types are the slots of `_storageSlots` 0xfffffe000cb40990 (0x70
+//! bytes each: the type, the read and write caller masks at +8 and +0x10,
+//! flags at +0x18, the largest item at +0x20). SetData's input
+//! (`LibSer_StorageSetData_Deserialize` 0xfffffe00092dc2ac) is the handle,
+//! the u32 type, the u32 data length, the data and parameters; less than 24
+//! bytes, or a length past the input, is -3. A type past the slots is -3
+//! (`findSlot` 0xfffffe00092e0a80), data past its slot's size -20
+//! (`validateInputData` 0xfffffe00092e1c00), and no data clears the item.
+//! GetData's (`LibSer_StorageGetData_Deserialize` 0xfffffe00092dc78c) is
+//! the handle, a u32 whose low half is the type and high half the property
+//! (0, the data itself), a size-only byte and parameters; 20 bytes or fewer
+//! is -3. It answers the data, or with the size-only byte its u32 length;
+//! an item never set is empty (inferred: `findItem` 0xfffffe00092e29e0
+//! finds no item without an error). LocalAuthentication gets and sets one
+//! such item each time its password sheet takes a password (Pajerito79's
+//! 0.6.5 test 3: command 41 with 25 bytes, then 40 with 37, at each of five
+//! tries, each refused, and no password was ever checked).
+//!
 //! **Environment.** Get- and SetEnvironmentVariable reach the variables of
 //! [`environment`]; Lockdown Mode (41), which lives in the persistent
 //! locker, reads as off.
@@ -33,8 +55,9 @@
 //! comes from the keystore's verify ([`Link::passcode_validated`]), so no
 //! client can claim a passcode it did not give. The global set, other
 //! credential types, credential lifetimes beyond their context, usage
-//! counts and ACL parameters are not modeled; each is named once when a
-//! request needs it.
+//! counts, ACL parameters, the storage's caller masks, data lifetimes and
+//! other properties, and the two types a provider makes (13 and 14, flags
+//! bit 3) are not modeled; each is named once when a request needs it.
 use super::super::Entropy;
 use super::super::observe::Journal;
 use super::environment::{Refused, Variables};
@@ -81,6 +104,35 @@ const SET_ENVIRONMENT_VARIABLE_EXTENDED: u8 = 44;
 const CONTEXT_CREATE_WITH_TRACKING: u8 = 36;
 const HANDLE_EXISTS_WITH_TRACKING: u8 = 37;
 const CONTEXT_CREATE_NON_AUTO_DISPOSABLE_WITH_TRACKING: u8 = 52;
+const CONTEXT_SET_DATA: u8 = 40;
+const CONTEXT_GET_DATA: u8 = 41;
+
+/// Each storage data type's largest item (`_storageSlots` +0x20) and
+/// whether a provider makes its data (flags bit 3, `handleDynamicSlot`).
+const SLOTS: [(usize, bool); 15] = [
+    (0, false),
+    (0xe00, false),
+    (0x20, false),
+    (0xe00, false),
+    (0x6f8, false),
+    (0x100, false),
+    (0xe00, false),
+    (0x100, false),
+    (0x2b, false),
+    (0x14, false),
+    (0x10, false),
+    (0xe00, false),
+    (0x100, false),
+    (0x20, true),
+    (0x20, true),
+];
+/// SetData's bytes before its data: the handle, the type and the length.
+const SET_DATA_HEAD: usize = HANDLE_BYTES + 8;
+/// GetData's bytes before its parameters: the handle, the type and
+/// property, and the size-only byte.
+const GET_DATA_HEAD: usize = HANDLE_BYTES + 5;
+/// `validateInputData` for data past its slot's size.
+const TOO_LARGE: i32 = -20;
 
 /// `_getVersion` 0xfffffe0009299478's answer.
 const SUPPORTED_VERSION: u8 = 2;
@@ -185,6 +237,8 @@ struct Set {
     /// Its place in the use order: larger is more recent.
     used: u64,
     credentials: Vec<Credential>,
+    /// The storage's items: each data type with its data.
+    data: Vec<(u32, Zeroizing<Vec<u8>>)>,
 }
 
 /// ACM's credential sets, as the SEP keeps them for this boot.
@@ -319,6 +373,8 @@ impl Credentials {
                 Ok(u32::from(found).to_le_bytes().to_vec())
             }
             VERIFY_POLICY => self.verify_policy(head.version, input),
+            CONTEXT_SET_DATA => self.set_data(input).map(|()| Vec::new()),
+            CONTEXT_GET_DATA => self.get_data(input),
             GET_ENVIRONMENT_VARIABLE => self.environment_variable(input),
             SET_ENVIRONMENT_VARIABLE | SET_ENVIRONMENT_VARIABLE_EXTENDED => self
                 .set_environment_variable(head.command == SET_ENVIRONMENT_VARIABLE_EXTENDED, input)
@@ -490,6 +546,7 @@ impl Credentials {
             externalized: false,
             used: self.uses,
             credentials: Vec::new(),
+            data: Vec::new(),
         });
         let mut output = handle.to_vec();
         output.push(self.logging);
@@ -569,6 +626,104 @@ impl Credentials {
         Ok(Vec::new())
     }
 
+    /// The slot of data type `kind`: -3 past the table; a type a provider
+    /// makes is not modeled.
+    fn slot(&mut self, kind: u32) -> core::result::Result<usize, Failure> {
+        let &(largest, provided) = SLOTS.get(kind as usize).ok_or(BAD_PARAMETER)?;
+        if provided {
+            return Err(self.unmodeled(
+                format!("context data type {kind}, which a provider makes, is not modeled"),
+                refuse!(
+                    "SEP credential manager does not model this context data type",
+                    kind
+                ),
+            ));
+        }
+        Ok(largest)
+    }
+
+    /// The set of a storage command's `handle`.
+    fn storage(&mut self, handle: &Handle) -> core::result::Result<&mut Set, Failure> {
+        if *handle == GLOBAL_HANDLE {
+            return Err(self.global("context data"));
+        }
+        self.find(handle)
+    }
+
+    fn parameters_unchecked(&mut self, count: u32) {
+        if count != 0 {
+            self.report(String::from(
+                "context data parameters, such as an ACL or transport encryption, are not evaluated",
+            ));
+        }
+    }
+
+    /// ContextSetData: store `kind`'s data in the context, or clear it.
+    fn set_data(&mut self, input: &[u8]) -> core::result::Result<(), Failure> {
+        if input.len() < SET_DATA_HEAD {
+            return Err(BAD_PARAMETER.into());
+        }
+        let handle: Handle = input[..HANDLE_BYTES].try_into().expect("16 bytes");
+        let word = |at: usize| u32::from_le_bytes(input[at..at + 4].try_into().expect("4 bytes"));
+        let (kind, length) = (word(HANDLE_BYTES), word(HANDLE_BYTES + 4) as usize);
+        let data = input
+            .get(SET_DATA_HEAD..SET_DATA_HEAD + length)
+            .ok_or(BAD_PARAMETER)?;
+        let count = policy::parameters(&input[SET_DATA_HEAD + length..])?;
+        // The context first (`Storage_GetForContext`), then the slot.
+        self.storage(&handle)?;
+        let largest = self.slot(kind)?;
+        if length > largest {
+            return Err(TOO_LARGE.into());
+        }
+        self.parameters_unchecked(count);
+        let set = self.storage(&handle)?;
+        set.data.retain(|(item, _)| *item != kind);
+        if !data.is_empty() {
+            set.data.push((kind, Zeroizing::new(data.to_vec())));
+        }
+        Ok(())
+    }
+
+    /// ContextGetData: the context's data of a type, or its length.
+    fn get_data(&mut self, input: &[u8]) -> core::result::Result<Vec<u8>, Failure> {
+        if input.len() < GET_DATA_HEAD {
+            return Err(BAD_PARAMETER.into());
+        }
+        let handle: Handle = input[..HANDLE_BYTES].try_into().expect("16 bytes");
+        let word = u32::from_le_bytes(
+            input[HANDLE_BYTES..HANDLE_BYTES + 4]
+                .try_into()
+                .expect("4 bytes"),
+        );
+        let (kind, property) = (word & 0xffff, word >> 16);
+        let size_only = input[HANDLE_BYTES + 4] != 0;
+        let count = policy::parameters(&input[GET_DATA_HEAD..])?;
+        self.storage(&handle)?;
+        self.slot(kind)?;
+        if property != 0 {
+            return Err(self.unmodeled(
+                format!("context data property {property} is not modeled"),
+                refuse!(
+                    "SEP credential manager does not model this context data property",
+                    property
+                ),
+            ));
+        }
+        self.parameters_unchecked(count);
+        let set = self.storage(&handle)?;
+        let data = set
+            .data
+            .iter()
+            .find(|(item, _)| *item == kind)
+            .map_or(&[][..], |(_, data)| &data[..]);
+        Ok(if size_only {
+            (data.len() as u32).to_le_bytes().to_vec()
+        } else {
+            data.to_vec()
+        })
+    }
+
     fn verify_policy(
         &mut self,
         version: u8,
@@ -597,6 +752,7 @@ impl Credentials {
             .any(|credential| credential.kind == PASSCODE_VALIDATED);
         let (satisfied, requirement) = match policy {
             policy::Policy::Biometrics => policy::biometrics(version),
+            policy::Policy::Watch => policy::watch(),
             _ => policy::device_owner(policy, version, passcode),
         };
         if satisfied && !request.preflight {

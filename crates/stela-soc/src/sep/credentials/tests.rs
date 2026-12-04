@@ -979,3 +979,224 @@ fn the_service_is_the_kernels_endpoint_with_its_16_kib_buffers() {
     assert!(scrd.accepts(false, 0x4000, 0x4000));
     assert!(!scrd.accepts(true, 0x8000, 0x4000));
 }
+
+#[test]
+fn the_watch_policy_is_never_satisfied_without_a_watch() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    // The lone watch leaf: type 15, state 1, +8 1, no data; not satisfied.
+    let mut leaf = 0u32.to_le_bytes().to_vec();
+    for word in [15u32, 1, 1, 0] {
+        leaf.extend_from_slice(&word.to_le_bytes());
+    }
+    for preflight in [true, false] {
+        assert_eq!(
+            ask(
+                &mut credentials,
+                &mut entropy,
+                3,
+                &verify_policy(&handle, b"DeviceOwnerAuthenticationWithWatch", preflight)
+            ),
+            (0, leaf.clone())
+        );
+    }
+    // A validated passcode is no watch.
+    credentials.passcode_validated(&handle).unwrap();
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            3,
+            &verify_policy(&handle, b"DeviceOwnerAuthenticationWithWatch", false)
+        ),
+        (0, leaf)
+    );
+    assert!(credentials.diagnostics().next().is_none());
+}
+
+/// ContextSetData (40): the handle, the type, the data's length, the data
+/// and a parameter count of 0.
+fn set_data(handle: &Handle, kind: u32, data: &[u8]) -> Vec<u8> {
+    let mut input = handle.to_vec();
+    input.extend_from_slice(&kind.to_le_bytes());
+    input.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    input.extend_from_slice(data);
+    input.extend_from_slice(&0u32.to_le_bytes());
+    input
+}
+
+/// ContextGetData (41): the handle, the type and property, the size-only
+/// byte and a parameter count of 0.
+fn get_data(handle: &Handle, kind: u32, size_only: bool) -> Vec<u8> {
+    let mut input = handle.to_vec();
+    input.extend_from_slice(&kind.to_le_bytes());
+    input.push(size_only.into());
+    input.extend_from_slice(&0u32.to_le_bytes());
+    input
+}
+
+#[test]
+fn a_context_keeps_the_data_local_authentication_gets_and_sets() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    let (other, _) = create(&mut credentials, &mut entropy);
+    // Pajerito79's password sheet: 41 with 25 bytes, then 40 with 37.
+    assert_eq!(get_data(&handle, 7, false).len(), 25);
+    assert_eq!(set_data(&handle, 7, &[1; 9]).len(), 37);
+    // Never set: empty, and a length of 0.
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 7, false)
+        ),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 7, true)
+        ),
+        (0, 0u32.to_le_bytes().to_vec())
+    );
+    let data = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            40,
+            &set_data(&handle, 7, &data)
+        ),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 7, false)
+        ),
+        (0, data.to_vec())
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 7, true)
+        ),
+        (0, 9u32.to_le_bytes().to_vec())
+    );
+    // Its own context's only, and its own type's.
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&other, 7, false)
+        ),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 5, false)
+        ),
+        (0, Vec::new())
+    );
+    // Set again it is replaced; with no data it is cleared.
+    ask(
+        &mut credentials,
+        &mut entropy,
+        40,
+        &set_data(&handle, 7, &[9; 3]),
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 7, false)
+        ),
+        (0, alloc::vec![9; 3])
+    );
+    ask(
+        &mut credentials,
+        &mut entropy,
+        40,
+        &set_data(&handle, 7, &[]),
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 7, true)
+        ),
+        (0, 0u32.to_le_bytes().to_vec())
+    );
+    // A deleted context takes its data with it.
+    ask(
+        &mut credentials,
+        &mut entropy,
+        40,
+        &set_data(&handle, 7, &data),
+    );
+    ask(&mut credentials, &mut entropy, 2, &handle);
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 7, false)
+        ),
+        (NO_CONTEXT, Vec::new())
+    );
+    assert!(credentials.diagnostics().next().is_none());
+}
+
+#[test]
+fn context_data_requests_answer_the_executors_codes() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    const TOO_LARGE: u32 = -20i32 as u32;
+    let mut ask = |command: u8, input: &[u8]| ask(&mut credentials, &mut entropy, command, input);
+    // Short inputs, a length past the input and a type past the slots: -3.
+    assert_eq!(ask(40, &set_data(&handle, 7, &[])[..23]).0, BAD_PARAMETER);
+    assert_eq!(ask(41, &get_data(&handle, 7, false)[..20]).0, BAD_PARAMETER);
+    let mut past = set_data(&handle, 7, &[1; 4]);
+    past[20] = 40;
+    assert_eq!(ask(40, &past).0, BAD_PARAMETER);
+    assert_eq!(ask(40, &set_data(&handle, 15, &[1])).0, BAD_PARAMETER);
+    assert_eq!(ask(41, &get_data(&handle, 15, false)).0, BAD_PARAMETER);
+    // Data past its slot's size: type 10 holds 16 bytes, type 0 none.
+    assert_eq!(ask(40, &set_data(&handle, 10, &[1; 16])).0, 0);
+    assert_eq!(ask(40, &set_data(&handle, 10, &[1; 17])).0, TOO_LARGE);
+    assert_eq!(ask(40, &set_data(&handle, 0, &[1])).0, TOO_LARGE);
+    // An unknown context.
+    assert_eq!(ask(40, &set_data(&[9; 16], 7, &[1])).0, NO_CONTEXT);
+    assert_eq!(ask(41, &get_data(&[0; 16], 7, false)).0, BAD_PARAMETER);
+}
+
+#[test]
+fn provided_context_data_and_other_properties_are_refused_and_named_once() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    refused(&mut credentials, 41, &get_data(&handle, 13, false));
+    refused(&mut credentials, 40, &set_data(&handle, 14, &[1]));
+    refused(&mut credentials, 41, &get_data(&handle, 1 << 16 | 7, false));
+    refused(&mut credentials, 41, &get_data(&handle, 1 << 16 | 7, false));
+    let notes: Vec<_> = credentials.diagnostics().collect();
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    assert!(notes[0].contains("type 13"), "{notes:?}");
+    assert!(notes[2].contains("property 1"), "{notes:?}");
+}
