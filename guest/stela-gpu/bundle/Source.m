@@ -25,6 +25,9 @@ static struct {
 /* The standard headers of the compiler in `apple`. */
 static NSString *include_directory;
 
+/* The version of the compiler in `apple`, which its AIR depends on. */
+static NSString *compiler_version;
+
 /* The name in `directory` of the highest number. */
 static NSString *newest_version(NSString *directory)
 {
@@ -50,6 +53,7 @@ static BOOL load_compiler(void)
 	if (!version || !headers) {
 		return NO;
 	}
+	compiler_version = version;
 	include_directory = [NSString stringWithFormat:@"%@/%@/include/metal", clang, headers];
 	const char *gpu_path = [NSString stringWithFormat:@"%@/libGPUCompiler.dylib", root].UTF8String;
 	const char *llvm_path = [NSString stringWithFormat:@"%@/libLLVM.dylib", root].UTF8String;
@@ -157,6 +161,40 @@ static NSError *source_error(NSInteger code, NSString *reason)
 	return [NSError errorWithDomain:MTLLibraryErrorDomain code:code userInfo:information];
 }
 
+/* One compile's identity, folded into two 64-bit lanes, so a collision has
+ * to collide in both. A NULL `text` folds as nothing. */
+static void digest_lane(uint64_t *first, uint64_t *second, const char *text)
+{
+	if (text) {
+		for (const unsigned char *at = (const unsigned char *)text; *at; at++) {
+			*first = (*first ^ *at) * 0x100000001b3ull;
+			*second = (*second ^ *at) * 0x9e3779b97f4a7c15ull;
+		}
+	}
+	/* A separator, so that ("ab", "c") and ("a", "bc") fold differently. */
+	*first = (*first ^ 0xffu) * 0x100000001b3ull;
+	*second = (*second ^ 0xffu) * 0x9e3779b97f4a7c15ull;
+}
+
+/* The directory of the AIR these compiles made before, made on first use. */
+static NSString *cache_directory(void)
+{
+	static NSString *directory;
+	static long once;
+	dispatch_once(&once, ^{
+		const char *home = getenv("HOME");
+		if (home == NULL || *home == '\0') {
+			return;
+		}
+		directory = [NSString stringWithFormat:@"%s/Library/Caches/StelaGPU/source", home];
+		[[NSFileManager defaultManager] createDirectoryAtPath:directory
+					  withIntermediateDirectories:YES
+							   attributes:nil
+								error:NULL];
+	});
+	return directory;
+}
+
 NSData *stela_compile_source(NSString *source, id options, NSError **error)
 {
 	static long once;
@@ -174,6 +212,25 @@ NSData *stela_compile_source(NSString *source, id options, NSError **error)
 	}
 	const char *line = options_line(options).UTF8String;
 	const char *triple = target_triple([options languageVersion]).UTF8String;
+	/* The AIR this source, its options and this compiler made before. A
+	 * compile costs minutes under a translated compiler, and every launch
+	 * asks for the same shaders again. */
+	uint64_t first = 0xcbf29ce484222325ull, second = 0x9ae16a3b2f90404full;
+	digest_lane(&first, &second, compiler_version.UTF8String);
+	digest_lane(&first, &second, triple);
+	digest_lane(&first, &second, line);
+	digest_lane(&first, &second, source.UTF8String);
+	char name[40];
+	snprintf(name, sizeof name, "%016llx%016llx.air", (unsigned long long)first,
+		 (unsigned long long)second);
+	NSString *directory = cache_directory();
+	NSString *path = directory ? [NSString stringWithFormat:@"%@/%s", directory, name] : nil;
+	if (path) {
+		NSData *cached = [NSData dataWithContentsOfFile:path options:0 error:NULL];
+		if (cached.length > 0) {
+			return cached;
+		}
+	}
 	NSData *air = nil;
 	char *log = NULL;
 	os_unfair_lock_lock(&lock);
@@ -186,6 +243,14 @@ NSData *stela_compile_source(NSString *source, id options, NSError **error)
 		compile_once(source.UTF8String, line, triple, &log, &air);
 	}
 	os_unfair_lock_unlock(&lock);
+	if (compiled && path) {
+		/* Bounded: a source that never repeats must not fill the disk. */
+		NSArray *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory
+										   error:NULL];
+		if (names.count < 4096) {
+			[air writeToFile:path atomically:YES];
+		}
+	}
 	if (!compiled && error) {
 		NSString *reason = log ? [NSString stringWithUTF8String:log] : nil;
 		*error = source_error(MTLLibraryErrorCompileFailure, reason ?: @"the Metal compiler refused the source");

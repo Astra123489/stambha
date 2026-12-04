@@ -87,6 +87,10 @@ __attribute__((objc_root_class)) @interface NSObject {
 @interface NSFileManager : NSObject
 + (instancetype)defaultManager;
 - (NSArray *)contentsOfDirectoryAtPath:(NSString *)path error:(NSError **)error;
+- (BOOL)createDirectoryAtPath:(NSString *)path
+    withIntermediateDirectories:(BOOL)intermediates
+                     attributes:(id)attributes
+                          error:(NSError **)error;
 @end
 
 @interface NSArray : NSObject
@@ -163,6 +167,7 @@ enum {
 + (instancetype)dataWithContentsOfURL:(NSURL *)url options:(NSUInteger)options error:(NSError **)error;
 + (instancetype)dataWithContentsOfFile:(NSString *)path options:(NSUInteger)options error:(NSError **)error;
 - (BOOL)writeToURL:(NSURL *)url options:(NSUInteger)options error:(NSError **)error;
+- (BOOL)writeToFile:(NSString *)path atomically:(BOOL)atomically;
 @property(readonly) const void *bytes;
 @property(readonly) NSUInteger length;
 @end
