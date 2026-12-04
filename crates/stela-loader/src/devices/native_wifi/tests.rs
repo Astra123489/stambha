@@ -1,0 +1,300 @@
+//! Admission of the PCIe Wi-Fi path on a J473AP-shaped tree: the real nodes
+//! with the properties admission reads (26B123 J473AP DeviceTree).
+use super::super::hide_unmodeled;
+use super::*;
+use crate::apple_device_tree::Node;
+
+fn node(name: &str, properties: &[(&str, &[u8])], children: Vec<Node>) -> Node {
+    let mut node = Node::named(name).unwrap();
+    for &(key, value) in properties {
+        node.set_property(key, value.to_vec()).unwrap();
+    }
+    node.children = children;
+    node
+}
+
+fn cells(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+const GPIO: u32 = 0x6a;
+const APCIE_PHANDLE: u32 = 0x35;
+const DART0: u32 = 0x42;
+const MAPPER_WLAN: u32 = 0x43;
+const MAPPER_BT: u32 = 0x44;
+const DART1: u32 = 0x2e;
+
+/// `/amfm`, `/arm-io/wlan`, `/arm-io/apcie` with ports 0 and 1, and the two
+/// DARTs, as the 26B123 J473AP DeviceTree has them.
+fn j473() -> DeviceTree {
+    let reg: Vec<u8> = (0..26u64)
+        .flat_map(|i| [0x6_8000_0000 + i * 0x1000, 0x1000])
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    let dart_functions = |dart: u32| {
+        [
+            (
+                "function-dart_force_active",
+                cells(&[dart, u32::from_be_bytes(*b"Fact")]),
+            ),
+            (
+                "function-dart_request_sid",
+                cells(&[dart, u32::from_be_bytes(*b"SReq")]),
+            ),
+            (
+                "function-dart_release_sid",
+                cells(&[dart, u32::from_be_bytes(*b"SRel")]),
+            ),
+            (
+                "function-dart_self",
+                cells(&[dart, u32::from_be_bytes(*b"Self")]),
+            ),
+        ]
+    };
+    let port = |index: u32, dart: u32, manual: bool, children: Vec<Node>| {
+        let functions = dart_functions(dart);
+        let mut properties: Vec<(&str, Vec<u8>)> = vec![
+            ("compatible", b"apcie-bridge\0".to_vec()),
+            ("apcie-port", cells(&[index])),
+            (
+                "function-perst",
+                cells(&[GPIO, u32::from_be_bytes(*b"GPIO"), 0xa6, 0]),
+            ),
+            ("AAPL,phandle", cells(&[0x36 + index])),
+        ];
+        properties.extend(functions.iter().map(|(k, v)| (*k, v.clone())));
+        if manual {
+            properties.push(("manual-enable", Vec::new()));
+            properties.push(("manual-enable-s2r", Vec::new()));
+        }
+        let borrowed: Vec<(&str, &[u8])> =
+            properties.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        node(&format!("pci-bridge{index}"), &borrowed, children)
+    };
+    let function = |name: &str, unit: &[u8], mapper: u32| {
+        node(
+            name,
+            &[
+                ("compatible", b"wlan-pcie,bcm4387\0wlan-pcie,bcm\0"),
+                ("AAPL,unit-string", unit),
+                ("iommu-parent", &cells(&[mapper])),
+                ("device_type", b"pcie-device\0"),
+            ],
+            vec![],
+        )
+    };
+    let mapper = |name: &str, phandle: u32| {
+        node(
+            name,
+            &[
+                ("compatible", b"iommu-mapper\0"),
+                ("AAPL,phandle", &cells(&[phandle])),
+                ("device_type", b"dart-mapper\0"),
+            ],
+            vec![],
+        )
+    };
+    let dart = |name: &str, phandle: u32, children: Vec<Node>| {
+        node(
+            name,
+            &[
+                ("compatible", b"dart,t8110\0"),
+                ("AAPL,phandle", &cells(&[phandle])),
+                (
+                    "reg",
+                    &[
+                        0x00, 0x80, 0x00, 0x81, 0x06, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0,
+                    ],
+                ),
+                ("sid-count", &cells(&[3])),
+                ("instance", &cells(&[0x4441_5254, 0, 0x5452_4144, 0])),
+            ],
+            children,
+        )
+    };
+    let wlan = node(
+        "wlan",
+        &[
+            ("device_type", b"wlan\0"),
+            ("amfm-managed-port-control", b""),
+            ("module-instance", b"miyake\0"),
+        ],
+        vec![],
+    );
+    let amfm = node(
+        "amfm",
+        &[
+            ("device_type", b"amfm\0"),
+            (
+                "function-pcie_port_control",
+                &cells(&[APCIE_PHANDLE, u32::from_be_bytes(*b"PrtC"), 0x36]),
+            ),
+        ],
+        vec![],
+    );
+    let apcie = node(
+        "apcie",
+        &[
+            ("compatible", b"apcie,t8112\0"),
+            ("AAPL,phandle", &cells(&[APCIE_PHANDLE])),
+            ("reg", &reg),
+            ("#ports", &cells(&[4])),
+        ],
+        vec![
+            port(
+                0,
+                DART0,
+                true,
+                vec![
+                    function("wlan", b"00000000\0", MAPPER_WLAN),
+                    function("bluetooth-pcie", b"00000001\0", MAPPER_BT),
+                ],
+            ),
+            port(1, DART1, false, vec![]),
+        ],
+    );
+    let gpio = node(
+        "gpio",
+        &[
+            ("compatible", b"gpio,t8101\0"),
+            ("AAPL,phandle", &cells(&[GPIO])),
+        ],
+        vec![],
+    );
+    DeviceTree {
+        root: node(
+            "",
+            &[],
+            vec![
+                amfm,
+                node(
+                    "arm-io",
+                    &[],
+                    vec![
+                        wlan,
+                        apcie,
+                        dart(
+                            "dart-apcie0",
+                            DART0,
+                            vec![
+                                mapper("mapper-apcie0-wlan", MAPPER_WLAN),
+                                mapper("mapper-apcie0-bt", MAPPER_BT),
+                            ],
+                        ),
+                        dart("dart-apcie1", DART1, vec![mapper("mapper-apcie1", 0x2f)]),
+                        gpio,
+                    ],
+                ),
+            ],
+        ),
+    }
+}
+
+fn compatible<'a>(tree: &'a DeviceTree, path: &str) -> Option<&'a [u8]> {
+    tree.property(path, COMPATIBLE).map(|p| p.value.as_slice())
+}
+
+/// Without `--wifi-native` the boot never calls the admission, so the
+/// prepared tree is what ordinary admission makes of it: the controller, its
+/// DART and the Wi-Fi clients hidden, as before this path existed.
+#[test]
+fn without_the_option_admission_hides_the_whole_path_as_before() {
+    let mut tree = j473();
+    let hidden = hide_unmodeled(&mut tree);
+    for path in [
+        APCIE,
+        PORT0,
+        "/arm-io/apcie/pci-bridge0/wlan",
+        "/arm-io/apcie/pci-bridge1",
+        "/arm-io/dart-apcie0",
+        "/arm-io/dart-apcie0/mapper-apcie0-wlan",
+    ] {
+        assert_eq!(compatible(&tree, path), None, "{path}");
+    }
+    assert!(tree.property(AMFM, IGNORE).is_some());
+    assert!(tree.property(WLAN, IGNORE).is_some());
+    assert!(tree.property(PORT0, "manual-enable").is_some());
+    assert!(hidden.iter().any(|entry| entry == APCIE));
+}
+
+#[test]
+fn the_port_stage_presents_port_0_alone_with_a_hidden_function() {
+    let mut tree = j473();
+    let mut hidden = hide_unmodeled(&mut tree);
+    let notes = admit_native_wifi(&mut tree, NativeWifi::Port, &mut hidden).unwrap();
+    assert_eq!(compatible(&tree, APCIE), Some(b"apcie,t8112\0".as_slice()));
+    assert_eq!(compatible(&tree, PORT0), Some(b"apcie-bridge\0".as_slice()));
+    assert!(tree.property(PORT0, "manual-enable").is_none());
+    assert!(tree.property(PORT0, "manual-enable-s2r").is_none());
+    assert!(tree.node("/arm-io/apcie/pci-bridge1").is_none());
+    assert!(
+        tree.node("/arm-io/apcie/pci-bridge0/bluetooth-pcie")
+            .is_none()
+    );
+    assert_eq!(compatible(&tree, "/arm-io/apcie/pci-bridge0/wlan"), None);
+    assert_eq!(
+        compatible(&tree, "/arm-io/dart-apcie0"),
+        Some(b"dart,t8110\0".as_slice())
+    );
+    assert_eq!(
+        compatible(&tree, "/arm-io/dart-apcie0/mapper-apcie0-wlan"),
+        Some(b"iommu-mapper\0".as_slice())
+    );
+    assert_eq!(
+        compatible(&tree, "/arm-io/dart-apcie0/mapper-apcie0-bt"),
+        None
+    );
+    assert_eq!(compatible(&tree, "/arm-io/dart-apcie1"), None);
+    assert!(
+        tree.property(AMFM, IGNORE).is_some(),
+        "no Wi-Fi client binds"
+    );
+    assert!(tree.property(WLAN, IGNORE).is_some());
+    assert!(notes.contains(&String::from("-/arm-io/apcie/pci-bridge1")));
+    assert!(notes.contains(&format!("{PORT0} -manual-enable")));
+    // The ledger keeps what stays hidden and loses what is visible or gone.
+    assert!(
+        !hidden
+            .iter()
+            .any(|entry| entry == APCIE || entry.starts_with("/arm-io/apcie/pci-bridge1"))
+    );
+    assert!(
+        hidden
+            .iter()
+            .any(|entry| entry == "/arm-io/apcie/pci-bridge0/wlan")
+    );
+    assert!(hidden.iter().any(|entry| entry == AMFM));
+}
+
+#[test]
+fn the_chip_stage_also_presents_the_function_and_its_platform_clients() {
+    let mut tree = j473();
+    let mut hidden = hide_unmodeled(&mut tree);
+    admit_native_wifi(&mut tree, NativeWifi::Chip, &mut hidden).unwrap();
+    assert_eq!(
+        compatible(&tree, "/arm-io/apcie/pci-bridge0/wlan"),
+        Some(b"wlan-pcie,bcm4387\0wlan-pcie,bcm\0".as_slice())
+    );
+    assert!(tree.property(AMFM, IGNORE).is_none());
+    assert!(tree.property(WLAN, IGNORE).is_none());
+    assert!(
+        !hidden
+            .iter()
+            .any(|entry| entry == AMFM || entry == WLAN || entry.ends_with("/wlan"))
+    );
+}
+
+#[test]
+fn a_tree_without_the_controller_is_left_unchanged() {
+    let mut tree = j473();
+    let mut hidden = hide_unmodeled(&mut tree);
+    tree.root.children[1]
+        .children
+        .retain(|child| child.name() != Some("dart-apcie0"));
+    let before = tree.clone();
+    let ledger = hidden.clone();
+    let error = admit_native_wifi(&mut tree, NativeWifi::Port, &mut hidden).unwrap_err();
+    assert_eq!(hidden, ledger);
+    assert!(error.contains("names DART 0x42"), "{error}");
+    assert_eq!(tree, before);
+}

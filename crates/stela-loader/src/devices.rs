@@ -93,6 +93,9 @@ use crate::apple_device_tree::{DeviceTree, Node};
 use alloc::{format, string::String, vec::Vec};
 use stela_soc_data::board;
 
+mod native_wifi;
+pub use native_wifi::{NativeWifi, admit_native_wifi};
+
 const COMPATIBLE: &str = "compatible";
 const ROLE: &str = "role";
 const GFX_ROLE: &[u8] = b"GFX\0";

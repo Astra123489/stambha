@@ -1,0 +1,213 @@
+//! The PCIe Wi-Fi path a boot presents with `--wifi-native-port` or
+//! `--wifi-native`: J473AP's real root complex and its port 0, admitted
+//! after ordinary admission hid them, since the machine models them
+//! (`stela_soc::apcie`) only for such a boot. Without either option the
+//! tree is left exactly as admission made it.
+//!
+//! What macOS 27.2 (26B123) needs and why:
+//! - `/arm-io/apcie` gets `apcie,t8112` back, which `AppleT8112PCIe` binds,
+//!   and `pci-bridge0` its `apcie-bridge`, which `ApplePCIEHostBridge` binds
+//!   on the root port.
+//! - Port 0 loses `manual-enable` and `manual-enable-s2r`.
+//!   `AppleEmbeddedPCIEPort::initWithAPCIeAndRegistryEntry` reads them
+//!   (0xfffffe000944e420..0x944e488) and `AppleEmbeddedPCIE::configure`
+//!   enables at boot only the ports `autoEnable` (0x...9456214) accepts,
+//!   then waits for their links (`_waitForLinkUp`, 0x...944337c). A
+//!   manual-enable port waits for a client's `PrtC` platform function,
+//!   which on J473AP only `AppleMultiFunctionManager` calls for the WLAN.
+//!   Without the property the controller trains port 0 itself.
+//! - The other root ports go: J473AP's port 1 (an ASM3142 xHCI) and port 2
+//!   (Ethernet) have no model, and each names its own DART
+//!   (`function-dart_*`) that admission hid; `initWithAPCIeAndRegistryEntry`
+//!   requires those functions (0x...9f9f76c..0x...9f9f81c).
+//! - Port 0's second function, `bluetooth-pcie`, goes: the guest's
+//!   Bluetooth stays on USB (`stela_soc::usb::hci`).
+//! - `dart-apcie0` and the mapper the Wi-Fi function's `iommu-parent`
+//!   names get `dart,t8110` and `iommu-mapper` back, so port 0's
+//!   `function-dart_*` reach a DART and the function's DMA a stream.
+//! - With `--wifi-native-port` the Wi-Fi child stays hidden and the port
+//!   presents a neutral function no driver claims. With `--wifi-native` the
+//!   child keeps `wlan-pcie,bcm4387`, and `/amfm` and `/arm-io/wlan` lose
+//!   `AAPL,ignore` so that `AppleBCMWLANBusInterfacePCIe`, `AppleOLYHAL` and
+//!   `AppleMultiFunctionManager` bind as on a Mac.
+use super::{COMPATIBLE, IGNORE, PHANDLE};
+use crate::apple_device_tree::{DeviceTree, Node};
+use alloc::{format, string::String, vec::Vec};
+
+const APCIE: &str = "/arm-io/apcie";
+const PORT0: &str = "/arm-io/apcie/pci-bridge0";
+const FUNCTION: &str = "wlan";
+const AMFM: &str = "/amfm";
+const WLAN: &str = "/arm-io/wlan";
+const MANUAL: [&str; 3] = [
+    "manual-enable",
+    "manual-enable-s2r",
+    "manual-enable-defer-scan",
+];
+
+/// How much of the PCIe Wi-Fi path a boot presents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeWifi {
+    /// The root complex and port 0 with a neutral function (M0).
+    Port,
+    /// The root complex, port 0 and the BCM4387 function, with the
+    /// platform nodes its drivers bind (M1 onward).
+    Chip,
+}
+
+/// Admit the PCIe Wi-Fi path `stage` names into an admitted tree, returning
+/// one ledger line per change. The admission ledger `hidden` loses the
+/// entries of what is visible again and of the nodes that went, so the
+/// PMGR's admission evidence (`PowerStates::apply_admission`) matches the
+/// tree. A tree that lacks any piece is left unchanged, as is `hidden`, and
+/// the reason returned.
+pub fn admit_native_wifi(
+    tree: &mut DeviceTree,
+    stage: NativeWifi,
+    hidden: &mut Vec<String>,
+) -> core::result::Result<Vec<String>, String> {
+    let mut edited = tree.clone();
+    let notes = admit(&mut edited, stage)?;
+    *tree = edited;
+    let admitted: Vec<&str> = notes
+        .iter()
+        .filter(|note| note.contains(" +compatible") || note.ends_with(IGNORE))
+        .filter_map(|note| note.split_once(' ').map(|(path, _)| path))
+        .collect();
+    hidden.retain(|entry| match entry.split_once(' ') {
+        Some((path, _)) => tree.node(path).is_some(),
+        None => tree.node(entry).is_some() && !admitted.contains(&entry.as_str()),
+    });
+    Ok(notes)
+}
+
+fn admit(tree: &mut DeviceTree, stage: NativeWifi) -> core::result::Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    let apcie = tree
+        .node_mut(APCIE)
+        .ok_or_else(|| format!("{APCIE} is not in the tree"))?;
+    if apcie
+        .property("reg")
+        .is_none_or(|reg| reg.value.len() < 11 * 16)
+    {
+        return Err(format!("{APCIE} has no port 0 registers"));
+    }
+    set_compatible(apcie, APCIE, b"apcie,t8112\0", &mut notes)?;
+    let removed: Vec<String> = apcie
+        .children
+        .iter()
+        .filter_map(|child| child.name())
+        .filter(|name| *name != "pci-bridge0")
+        .map(String::from)
+        .collect();
+    apcie
+        .children
+        .retain(|child| child.name() == Some("pci-bridge0"));
+    for name in removed {
+        notes.push(format!("-{APCIE}/{name}"));
+    }
+    let port = tree
+        .node_mut(PORT0)
+        .ok_or_else(|| format!("{PORT0} is not in the tree"))?;
+    if port.property("apcie-port").and_then(|p| p.as_u32()) != Some(0) {
+        return Err(format!("{PORT0} is not apcie-port 0"));
+    }
+    set_compatible(port, PORT0, b"apcie-bridge\0", &mut notes)?;
+    for name in MANUAL {
+        if port.remove_property(name).is_some() {
+            notes.push(format!("{PORT0} -{name}"));
+        }
+    }
+    let dart = port
+        .property("function-dart_self")
+        .and_then(|p| p.value.get(..4))
+        .map(|cell| u32::from_le_bytes(cell.try_into().expect("4 bytes")))
+        .ok_or_else(|| format!("{PORT0} names no DART"))?;
+    let removed: Vec<String> = port
+        .children
+        .iter()
+        .filter_map(|child| child.name())
+        .filter(|name| *name != FUNCTION)
+        .map(String::from)
+        .collect();
+    port.children.retain(|child| child.name() == Some(FUNCTION));
+    for name in removed {
+        notes.push(format!("-{PORT0}/{name}"));
+    }
+    let function = port
+        .child_mut(FUNCTION)
+        .ok_or_else(|| format!("{PORT0} has no {FUNCTION} function"))?;
+    let mapper = function
+        .property("iommu-parent")
+        .and_then(|p| p.as_u32())
+        .ok_or_else(|| format!("{PORT0}/{FUNCTION} has no iommu-parent"))?;
+    let path = format!("{PORT0}/{FUNCTION}");
+    match stage {
+        NativeWifi::Port => {
+            if function.remove_property(COMPATIBLE).is_some() {
+                notes.push(format!("{path} -compatible"));
+            }
+        }
+        NativeWifi::Chip => set_compatible(
+            function,
+            &path,
+            b"wlan-pcie,bcm4387\0wlan-pcie,bcm\0",
+            &mut notes,
+        )?,
+    }
+    let dart_path = path_of(&tree.root, "", dart)
+        .ok_or_else(|| format!("{PORT0} names DART {dart:#x}, which is not in the tree"))?;
+    let dart_node = tree.node_mut(&dart_path).expect("found path");
+    set_compatible(dart_node, &dart_path, b"dart,t8110\0", &mut notes)?;
+    let mapper_name = dart_node
+        .children
+        .iter()
+        .find(|child| child.property(PHANDLE).and_then(|p| p.as_u32()) == Some(mapper))
+        .and_then(|child| child.name())
+        .map(String::from)
+        .ok_or_else(|| format!("{path} iommu-parent {mapper:#x} is not a mapper of {dart_path}"))?;
+    let mapper_node = dart_node.child_mut(&mapper_name).expect("found child");
+    set_compatible(
+        mapper_node,
+        &format!("{dart_path}/{mapper_name}"),
+        b"iommu-mapper\0",
+        &mut notes,
+    )?;
+    if stage == NativeWifi::Chip {
+        for path in [AMFM, WLAN] {
+            let node = tree
+                .node_mut(path)
+                .ok_or_else(|| format!("{path} is not in the tree"))?;
+            if node.remove_property(IGNORE).is_some() {
+                notes.push(format!("{path} -{IGNORE}"));
+            }
+        }
+    }
+    Ok(notes)
+}
+
+/// Give `node` `compatible` `value`, noting it when it changes.
+fn set_compatible(
+    node: &mut Node,
+    path: &str,
+    value: &[u8],
+    notes: &mut Vec<String>,
+) -> core::result::Result<(), String> {
+    if node.property(COMPATIBLE).is_some_and(|p| p.value == value) {
+        return Ok(());
+    }
+    node.set_property(COMPATIBLE, value.to_vec())
+        .map_err(|error| format!("{path}: {error:?}"))?;
+    let shown =
+        core::str::from_utf8(value.split(|&b| b == 0).next().unwrap_or_default()).unwrap_or("?");
+    notes.push(format!("{path} +compatible {shown}"));
+    Ok(())
+}
+
+/// The path of the node whose phandle is `phandle`.
+fn path_of(node: &Node, path: &str, phandle: u32) -> Option<String> {
+    super::path_of(node, path, phandle)
+}
+
+#[cfg(test)]
+mod tests;

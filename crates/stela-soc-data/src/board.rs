@@ -90,6 +90,11 @@ mod display_topology;
 use display_topology::dcp_device;
 pub use display_topology::{DcpController, DcpMapperRoute};
 mod dart_topology;
+mod pcie_topology;
+use pcie_topology::pcie_controller;
+pub use pcie_topology::{
+    APCIE, APCIE_BRIDGE, EndpointKind, PcieController, PcieEndpoint, PciePort, WLAN_PCIE,
+};
 mod dma_routes;
 #[cfg(test)]
 use dart_topology::iommu;
@@ -492,6 +497,8 @@ pub struct Board {
     pub io_access_controller: Option<MemoryController>,
     /// Every supported native DART group, preserving DT traversal order.
     pub darts: Vec<Iommu>,
+    /// `/arm-io/apcie`, when the DeviceTree keeps it ([`PcieController`]).
+    pub pcie: Option<PcieController>,
     /// `/arm-io/aes`, an `aes,s8000`, when the DeviceTree keeps it.
     pub aes: Option<AesEngine>,
     /// ANS2 and its SART, if an input tree explicitly presents the device.
@@ -934,6 +941,7 @@ pub fn board(tree: &[u8]) -> Result<Board> {
     let gfx = gfx_controller(&io, &extent, chip_id)?;
     let sep = sep_device(&root, &io, &extent, &darts)?;
     let usbs = usb_controllers(&io, &extent, &darts)?;
+    let pcie = pcie_controller(&io, &extent, &darts)?;
     let power_states = power_states(&root, &extent, chip_id)?;
     let PmgrRegisters {
         refusals: mut pmgr_refusals,
@@ -998,6 +1006,7 @@ pub fn board(tree: &[u8]) -> Result<Board> {
         gfx,
         sep,
         usbs,
+        pcie,
         power_states,
         pmgr_refusals,
         memory_cache,

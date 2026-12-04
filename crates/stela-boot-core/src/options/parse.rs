@@ -328,6 +328,8 @@ impl ParseState<'_> {
             }
             BLUETOOTH_TRACE => options.bluetooth_trace = true,
             BLUETOOTH_LEND => options.bluetooth_lend = true,
+            WIFI_NATIVE => options.wifi_native = true,
+            WIFI_NATIVE_PORT => options.wifi_native_port = true,
             AUDIO => flag(&mut options.audio, Error::DuplicateAudio)?,
             NO_AUDIO => flag(&mut options.no_audio, Error::DuplicateNoAudio)?,
             NO_BLUETOOTH_LEND => flag(

@@ -1129,6 +1129,32 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
             ));
         }
     }
+    // The PCIe Wi-Fi path, only when asked for: the board below then places
+    // the root complex (`stela_soc::apcie`). Set in the boot's own tree like
+    // the sleep refusal below.
+    if let Some(assigned) = &mut assigned
+        && let Some(stage) = native_wifi_stage(options)
+    {
+        match stela_loader::devices::admit_native_wifi(
+            &mut assigned.tree,
+            stage,
+            &mut hidden_devices,
+        ) {
+            Ok(notes) => {
+                output::arguments(format_args!(
+                    "WIFI NATIVE {stage:?}: Apple's PCIe root complex and its port 0 are \
+                     presented ({} DeviceTree changes)\n",
+                    notes.len()
+                ));
+                for note in notes {
+                    output::arguments(format_args!("WIFI NATIVE dt {note}\n"));
+                }
+            }
+            Err(reason) => output::arguments(format_args!(
+                "WIFI NATIVE off: {reason}; the DeviceTree stays as admitted\n"
+            )),
+        }
+    }
     // Set in the boot's own tree, not the bundle's, so no bundle revision
     // changes and a bundle already on a stick takes it too.
     if let Some(assigned) = &mut assigned {
@@ -3899,5 +3925,18 @@ fn start_devices(
         guest_network,
         host_disks,
         fdr: fdr_device,
+    }
+}
+
+/// The PCIe Wi-Fi stage a boot's options ask for: `--wifi-native` presents
+/// the BCM4387 function, `--wifi-native-port` the neutral one; neither, none.
+fn native_wifi_stage(options: &Options) -> Option<stela_loader::devices::NativeWifi> {
+    use stela_loader::devices::NativeWifi;
+    if options.wifi_native {
+        Some(NativeWifi::Chip)
+    } else if options.wifi_native_port {
+        Some(NativeWifi::Port)
+    } else {
+        None
     }
 }
