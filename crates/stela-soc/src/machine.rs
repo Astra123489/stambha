@@ -37,7 +37,10 @@ pub use crate::usb::{
     ecm::Counters as UsbNetworkCounters,
     hci::{
         Counters as UsbBluetoothCounters, Outbound, Traced as UsbBluetoothTrace,
-        bridge::{Counters as UsbBluetoothLendCounters, Fallback as UsbBluetoothFallback},
+        bridge::{
+            Counters as UsbBluetoothLendCounters, Fallback as UsbBluetoothFallback,
+            Note as UsbBluetoothNote,
+        },
         capture::Captured as UsbBluetoothCaptured,
     },
     host::{Descriptor as UsbDescriptor, MuxEndpoints},
@@ -424,7 +427,11 @@ pub enum UsbBluetooth {
     /// controllers lent behind it (`crate::usb::hci::bridge`): the model
     /// answers its vendor commands, the host's controller the standard ones
     /// listed, and the model everything once the host's fails or stalls.
-    Bridged,
+    /// The address is the host controller's own, in HCI order, when its
+    /// driver read it: the model's power-on address then, so the guest
+    /// keeps the address its pairings are bound to even when the bridge
+    /// falls back before it reads it; otherwise the board's model address.
+    Bridged(Option<[u8; 6]>),
 }
 
 impl UsbCables {

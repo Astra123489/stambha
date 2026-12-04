@@ -21,9 +21,11 @@
 //!   parameters cannot change while it does), then given the parameters,
 //!   then started, with the guest's duplicate filter.
 //! - The controller scans from its own public address and with no accept
-//!   list: the guest's random address and accept list are the shadow's,
-//!   which milestone 2 does not lend, so the controller reports every
-//!   advertiser and the host filters.
+//!   list, so it reports every advertiser and the host filters. The
+//!   guest's random address reaches the controller too (milestone 3), for
+//!   the connections the guest initiates from it: the shadow takes it only
+//!   while the guest neither scans, advertises nor initiates, and the
+//!   controller's scan, if it may still run, is stopped first.
 //! - The guest gets the shadow's answer to its command once every step is
 //!   answered. A step the controller refuses falls the bridge back to the
 //!   model, as a forwarded command's error does, but for Command Disallowed
@@ -44,6 +46,8 @@ use alloc::{collections::VecDeque, vec, vec::Vec};
 /// LE Set Scan Parameters and LE Set Scan Enable (7.8.10, 7.8.11).
 pub const SET_SCAN_PARAMETERS: u16 = 0x200b;
 pub const SET_SCAN_ENABLE: u16 = 0x200c;
+/// LE Set Random Address (7.8.4).
+pub const SET_RANDOM_ADDRESS: u16 = 0x2005;
 /// Apple's multi-core scan parameters and enable.
 const MULTI_CORE_PARAMETERS: u16 = 0xfe37;
 const MULTI_CORE_ENABLE: u16 = 0xfe29;
@@ -98,6 +102,11 @@ impl Running {
 pub enum Request {
     Start(Running),
     Stop,
+    /// LE Set Random Address (7.8.4), which the shadow took, so the
+    /// guest's scan, advertising and initiating are off: the controller
+    /// takes the address too, for the connections the guest initiates from
+    /// it, its scan stopped first if it may still run.
+    Address([u8; 6]),
 }
 
 /// The steps of a scan change: the controller's commands still to send,
@@ -163,6 +172,7 @@ impl Scan {
                     duplicates_filtered: p[0] & 2 != 0,
                 }),
             }),
+            SET_RANDOM_ADDRESS => Some(Request::Address(p.try_into().ok()?)),
             SET_SCAN_ENABLE if p.len() == 2 => Some(match p[0] {
                 0 => Request::Stop,
                 _ => Request::Start(Running {
@@ -191,6 +201,9 @@ impl Scan {
         let mut rest = VecDeque::new();
         if self.chip.is_some() {
             rest.push_back(policy::scan_command(SET_SCAN_ENABLE, &[0, 0]));
+        }
+        if let Request::Address(address) = request {
+            rest.push_back(policy::scan_command(SET_RANDOM_ADDRESS, &address));
         }
         if let Request::Start(running) = request {
             let p = running.parameters;

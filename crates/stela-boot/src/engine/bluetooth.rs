@@ -36,15 +36,15 @@ use stela_boot_core::options::System;
 use stela_drivers::{
     bluetooth::{bcm4377, intel_pcie},
     probe::native::{Bcm4377, IntelBluetooth, PcieController, PcieHci},
-    usb::bluetooth::{Packet, UsbHci},
+    usb::bluetooth::{InitializationReport, Packet, UsbHci},
 };
 use stela_soc::{
     machine::{
         AppleDevices, Outbound, UsbBluetooth, UsbBluetoothCaptured, UsbBluetoothCounters,
-        UsbBluetoothFallback, UsbBluetoothLendCounters, UsbBluetoothTrace,
+        UsbBluetoothFallback, UsbBluetoothLendCounters, UsbBluetoothNote, UsbBluetoothTrace,
     },
     usb::hci::{
-        bridge::{HostController, Link},
+        bridge::{HostController, Link, notes},
         capture::LOG_PREFIX,
     },
 };
@@ -164,24 +164,26 @@ pub struct HostBluetooth {
     restarts: u64,
     /// What the log said of the lent controller's LE scan.
     le: LeLog,
+    /// The lent controller's pairing log, to report.
+    notes: Vec<UsbBluetoothNote>,
 }
 
 /// What the log said of a lent controller's LE scan: the last scan it
-/// named, whether that scan is still on, and the reports and refused
-/// connections it counted.
+/// named, whether that scan is still on, and the reports it counted; and of
+/// its connections, the count of opened, closed and ended ones it said.
 #[derive(Default)]
 struct LeLog {
     scans: u64,
     on: bool,
     reports: (u64, u64),
-    refused: u64,
+    connections: (u64, u64, u64),
 }
 
 impl LeLog {
     /// The lines for what changed in `lend`: each scan's start and stop
     /// (all at first, then sparsely), the reports' counts each time they
-    /// doubled and at each stop logged, and refused LE connections, the
-    /// first and then at each power of two.
+    /// doubled and at each stop logged, and the connections' counts each
+    /// time one opens, closes or a fallback ends one.
     fn report(&mut self, lend: &UsbBluetoothLendCounters) {
         use stela_boot_core::guest_bluetooth as lines;
         if lend.le_scans > self.scans {
@@ -220,14 +222,26 @@ impl LeLog {
                 lines::le_reports_line(reports.0, reports.1)
             ));
         }
-        if lend.le_connections_refused > self.refused {
-            self.refused = lend.le_connections_refused;
-            if self.refused.is_power_of_two() {
-                output::arguments(format_args!(
-                    "{}",
-                    lines::le_connection_refused_line(self.refused)
-                ));
-            }
+        let acl = lend.acl;
+        let connections = (acl.opened, acl.closed, lend.connections_ended);
+        if connections != self.connections {
+            self.connections = connections;
+            output::arguments(format_args!(
+                "{}",
+                lines::connections_line(
+                    lend.connections,
+                    acl.opened,
+                    acl.closed,
+                    lend.connections_ended,
+                    [
+                        acl.to_chip,
+                        acl.packets_out,
+                        acl.to_guest,
+                        acl.dropped_in,
+                        acl.dropped_out
+                    ],
+                )
+            ));
         }
     }
 }
@@ -327,6 +341,7 @@ impl HostBluetooth {
             address_differs: false,
             restarts: 0,
             le: LeLog::default(),
+            notes: Vec::new(),
         })
     }
 
@@ -352,6 +367,7 @@ impl HostBluetooth {
             address_differs: false,
             restarts: 0,
             le: LeLog::default(),
+            notes: Vec::new(),
         }
     }
 
@@ -384,6 +400,9 @@ impl HostBluetooth {
             Some(mut lent) if lend => {
                 let line = stela_boot_core::guest_bluetooth::lend_line(&lent.location);
                 output::arguments(format_args!("{line}"));
+                let address = lent.chip_address().map(|a| notes::peer(&a));
+                let line = stela_boot_core::guest_bluetooth::lend_address_line(address.as_deref());
+                output::arguments(format_args!("{line}"));
                 lent.lent = true;
                 lent
             }
@@ -404,10 +423,24 @@ impl HostBluetooth {
         Some(guest)
     }
 
+    /// The controller's own address, in HCI order, as its driver read it
+    /// when it initialized it; `None` for a driver that reads none.
+    fn chip_address(&self) -> Option<[u8; 6]> {
+        let Controller::Usb(hci) = &self.controller else {
+            return None;
+        };
+        match hci.initialization()? {
+            Ok(InitializationReport::Realtek(report)) => Some(report.address),
+            Ok(InitializationReport::Broadcom(report)) => Some(report.address),
+            Ok(InitializationReport::MediaTek(report)) => Some(report.address),
+            _ => None,
+        }
+    }
+
     /// The guest's USB function for this controller.
     pub fn kind(&self) -> UsbBluetooth {
         match self.controller {
-            _ if self.lent => UsbBluetooth::Bridged,
+            _ if self.lent => UsbBluetooth::Bridged(self.chip_address()),
             Controller::Modeled => UsbBluetooth::Model,
             _ => UsbBluetooth::Host,
         }
@@ -424,6 +457,7 @@ impl HostBluetooth {
         }
         if self.lent {
             self.lend = devices.bluetooth_lend();
+            self.notes.extend(devices.bluetooth_notes());
         }
         // Asked at the first service turn, before the guest's USB stack
         // can configure the function.
@@ -477,6 +511,11 @@ impl HostBluetooth {
         }
         if self.lent {
             self.le.report(&lend);
+        }
+        // Bounded by the bridge (`notes::NOTES` a boot).
+        for note in self.notes.drain(..) {
+            let prefix = stela_boot_core::guest_bluetooth::PAIRING_PREFIX;
+            output::arguments(format_args!("{prefix}{note}\n"));
         }
         if differs && !self.address_differs {
             self.address_differs = true;

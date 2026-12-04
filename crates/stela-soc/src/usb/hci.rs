@@ -46,7 +46,9 @@
 //!   (`--bluetooth-lend`): the same identity, with the [`bridge`] deciding
 //!   for each command whether a shadow of the model answers it or the host's
 //!   controller does, and falling back to the model when the controller
-//!   fails or stalls. No vendor command reaches the host's controller.
+//!   fails or stalls. No vendor command reaches the host's controller. The
+//!   ACL data of the controller's connections cross both ways
+//!   (`bridge::acl`); every other handle's are the shadow's.
 //!
 //! The configuration also carries the standard synchronous interface (Vol 4
 //! Part B 2.1.1): interface 1, alternate settings 0-5, each with an
@@ -574,6 +576,16 @@ impl Hci {
             .unwrap_or_default()
     }
 
+    /// The bridge's pairing log since it was last taken; none unless
+    /// bridged.
+    pub fn take_notes(&mut self) -> Vec<bridge::Note> {
+        self.state
+            .bridge
+            .as_mut()
+            .map(|bridge| bridge.take_notes())
+            .unwrap_or_default()
+    }
+
     /// Why the bridge fell back to the model, once it has.
     pub fn fallback(&self) -> Option<bridge::Fallback> {
         self.state.bridge.as_ref()?.fallen()
@@ -654,15 +666,16 @@ impl Hci {
     }
 
     /// ACL data from the host's controller for the guest, dropped as an
-    /// event is, and always behind a bridge, which in milestone 1 lends no
-    /// connection (`bridge::Bridge::chip_acl`).
+    /// event is, and behind a bridge unless it is for one of the
+    /// controller's connections the guest was told of
+    /// (`bridge::Bridge::chip_acl`).
     pub fn deliver_acl(&mut self, packet: &[u8]) {
         if !self.up() {
             return;
         }
         let state = &mut self.state;
         if let Some(bridge) = state.bridge.as_mut() {
-            let passes = bridge.chip_acl();
+            let passes = bridge.chip_acl(packet);
             state.captured(capture::Direction::FromChip, capture::Kind::Acl, packet);
             if !passes {
                 return;
@@ -769,6 +782,7 @@ impl State {
         let answers = steps.iter().any(|step| match step {
             bridge::Step::Guest(event) => answered_opcode(event) == Some(opcode),
             bridge::Step::Chip(_) => true,
+            bridge::Step::ChipAcl(_) => false,
         });
         self.steps(steps);
         // Host Number Of Completed Packets, answered by no event.
@@ -797,6 +811,11 @@ impl State {
                     let command = command.into_bytes();
                     self.captured(capture::Direction::ToChip, capture::Kind::Command, &command);
                     self.outbound.push_back(Outbound::Command(command));
+                }
+                bridge::Step::ChipAcl(packet) => {
+                    self.captured(capture::Direction::ToChip, capture::Kind::Acl, &packet);
+                    self.counters.acl_to_host += 1;
+                    self.outbound.push_back(Outbound::Acl(packet));
                 }
             }
         }
@@ -911,10 +930,11 @@ impl State {
             if self.model.is_some() {
                 self.modeled_acl(&packet);
             } else if let Some(bridge) = self.bridge.as_mut() {
-                // Milestone 1 lends no connection: the shadow owns every
-                // one, so it returns the buffer as the model does.
-                self.counters.acl_discarded += 1;
-                let steps = bridge.acl(&packet);
+                // For one of the controller's connections it waits for the
+                // controller's buffers; for any other handle the shadow
+                // returns the buffer, as the model does.
+                let (steps, local) = bridge.acl(&packet);
+                self.counters.acl_discarded += u64::from(local);
                 self.steps(steps);
             } else {
                 self.counters.acl_to_host += 1;

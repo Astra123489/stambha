@@ -17,6 +17,16 @@
 //! stall at a command, refuse one, fail as a transport, and send what
 //! Realtek firmware may after a reset (a vendor event and credits alone).
 //! It implements [`HostController`], with the test's clock.
+//!
+//! For milestone 3 it connects and pairs as a controller does with a
+//! device in range: a page or LE connection to a responder or advertiser
+//! completes with a handle, an incoming connection can be scripted
+//! ([`Chip::incoming`]), and classic Secure Simple Pairing runs as Just
+//! Works (Link Key Request, IO Capability Request and Response, User
+//! Confirmation Request, then Simple Pairing Complete, Link Key
+//! Notification and Authentication Complete), or with a stored key; it
+//! encrypts, disconnects, and returns the buffer of each ACL packet it
+//! takes with Number Of Completed Packets unless told to hold them.
 use super::link::{HostController, Packet};
 use crate::{counter::FREQUENCY_HZ, usb::hci::Outbound};
 use alloc::{string::String, vec, vec::Vec};
@@ -34,6 +44,24 @@ const UNKNOWN_COMMAND: u8 = 0x01;
 const PAGE_TIMEOUT: u8 = 0x04;
 const COMMAND_DISALLOWED: u8 = 0x0c;
 const INVALID_PARAMETERS: u8 = 0x12;
+const UNKNOWN_CONNECTION: u8 = 0x02;
+const CONNECTION_COMPLETE: u8 = 0x03;
+const CONNECTION_REQUEST: u8 = 0x04;
+const DISCONNECTION_COMPLETE: u8 = 0x05;
+const AUTHENTICATION_COMPLETE: u8 = 0x06;
+const ENCRYPTION_CHANGE: u8 = 0x08;
+const NUMBER_OF_COMPLETED_PACKETS: u8 = 0x13;
+const LINK_KEY_REQUEST: u8 = 0x17;
+const LINK_KEY_NOTIFICATION: u8 = 0x18;
+const IO_CAPABILITY_REQUEST: u8 = 0x31;
+const IO_CAPABILITY_RESPONSE: u8 = 0x32;
+const USER_CONFIRMATION_REQUEST: u8 = 0x33;
+const SIMPLE_PAIRING_COMPLETE: u8 = 0x36;
+/// The link key Just Works gives in the tests, and its type (unauthenticated
+/// P-192).
+pub const LINK_KEY: [u8; 16] = [0x5a; 16];
+/// The numeric comparison value the tests' pairings show.
+pub const VALUE: u32 = 123_456;
 /// System counts in a baseband slot, 625 us, and an inquiry length unit.
 const SLOT: u64 = FREQUENCY_HZ * 625 / 1_000_000;
 const INQUIRY_UNIT: u64 = 2048 * SLOT;
@@ -223,6 +251,17 @@ enum Tag {
     Inquiry,
     Name,
     Scan,
+    Connection,
+    /// ACL data for the host.
+    Acl,
+}
+
+/// One of the controller's connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connection {
+    pub handle: u16,
+    pub peer: [u8; 6],
+    pub le: bool,
 }
 
 /// The stand-in controller.
@@ -268,6 +307,16 @@ pub struct Chip {
     written: Vec<(u16, Vec<u8>)>,
     local_name: Vec<u8>,
     eir: Vec<u8>,
+    /// Its connections, and the next handle it gives.
+    pub connections: Vec<Connection>,
+    next_handle: u16,
+    /// LE Read Buffer Size's return parameters.
+    pub le_buffers: [u8; 3],
+    /// Whether it holds the buffers of the ACL data it takes, giving no
+    /// Number Of Completed Packets.
+    pub hold_acl: bool,
+    /// The random address the host set.
+    pub random_address: Option<[u8; 6]>,
 }
 
 impl Chip {
@@ -297,7 +346,81 @@ impl Chip {
             written: Vec::new(),
             local_name: vec![0; 248],
             eir: vec![0; 241],
+            connections: Vec::new(),
+            next_handle: 0x000b,
+            le_buffers: [0xfb, 0x00, 0x08],
+            hold_acl: false,
+            random_address: None,
         }
+    }
+
+    /// The connection with `handle`, or to `peer`.
+    fn by_handle(&self, handle: u16) -> Option<Connection> {
+        self.connections
+            .iter()
+            .copied()
+            .find(|c| c.handle == handle)
+    }
+
+    fn by_peer(&self, peer: &[u8]) -> Option<Connection> {
+        self.connections.iter().copied().find(|c| c.peer == peer)
+    }
+
+    /// A new connection to `peer`.
+    fn connect(&mut self, peer: [u8; 6], le: bool) -> Connection {
+        let connection = Connection {
+            handle: self.next_handle,
+            peer,
+            le,
+        };
+        self.next_handle += 1;
+        self.connections.push(connection);
+        connection
+    }
+
+    /// `peer` asks to connect: a Connection Request now.
+    pub fn incoming(&mut self, peer: [u8; 6], class: [u8; 3]) {
+        let mut p = peer.to_vec();
+        p.extend_from_slice(&class);
+        p.push(0x01);
+        self.schedule(0, Tag::Connection, event(CONNECTION_REQUEST, &p));
+    }
+
+    /// An event of the controller's own, now.
+    pub fn inject(&mut self, event: Vec<u8>) {
+        self.schedule(0, Tag::Connection, event);
+    }
+
+    /// ACL data from a peer, now.
+    pub fn inject_acl(&mut self, packet: Vec<u8>) {
+        self.schedule(0, Tag::Acl, packet);
+    }
+
+    fn connection_complete(&mut self, status: u8, peer: [u8; 6]) {
+        let handle = match status {
+            SUCCESS => self.connect(peer, false).handle,
+            _ => 0,
+        };
+        let mut p = vec![status];
+        p.extend_from_slice(&handle.to_le_bytes());
+        p.extend_from_slice(&peer);
+        p.extend_from_slice(&[0x01, 0x00]);
+        self.schedule(RESPONSE, Tag::Connection, event(CONNECTION_COMPLETE, &p));
+    }
+
+    /// Authentication Complete for `connection`.
+    fn authenticated(&mut self, connection: Connection) {
+        let mut p = vec![SUCCESS];
+        p.extend_from_slice(&connection.handle.to_le_bytes());
+        self.schedule(
+            RESPONSE,
+            Tag::Connection,
+            event(AUTHENTICATION_COMPLETE, &p),
+        );
+    }
+
+    fn by_address(&self, p: &[u8], code: u8) -> Vec<u8> {
+        event(code, &p[..6])
     }
 
     /// Opcodes of the commands it was sent.
@@ -430,6 +553,8 @@ impl Chip {
                 self.written.clear();
                 self.scheduled.clear();
                 self.scanning = None;
+                self.connections.clear();
+                self.random_address = None;
                 self.local_name = vec![0; 248];
                 self.eir = vec![0; 241];
                 let mut events = self.ok(opcode, &[]);
@@ -469,7 +594,147 @@ impl Chip {
             }
             0x1005 => self.ok(opcode, &self.buffers),
             0x1009 => self.ok(opcode, &ADDRESS),
-            0x2002 => self.ok(opcode, &[0xfb, 0x00, 0x08]),
+            0x2002 => self.ok(opcode, &self.le_buffers),
+            0x2005 => {
+                self.random_address = Some(p[..6].try_into().expect("an address"));
+                self.ok(opcode, &[])
+            }
+            0x200f => self.ok(opcode, &[8]),
+            0x2010..=0x2012 => self.ok(opcode, &[]),
+            // Create Connection: a device in range answers the page.
+            0x0405 => {
+                let peer: [u8; 6] = p[..6].try_into().expect("an address");
+                let status = match self.air.iter().any(|r| r.address == peer) {
+                    true => SUCCESS,
+                    false => PAGE_TIMEOUT,
+                };
+                self.connection_complete(status, peer);
+                vec![self.status(opcode, SUCCESS)]
+            }
+            0x0408 => {
+                let peer: [u8; 6] = p[..6].try_into().expect("an address");
+                self.ok(opcode, &peer)
+            }
+            0x0409 => {
+                let peer: [u8; 6] = p[..6].try_into().expect("an address");
+                self.connection_complete(SUCCESS, peer);
+                vec![self.status(opcode, SUCCESS)]
+            }
+            0x040a => {
+                let peer: [u8; 6] = p[..6].try_into().expect("an address");
+                self.connection_complete(p[6], peer);
+                vec![self.status(opcode, SUCCESS)]
+            }
+            0x0406 => {
+                let handle = u16::from_le_bytes([p[0], p[1]]);
+                if self.by_handle(handle).is_none() {
+                    return vec![self.status(opcode, UNKNOWN_CONNECTION)];
+                }
+                self.connections.retain(|c| c.handle != handle);
+                let mut q = vec![SUCCESS];
+                q.extend_from_slice(&handle.to_le_bytes());
+                q.push(0x16);
+                self.schedule(RESPONSE, Tag::Connection, event(DISCONNECTION_COMPLETE, &q));
+                vec![self.status(opcode, SUCCESS)]
+            }
+            // Authentication: the host's link key first.
+            0x0411 => {
+                let handle = u16::from_le_bytes([p[0], p[1]]);
+                let Some(connection) = self.by_handle(handle) else {
+                    return vec![self.status(opcode, UNKNOWN_CONNECTION)];
+                };
+                let request = event(LINK_KEY_REQUEST, &connection.peer);
+                self.schedule(RESPONSE, Tag::Connection, request);
+                vec![self.status(opcode, SUCCESS)]
+            }
+            // A stored key authenticates at once; none starts Secure
+            // Simple Pairing with the host's IO capabilities.
+            0x040b | 0x040c => {
+                let Some(connection) = self.by_peer(&p[..6]) else {
+                    return vec![self.complete(opcode, UNKNOWN_CONNECTION, &p[..6])];
+                };
+                if opcode == 0x040b {
+                    self.authenticated(connection);
+                } else {
+                    let request = self.by_address(&p, IO_CAPABILITY_REQUEST);
+                    self.schedule(RESPONSE, Tag::Connection, request);
+                }
+                self.ok(opcode, &p[..6])
+            }
+            // The device has no input or output: Just Works, whose value
+            // the host confirms.
+            0x042b => {
+                let mut response = p[..6].to_vec();
+                response.extend_from_slice(&[0x03, 0x00, 0x00]);
+                self.schedule(
+                    RESPONSE,
+                    Tag::Connection,
+                    event(IO_CAPABILITY_RESPONSE, &response),
+                );
+                let mut confirm = p[..6].to_vec();
+                confirm.extend_from_slice(&VALUE.to_le_bytes());
+                self.schedule(
+                    RESPONSE,
+                    Tag::Connection,
+                    event(USER_CONFIRMATION_REQUEST, &confirm),
+                );
+                self.ok(opcode, &p[..6])
+            }
+            0x042c => {
+                let Some(connection) = self.by_peer(&p[..6]) else {
+                    return vec![self.complete(opcode, UNKNOWN_CONNECTION, &p[..6])];
+                };
+                let mut complete = vec![SUCCESS];
+                complete.extend_from_slice(&connection.peer);
+                self.schedule(
+                    RESPONSE,
+                    Tag::Connection,
+                    event(SIMPLE_PAIRING_COMPLETE, &complete),
+                );
+                let mut key = connection.peer.to_vec();
+                key.extend_from_slice(&LINK_KEY);
+                key.push(0x04);
+                self.schedule(
+                    RESPONSE,
+                    Tag::Connection,
+                    event(LINK_KEY_NOTIFICATION, &key),
+                );
+                self.authenticated(connection);
+                self.ok(opcode, &p[..6])
+            }
+            0x0413 | 0x2019 => {
+                let handle = u16::from_le_bytes([p[0], p[1]]);
+                if self.by_handle(handle).is_none() {
+                    return vec![self.status(opcode, UNKNOWN_CONNECTION)];
+                }
+                let mut change = vec![SUCCESS];
+                change.extend_from_slice(&handle.to_le_bytes());
+                change.push(1);
+                self.schedule(RESPONSE, Tag::Connection, event(ENCRYPTION_CHANGE, &change));
+                vec![self.status(opcode, SUCCESS)]
+            }
+            // Reads of a connection: its handle, then zeros.
+            0x0809 | 0x1405 | 0x1408 => self.ok(opcode, &[p[0], p[1], 0]),
+            0x080c | 0x0c36 => self.ok(opcode, &[p[0], p[1], 0, 0]),
+            0x080d | 0x0c37 | 0x201a | 0x201b => self.ok(opcode, &[p[0], p[1]]),
+            0x041b | 0x041d | 0x041f | 0x2013 | 0x2016 | 0x040f => {
+                vec![self.status(opcode, SUCCESS)]
+            }
+            // LE Create Connection: an advertiser in range connects.
+            0x200d => {
+                let peer: [u8; 6] = p[6..12].try_into().expect("an address");
+                if self.advertisers.iter().any(|a| a.address == peer) {
+                    let connection = self.connect(peer, true);
+                    let mut q = vec![0x01, SUCCESS];
+                    q.extend_from_slice(&connection.handle.to_le_bytes());
+                    q.extend_from_slice(&[0x00, p[5]]);
+                    q.extend_from_slice(&peer);
+                    q.extend_from_slice(&[0x18, 0, 0, 0, 0xf4, 0x01, 0]);
+                    self.schedule(RESPONSE, Tag::Connection, event(LE_META, &q));
+                }
+                vec![self.status(opcode, SUCCESS)]
+            }
+            0x200e => vec![self.complete(opcode, COMMAND_DISALLOWED, &[])],
             0x2003 => self.ok(opcode, &LE_FEATURES),
             // LE Set Scan Parameters (7.8.10): not while scanning.
             0x200b => {
@@ -542,7 +807,21 @@ impl HostController for Chip {
                     self.schedule(0, Tag::Answer, event);
                 }
             }
-            Outbound::Acl(bytes) => self.acl.push(bytes.clone()),
+            Outbound::Acl(bytes) => {
+                self.acl.push(bytes.clone());
+                if !self.hold_acl {
+                    let mut p = vec![1];
+                    p.extend_from_slice(
+                        &(u16::from_le_bytes([bytes[0], bytes[1]]) & 0x0fff).to_le_bytes(),
+                    );
+                    p.extend_from_slice(&[1, 0]);
+                    self.schedule(
+                        RESPONSE,
+                        Tag::Connection,
+                        event(NUMBER_OF_COMPLETED_PACKETS, &p),
+                    );
+                }
+            }
         }
         Ok(true)
     }
@@ -562,7 +841,10 @@ impl HostController for Chip {
         Ok(self
             .scheduled
             .drain(..due)
-            .map(|(_, _, event)| Packet::Event(event))
+            .map(|(_, tag, packet)| match tag {
+                Tag::Acl => Packet::Acl(packet),
+                _ => Packet::Event(packet),
+            })
             .collect())
     }
 }

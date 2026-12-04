@@ -40,6 +40,7 @@ fn events(steps: Vec<Step>) -> Vec<Vec<u8>> {
         .map(|step| match step {
             Step::Guest(event) => event,
             Step::Chip(command) => panic!("{:#06x} went to the chip", command.opcode()),
+            Step::ChipAcl(data) => panic!("{data:02x?} went to the chip"),
         })
         .collect()
 }
@@ -95,9 +96,9 @@ fn vendor_and_unlisted_commands_are_the_shadows() {
             }
         }
     }
-    // A standard command not on the list.
-    let scan = events(bridge.command(&packet(0x0c1a, &[3]), 0));
-    assert_eq!(scan, [complete(0x0c1a, 1, 0, &[])]);
+    // A standard command not on the list: host flow control.
+    let flow = events(bridge.command(&packet(0x0c31, &[0]), 0));
+    assert_eq!(flow, [complete(0x0c31, 1, 0, &[])]);
     assert_eq!(bridge.counters().forwarded, 0);
     assert_eq!(bridge.fallen(), None);
 }
@@ -347,9 +348,19 @@ fn exchange(bridge: &mut Bridge, chip: &mut Chip, command: &[u8]) -> Vec<Vec<u8>
                     steps.extend(bridge.chip_event(&event, 0));
                 }
             }
+            Step::ChipAcl(data) => panic!("{data:02x?} went to the chip"),
         }
     }
     events
+}
+
+/// The Supported Commands bits of the commands milestone 3 lends.
+fn lent_mask() -> [u8; 64] {
+    let mut mask = [0; 64];
+    for &(_, octet, bit, _, _) in policy::LENT {
+        mask[usize::from(octet)] |= 1 << bit;
+    }
+    mask
 }
 
 /// The return parameters of the one successful Command Complete of `events`.
@@ -389,9 +400,22 @@ fn bluetoothds_start_up_through_the_bridge_answers_as_the_model_does() {
                 "{op:#06x}"
             );
             assert_eq!(got[2 + usize::from(g.code == COMMAND_STATUS)], 1);
+            let model = e.returns;
             match op {
                 0x1009 => assert_eq!(g.returns, chip::ADDRESS),
                 0x1005 => assert_eq!(g.returns, [0xfd, 0x03, 0, 6, 0, 0, 0]),
+                // Milestone 3's commands and features, which this
+                // controller has: the lent commands' bits, encryption and
+                // LE encryption.
+                0x1002 => {
+                    let lent = lent_mask();
+                    let expected: Vec<u8> = model.iter().zip(lent).map(|(m, l)| m | l).collect();
+                    assert_eq!(g.returns, expected);
+                }
+                0x1003 => assert_eq!(g.returns[0], model[0] | 0x04),
+                0x2003 => assert_eq!(g.returns, [1, 0, 0, 0, 0, 0, 0, 0]),
+                // The controller's accept list size.
+                0x200f => assert_eq!(g.returns, [8]),
                 _ => assert_eq!(got, expected, "{op:#06x}"),
             }
         }
@@ -400,14 +424,15 @@ fn bluetoothds_start_up_through_the_bridge_answers_as_the_model_does() {
     assert_eq!(
         chip.opcodes(),
         [
-            0x0c03, 0x1002, 0x1009, 0x1003, 0x2003, 0x0c01, 0x2001, 0x0c56, 0x0c6d, 0x1005, 0x0c5b,
-            0x0c24, 0x0c23, 0x0c13, 0x0c14, 0x0c18, 0x0c45, 0x0c52, 0x200b, 0x200c, 0x200c,
+            0x0c03, 0x1002, 0x1009, 0x1003, 0x2003, 0x0c01, 0x2001, 0x0c56, 0x0c6d, 0x2002, 0x200f,
+            0x1005, 0x0c5b, 0x0c24, 0x0c23, 0x0c13, 0x0c14, 0x0c18, 0x0c1a, 0x0c45, 0x0c52, 0x200b,
+            0x200c, 0x200c,
         ]
     );
     // The main core's parameters, passive, 300 ms every 30 ms; started with
     // the duplicate filter, then stopped.
     assert_eq!(
-        chip.received[18..],
+        chip.received[21..],
         [
             packet(0x200b, &[0, 0xe0, 0x01, 0x30, 0x00, 0, 0]),
             packet(0x200c, &[1, 1]),
@@ -421,7 +446,7 @@ fn bluetoothds_start_up_through_the_bridge_answers_as_the_model_does() {
     assert_eq!(verbose[0], 73);
     let product = returns(&exchange(&mut bridge, &mut chip, &packet(0xfc5a, &[])));
     assert_eq!(product, [0xac, 0x05, 0x8f, 0x82]);
-    assert_eq!(chip.opcodes().len(), 21);
+    assert_eq!(chip.opcodes().len(), 24);
 }
 
 /// The capabilities the guest reads are the model's, less what the
@@ -429,9 +454,9 @@ fn bluetoothds_start_up_through_the_bridge_answers_as_the_model_does() {
 #[test]
 fn the_merge_keeps_the_modules_capabilities_less_what_the_controller_lacks() {
     let mut chip = Chip::new();
-    // No Write Default Erroneous Data Reporting (octet 18 bit 3) or Write
-    // Inquiry Mode (12, 7), both forwarded; no Write Scan Enable (7, 7) or
-    // Host Number Of Completed Packets (10, 7), both the shadow's.
+    // No Write Default Erroneous Data Reporting (octet 18 bit 3), Write
+    // Inquiry Mode (12, 7) or Write Scan Enable (7, 7), all forwarded; no
+    // Host Number Of Completed Packets (10, 7), the shadow's.
     for (octet, bit) in [(18, 3), (12, 7), (7, 7), (10, 7)] {
         chip.commands[octet] &= !(1 << bit);
     }
@@ -445,18 +470,25 @@ fn the_merge_keeps_the_modules_capabilities_less_what_the_controller_lacks() {
     for octet in 0..64 {
         let lacking = match octet {
             18 => 1 << 3,
-            12 => 1 << 7,
+            12 | 7 => 1 << 7,
             _ => 0,
         };
-        assert_eq!(bitmap[octet], model[octet] & !lacking, "octet {octet}");
+        let shown = model[octet] | lent_mask()[octet];
+        assert_eq!(bitmap[octet], shown & !lacking, "octet {octet}");
     }
     // Features: the model's, less what the controller lacks.
     let features = returns(&exchange(&mut bridge, &mut chip, &packet(0x1003, &[])));
     let expected = returns(&Model::new(ADDRESS).command(&packet(0x1003, &[]), 0));
     assert_ne!(expected[6] & 1, 0, "the model has it");
     assert_eq!(features[6], expected[6] & !1);
-    for ((feature, model), chip) in features.iter().zip(&expected).zip(chip.features) {
-        assert_eq!(*feature, model & chip);
+    let allowed = policy::LMP_FEATURES;
+    for (((feature, model), chip), allow) in features
+        .iter()
+        .zip(&expected)
+        .zip(chip.features)
+        .zip(allowed)
+    {
+        assert_eq!(*feature, (model | allow) & chip);
     }
     // Extended features: the model's page numbers, maximum 1; page 1 as
     // both have it; page 2 the module's, empty, whatever the controller has.
@@ -476,9 +508,19 @@ fn the_merge_keeps_the_modules_capabilities_less_what_the_controller_lacks() {
     // carries at most; no synchronous ones.
     let buffers = returns(&exchange(&mut bridge, &mut chip, &packet(0x1005, &[])));
     assert_eq!(buffers, [0x00, 0x10, 0, 6, 0, 0, 0]);
-    // LE features: none in milestone 1, whatever the controller has.
+    // LE features: LE encryption alone, whatever else the controller has.
     let le = returns(&exchange(&mut bridge, &mut chip, &packet(0x2003, &[])));
-    assert_eq!(le, [0; 8]);
+    assert_eq!(le, [1, 0, 0, 0, 0, 0, 0, 0]);
+    // A controller without a lent command, or encryption, shows neither.
+    let mut bare = Chip::new();
+    bare.commands[1] &= !(1 << 7);
+    bare.features[0] &= !0x04;
+    let mut bridge = Bridge::new(ADDRESS);
+    let bitmap = returns(&exchange(&mut bridge, &mut bare, &packet(0x1002, &[])));
+    assert_eq!(bitmap[1] & 1 << 7, 0, "no Authentication Requested");
+    assert_ne!(bitmap[1] & 1, 0, "Accept Connection Request");
+    let features = returns(&exchange(&mut bridge, &mut bare, &packet(0x1003, &[])));
+    assert_eq!(features[0] & 0x04, 0);
     assert_eq!(bridge.fallen(), None);
 }
 
@@ -500,8 +542,7 @@ fn vendor_events_are_dropped_and_the_radios_events_pass_as_they_are() {
         [&[0x22, 15, 1][..], &[7; 14]].concat(),
         [&[0x2f, 255, 1][..], &[7; 254]].concat(),
         vec![0x01, 1, 0],
-        // Number Of Completed Packets, an LE meta event.
-        vec![0x13, 5, 1, 0x40, 0, 1, 0],
+        // An LE meta event.
         vec![0x3e, 3, 0x0c, 0, 0],
     ];
     for event in &passed {
@@ -510,7 +551,14 @@ fn vendor_events_are_dropped_and_the_radios_events_pass_as_they_are() {
             core::slice::from_ref(event)
         );
     }
-    assert_eq!(bridge.counters().dropped, 2);
+    // Number Of Completed Packets for no connection of the controller's:
+    // the guest's flow control is its own.
+    assert!(
+        bridge
+            .chip_event(&[0x13, 5, 1, 0x40, 0, 1, 0], 0)
+            .is_empty()
+    );
+    assert_eq!(bridge.counters().dropped, 3);
     assert_eq!(bridge.counters().passed, passed.len() as u64);
 }
 
@@ -603,26 +651,26 @@ fn the_shadow_follows_the_controllers_procedures_and_address() {
     assert!(!bridge.address_differs(), "the guest wrote none");
 }
 
-/// In milestone 1 every connection is the shadow's, so ACL data from the
-/// guest names none of the controller's: the shadow returns its buffer.
-/// The controller's ACL data names none the guest knows, so it is dropped,
-/// whether the bridge forwards, keeps the controller out or fell back.
+/// ACL data from the guest for a handle none of the controller's
+/// connections has is the shadow's: it returns the buffer. The controller's
+/// for a connection the guest was never told of is dropped, whether the
+/// bridge forwards, keeps the controller out or fell back.
 #[test]
-fn acl_from_the_guest_is_the_shadows_and_the_controllers_is_dropped() {
+fn acl_for_no_connection_of_the_controllers_is_the_shadows_or_dropped() {
     let mut bridge = Bridge::new(ADDRESS);
-    assert_eq!(
-        events(bridge.acl(&[0x40, 0x20, 2, 0, 9, 9])),
-        [vec![0x13, 5, 1, 0x40, 0, 1, 0]]
-    );
-    assert!(!bridge.chip_acl());
+    let (steps, local) = bridge.acl(&[0x40, 0x20, 2, 0, 9, 9]);
+    assert!(local);
+    assert_eq!(events(steps), [vec![0x13, 5, 1, 0x40, 0, 1, 0]]);
+    let data = [0x40, 0x20, 1, 0, 7];
+    assert!(!bridge.chip_acl(&data));
     bridge.resync();
-    assert!(!bridge.chip_acl());
+    assert!(!bridge.chip_acl(&data));
     let mut bridge = Bridge::new(ADDRESS);
     chip(bridge.command(&packet(0x0c03, &[]), 0));
     events(bridge.chip_event(&complete(0x0c03, 1, 0, &[]), 0));
-    assert!(!bridge.chip_acl(), "after the reset is answered too");
+    assert!(!bridge.chip_acl(&data), "after the reset is answered too");
     events(bridge.chip_failed(0));
-    assert!(!bridge.chip_acl());
+    assert!(!bridge.chip_acl(&data));
     assert_eq!(bridge.counters().dropped, 2);
     assert_eq!(bridge.counters().passed, 1, "the reset's answer alone");
 }
@@ -804,4 +852,176 @@ fn a_command_waits_for_the_controllers_credit() {
     let answer = events(bridge.advance(10 + DEADLINE));
     assert_eq!(answer[0][3..6], [0x14, 0x0c, 0]);
     assert_eq!(bridge.fallen().unwrap().cause, Cause::Timeout);
+}
+
+/// A command the model lacks goes to the controller and never to the
+/// shadow, so the log names no unknown command for it; its answer must
+/// have the specification's shape, or the bridge falls back with the
+/// refusal in that shape.
+#[test]
+fn a_lent_command_answered_out_of_shape_falls_back_with_its_refusal() {
+    let peer = [0x10, 0xa7, 0xb8, 0x30, 0x31, 0x32];
+    let confirm = packet(0x042c, &peer);
+    let mut bridge = Bridge::new(ADDRESS);
+    assert_eq!(chip(bridge.command(&confirm, 0)), confirm);
+    let answer = events(bridge.chip_event(&complete(0x042c, 1, 0, &peer), 0));
+    assert_eq!(answer, [complete(0x042c, 1, 0, &peer)]);
+    // A controller's own error passes, in shape.
+    chip(bridge.command(&confirm, 0));
+    let answer = events(bridge.chip_event(&complete(0x042c, 1, 0x02, &peer), 0));
+    assert_eq!(answer, [complete(0x042c, 1, 0x02, &peer)]);
+    assert!(bridge.take_unknown().is_empty(), "the shadow never saw it");
+    assert_eq!(bridge.fallen(), None);
+    // Out of shape: five address bytes, or a Command Status.
+    for wrong in [complete(0x042c, 1, 0, &peer[..5]), status(0x042c, 1, 0)] {
+        let mut bridge = Bridge::new(ADDRESS);
+        chip(bridge.command(&confirm, 0));
+        let answer = events(bridge.chip_event(&wrong, 0));
+        assert_eq!(answer, [complete(0x042c, 1, 0x02, &peer)]);
+        assert_eq!(bridge.fallen().unwrap().cause, Cause::Malformed);
+    }
+    // Every lent command's refusal has its shape, and none is the model's.
+    for &(opcode, _, _, length, shape) in policy::LENT {
+        assert!(!model::implements(opcode), "{opcode:#06x}");
+        let command = packet(opcode, &vec![0x42; usize::from(length)]);
+        let refusal = policy::refusal(&command, shape);
+        let completion = Completion::of(&refusal).expect("a completion");
+        assert_eq!((completion.opcode, completion.status), (opcode, 0x02));
+        match shape {
+            policy::Shape::Status => assert_eq!(completion.code, COMMAND_STATUS),
+            policy::Shape::Complete { echo, more } => {
+                let echo = usize::from(echo);
+                assert_eq!(completion.returns.len(), echo + usize::from(more));
+                assert!(completion.returns[..echo].iter().all(|&b| b == 0x42));
+            }
+        }
+    }
+}
+
+/// The controller's address, once Read BD_ADDR gave it, is the guest's
+/// after a bus reset too, and after a fallback that follows one.
+#[test]
+fn the_controllers_address_stays_the_guests_over_a_bus_reset() {
+    let mut bridge = Bridge::new(ADDRESS);
+    chip(bridge.command(&packet(0x1009, &[]), 0));
+    events(bridge.chip_event(&complete(0x1009, 1, 0, &CHIP_ADDRESS), 0));
+    bridge.reset();
+    assert_eq!(bridge.address(), CHIP_ADDRESS);
+    events(bridge.chip_failed(0));
+    let address = events(bridge.command(&packet(0x1009, &[]), 0));
+    assert_eq!(address, [complete(0x1009, 1, 0, &CHIP_ADDRESS)]);
+    // Built with the controller's address, the bridge has it from the
+    // start, even when it falls back before the guest reads it.
+    let mut bridge = Bridge::new(CHIP_ADDRESS);
+    events(bridge.chip_failed(0));
+    let address = events(bridge.command(&packet(0x1009, &[]), 0));
+    assert_eq!(address, [complete(0x1009, 1, 0, &CHIP_ADDRESS)]);
+}
+
+/// The guest's random address reaches the controller when the shadow takes
+/// it; a scan change cut short stops the controller's scan first; one the
+/// shadow refuses (the guest scans) stays the shadow's.
+#[test]
+fn the_random_address_reaches_the_controller_its_scan_stopped_first() {
+    let random = [1, 2, 3, 4, 5, 0xc6];
+    let set = packet(0x2005, &random);
+    let mut bridge = Bridge::new(ADDRESS);
+    assert_eq!(chip(bridge.command(&set, 0)), set);
+    let answer = events(bridge.chip_event(&complete(0x2005, 1, 0, &[]), 0));
+    assert_eq!(answer, [complete(0x2005, 1, 0, &[])]);
+    // The guest's scan runs on the controller.
+    let mut bridge = Bridge::new(ADDRESS);
+    let parameters = chip(bridge.command(&packet(0x200c, &[1, 0]), 0));
+    assert_eq!(opcode(&parameters), 0x200b);
+    let enable = chip(bridge.chip_event(&complete(0x200b, 1, 0, &[]), 0));
+    assert_eq!(enable, packet(0x200c, &[1, 0]));
+    events(bridge.chip_event(&complete(0x200c, 1, 0, &[]), 0));
+    // While it scans the shadow refuses the address: the controller is
+    // not asked.
+    let refused = events(bridge.command(&set, 0));
+    assert_eq!(refused, [complete(0x2005, 1, 0x0c, &[])]);
+    // A stop cut short leaves the controller's scan unknown: the address
+    // stops it first.
+    assert_eq!(
+        chip(bridge.command(&packet(0x200c, &[0, 0]), 0)),
+        packet(0x200c, &[0, 0])
+    );
+    bridge.resync();
+    assert_eq!(chip(bridge.command(&set, 0)), packet(0x200c, &[0, 0]));
+    let next = chip(bridge.chip_event(&complete(0x200c, 1, 0, &[]), 0));
+    assert_eq!(next, set);
+    let answer = events(bridge.chip_event(&complete(0x2005, 1, 0, &[]), 0));
+    assert_eq!(answer, [complete(0x2005, 1, 0, &[])]);
+    assert_eq!(bridge.fallen(), None);
+}
+
+/// No lent command is a vendor one or one the model lists, and its bit is
+/// on no other command.
+#[test]
+fn the_lent_commands_are_standard_ones_the_model_lacks() {
+    let bitmap = model::supported_commands();
+    for (index, &(opcode, octet, bit, _, _)) in policy::LENT.iter().enumerate() {
+        assert!(!policy::vendor(opcode));
+        assert!(!model::implements(opcode), "{opcode:#06x}");
+        assert_eq!(bitmap[usize::from(octet)] & 1 << bit, 0, "{opcode:#06x}");
+        for &(other, other_octet, other_bit, _, _) in &policy::LENT[index + 1..] {
+            assert_ne!(other, opcode);
+            assert_ne!((other_octet, other_bit), (octet, bit), "{opcode:#06x}");
+        }
+        for &(other, other_octet, other_bit, _, _) in policy::FORWARDED {
+            assert_ne!(
+                (other_octet, other_bit),
+                (octet, bit),
+                "{opcode:#06x} {other:#06x}"
+            );
+        }
+    }
+}
+
+/// Whatever the controller sends, cut short, padded or garbled, the bridge
+/// never panics: a lent boot is every boot with input.
+#[test]
+fn malformed_events_and_data_from_the_controller_never_panic() {
+    let codes = [
+        0x03, 0x04, 0x05, 0x06, 0x08, 0x13, 0x16, 0x17, 0x18, 0x30, 0x31, 0x32, 0x33, 0x34, 0x36,
+        0x3b, 0x3e,
+    ];
+    for code in codes {
+        for length in 0..=24u8 {
+            for actual in [0, 1, 3, usize::from(length), usize::from(length) + 2] {
+                let mut bridge = Bridge::new(ADDRESS);
+                let mut event = vec![code, length];
+                event.extend((0..actual).map(|n| n as u8));
+                bridge.chip_event(&event, 0);
+                // LE subevents too.
+                if code == 0x3e && actual > 0 {
+                    for subevent in 0..=0x0d {
+                        event[2] = subevent;
+                        bridge.chip_event(&event, 0);
+                    }
+                }
+                bridge.take_notes();
+            }
+        }
+    }
+    let mut bridge = Bridge::new(ADDRESS);
+    let complete = [0x03, 11, 0, 0x0b, 0, 1, 2, 3, 4, 5, 6, 1, 0];
+    events(bridge.chip_event(&complete, 0));
+    for data in [
+        &[][..],
+        &[0x0b],
+        &[0x0b, 0x20],
+        &[0x0b, 0x20, 9, 0, 1],
+        &[0x0b, 0x20, 5, 0, 1, 0, 6, 0, 1],
+    ] {
+        bridge.chip_acl(data);
+    }
+    for data in [
+        &[0x0b, 0x20, 0, 0][..],
+        &[0x0b, 0x10, 1, 0, 6],
+        &[0x0b, 0x20, 5, 0, 1, 0, 6, 0, 5],
+    ] {
+        bridge.acl(data);
+    }
+    assert_eq!(bridge.fallen(), None);
 }
