@@ -401,6 +401,11 @@ impl Ecm {
         }
     }
 
+    /// The carrier the guest sees ([`Self::set_carrier`]).
+    pub fn carrier(&self) -> bool {
+        self.state.carrier
+    }
+
     pub fn counters(&self) -> Counters {
         self.state.counters
     }

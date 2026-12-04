@@ -1,0 +1,526 @@
+//! The guest's Wi-Fi menu through the chip to the host station: scripted
+//! driver exchanges (escan, joins) against a [`HostView`] the test plays.
+use super::*;
+use crate::bcm4387::host::{
+    Credential, HOST_SCAN_MS, HostCommand, HostView, JOIN_WAIT_MS, RECONNECT_GRACE_MS, SCAN_WAIT_MS,
+};
+use stela_drivers::net::Join;
+use stela_drivers::net::Mac;
+use stela_drivers::net::wifi::network::Secret;
+
+/// Event buffers the test host posts: enough for a long scan list.
+const EVENT_BUFFERS: u32 = 48;
+
+/// One event the chip posted: type, status, reason, address and data.
+#[derive(Debug, Clone)]
+pub(super) struct Event {
+    pub(super) kind: u32,
+    pub(super) status: u32,
+    pub(super) reason: u32,
+    pub(super) address: [u8; 6],
+    pub(super) data: Vec<u8>,
+}
+
+/// A booted chip with its rings up and event buffers posted.
+pub(super) fn started() -> Host {
+    let mut host = Host::new();
+    host.memory
+        .0
+        .resize(0x80000 + EVENT_BUFFERS as usize * 0x800, 0);
+    let shared = host.boot();
+    host.rings(shared);
+    for index in 0..EVENT_BUFFERS {
+        host.post(
+            0x0d,
+            0x7000 + index,
+            0x8_0000 + HOST + u64::from(index) * 0x800,
+            0x800,
+        );
+    }
+    host.doorbell();
+    host
+}
+
+impl Host {
+    /// The events the chip posted since the last call, each buffer posted
+    /// again once read.
+    pub(super) fn events(&mut self) -> Vec<Event> {
+        if self.chip.pending() {
+            self.chip.service(&mut self.memory).unwrap();
+        }
+        let mut out = Vec::new();
+        for item in self.completions(0) {
+            if item[0] != 0x0e {
+                continue;
+            }
+            let id = u32::from_le_bytes(item[4..8].try_into().unwrap());
+            let length = usize::from(u16::from_le_bytes([item[12], item[13]]));
+            let address = 0x8_0000 + HOST + u64::from(id - 0x7000) * 0x800;
+            let mut packet = vec![0u8; length];
+            self.memory.read(address, &mut packet).unwrap();
+            let be = |at: usize| u32::from_be_bytes(packet[at..at + 4].try_into().unwrap());
+            let data_length = be(44) as usize;
+            out.push(Event {
+                kind: be(28),
+                status: be(32),
+                reason: be(36),
+                address: packet[48..54].try_into().unwrap(),
+                data: packet[72..72 + data_length].to_vec(),
+            });
+            self.post(0x0d, id, address, 0x800);
+        }
+        if !out.is_empty() {
+            self.doorbell();
+        }
+        out
+    }
+
+    /// The guest's `escan` with `sync_id`.
+    pub(super) fn escan(&mut self, sync_id: u16) {
+        let mut escan = vec![0u8; 64];
+        escan[..6].copy_from_slice(b"escan\0");
+        escan[6 + 6..6 + 8].copy_from_slice(&sync_id.to_le_bytes());
+        assert_eq!(self.ioctl(263, &escan, 0).0, 0);
+    }
+
+    pub(super) fn serve(&mut self, view: &HostView<'_>) -> Vec<HostCommand> {
+        let commands = self.chip.serve(view);
+        if self.chip.pending() {
+            self.chip.service(&mut self.memory).unwrap();
+        }
+        commands
+    }
+}
+
+/// The networks around: a 2.4 GHz, a 5 GHz and a 6 GHz BSS.
+pub(super) fn around() -> Vec<Scanned> {
+    let rsn = vec![
+        48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0,
+    ];
+    let bss = |last: u8, ssid: &[u8], band: Band, channel: u16, signal: i8| Scanned {
+        bssid: Mac([0xa0, 0, 0, 0, 0, last]),
+        ssid: ssid.to_vec(),
+        band,
+        channel,
+        signal_dbm: signal,
+        capabilities: 0x0411,
+        beacon_interval: 100,
+        elements: [&[0, ssid.len() as u8][..], ssid, &rsn].concat(),
+    };
+    vec![
+        bss(1, b"Home", Band::Ghz2, 6, -48),
+        bss(2, b"Home", Band::Ghz5, 44, -61),
+        bss(3, b"Cafe", Band::Ghz6, 37, -72),
+    ]
+}
+
+pub(super) fn view<'a>(now_ms: u64, scan: &'a [Scanned], generation: u64) -> HostView<'a> {
+    HostView {
+        now_ms,
+        station: [0x10, 0x20, 0x30, 0x40, 0x50, 0x60],
+        carrier: false,
+        association: None,
+        scan_generation: generation,
+        scan,
+        join: None,
+        guest_alive: true,
+    }
+}
+
+/// A scan result's BSSID, SSID, chanspec and RSSI.
+fn listed(event: &Event) -> ([u8; 6], Vec<u8>, u16, i16) {
+    let info = &event.data[12..];
+    (
+        info[8..14].try_into().unwrap(),
+        info[19..19 + usize::from(info[18])].to_vec(),
+        u16::from_le_bytes([info[72], info[73]]),
+        i16::from_le_bytes([info[78], info[79]]),
+    )
+}
+
+/// macOS's escan is answered with every BSS the station heard (real
+/// BSSIDs, bands and signals) and the scan's end, at once, and the station
+/// is asked to scan again, at most once per its interval.
+#[test]
+fn an_escan_lists_every_network_the_station_heard() {
+    let mut host = started();
+    let networks = around();
+    let _ = host.serve(&view(1_000, &networks, 3));
+    host.escan(0x42);
+    let commands = host.serve(&view(1_000, &networks, 3));
+    assert!(matches!(commands[..], [HostCommand::Scan]));
+    let events = host.events();
+    let results: Vec<&Event> = events.iter().filter(|event| event.kind == 69).collect();
+    assert_eq!(results.len(), 4, "three BSSes and the end");
+    let listed: Vec<_> = results[..3].iter().map(|event| listed(event)).collect();
+    assert_eq!(
+        listed,
+        [
+            ([0xa0, 0, 0, 0, 0, 1], b"Home".to_vec(), 0x1006, -48),
+            ([0xa0, 0, 0, 0, 0, 2], b"Home".to_vec(), 0xd02c, -61),
+            ([0xa0, 0, 0, 0, 0, 3], b"Cafe".to_vec(), 0x5025, -72),
+        ]
+    );
+    assert!(results[..3].iter().all(|event| event.status == 8));
+    assert_eq!(results[3].status, 0, "the scan's end");
+    assert_eq!(
+        u16::from_le_bytes([results[3].data[8], results[3].data[9]]),
+        0x42
+    );
+    // The IEs ride along: the RSN element tells macOS the security.
+    let info = &results[0].data[12..];
+    let ies = &info[128..];
+    assert!(ies.windows(2).any(|pair| pair == [48, 20]));
+    // A second scan soon after is answered from the list, the station left alone.
+    host.escan(0x43);
+    let commands = host.serve(&view(1_000 + HOST_SCAN_MS - 1, &networks, 3));
+    assert!(commands.is_empty());
+    assert_eq!(host.events().iter().filter(|e| e.kind == 69).count(), 4);
+    host.escan(0x44);
+    let commands = host.serve(&view(1_000 + HOST_SCAN_MS, &networks, 3));
+    assert!(matches!(commands[..], [HostCommand::Scan]));
+}
+
+/// With no list yet, a scan waits for the station's next one; with none
+/// coming, it ends empty after its wait, as a firmware scan that heard
+/// nothing does.
+#[test]
+fn a_first_scan_waits_for_the_stations_list() {
+    let mut host = started();
+    let networks = around();
+    let _ = host.serve(&view(0, &[], 0));
+    host.escan(7);
+    assert!(matches!(
+        host.serve(&view(10, &[], 0))[..],
+        [HostCommand::Scan]
+    ));
+    assert!(host.events().is_empty(), "nothing yet");
+    let _ = host.serve(&view(500, &networks, 1));
+    let events = host.events();
+    assert_eq!(events.iter().filter(|e| e.kind == 69).count(), 4);
+    host.escan(8);
+    let _ = host.serve(&view(20_000, &[], 1));
+    assert!(host.events().is_empty());
+    let _ = host.serve(&view(20_000 + SCAN_WAIT_MS, &[], 1));
+    let events = host.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!((events[0].kind, events[0].status), (69, 0));
+}
+
+impl Host {
+    /// The guest's key for its next join: `wsec`, `wpa_auth`, then a
+    /// passphrase through `WLC_SET_WSEC_PMK` when it gives one.
+    pub(super) fn key(&mut self, wsec: u32, wpa_auth: u32, passphrase: Option<&[u8]>) {
+        assert_eq!(self.ioctl(134, &wsec.to_le_bytes(), 0).0, 0);
+        assert_eq!(self.ioctl(165, &wpa_auth.to_le_bytes(), 0).0, 0);
+        if let Some(passphrase) = passphrase {
+            let mut pmk = vec![0u8; 4 + 129];
+            pmk[..2].copy_from_slice(&(passphrase.len() as u16).to_le_bytes());
+            pmk[2..4].copy_from_slice(&1u16.to_le_bytes());
+            pmk[4..4 + passphrase.len()].copy_from_slice(passphrase);
+            assert_eq!(self.ioctl(268, &pmk, 0).0, 0);
+        }
+    }
+
+    /// The guest's `WLC_SET_SSID` of `name`.
+    pub(super) fn join(&mut self, name: &[u8]) {
+        let mut ssid = vec![0u8; 36 + 6];
+        ssid[..4].copy_from_slice(&(name.len() as u32).to_le_bytes());
+        ssid[4..4 + name.len()].copy_from_slice(name);
+        assert_eq!(self.ioctl(26, &ssid, 0).0, 0);
+    }
+}
+
+/// A join's outcome from the station, when it comes after the request, and
+/// the events (type, status, reason) the guest then gets.
+type Case = (Option<Join>, u64, Vec<(u32, u32, u32)>);
+
+fn kinds(events: &[Event]) -> Vec<(u32, u32, u32)> {
+    events
+        .iter()
+        .map(|event| (event.kind, event.status, event.reason))
+        .collect()
+}
+
+/// A WPA2 join from macOS's menu: the passphrase it gave goes to the
+/// station's own join, and the station's outcome comes back as the
+/// firmware's events, with the BSS the station associated with.
+#[test]
+fn a_join_runs_on_the_station_with_the_guests_passphrase() {
+    let mut host = started();
+    let networks = around();
+    let _ = host.serve(&view(0, &networks, 1));
+    host.key(4, 0x80, Some(b"correct horse"));
+    host.join(b"Cafe");
+    let commands = host.serve(&view(10, &networks, 1));
+    let [HostCommand::Join { ssid, secret }] = &commands[..] else {
+        panic!("{commands:?}")
+    };
+    assert_eq!(ssid, b"Cafe");
+    assert!(matches!(secret, Secret::Passphrase(p) if p.as_bytes() == b"correct horse"));
+    assert!(
+        host.events().is_empty(),
+        "nothing before the station's outcome"
+    );
+    // The station joined, its association not up yet: still waiting.
+    let joined = Join::Joined {
+        ssid: b"Cafe".to_vec(),
+    };
+    let mut turn = view(20, &networks, 1);
+    turn.join = Some(&joined);
+    let _ = host.serve(&turn);
+    assert!(!host.chip.linked());
+    let cafe = networks[2].clone();
+    let mut up = view(30, &networks, 1);
+    up.carrier = true;
+    up.association = Some(&cafe);
+    let _ = host.serve(&up);
+    assert!(host.chip.linked());
+    let events = host.events();
+    assert_eq!(
+        kinds(&events),
+        [(3, 0, 0), (7, 0, 0), (16, 0, 0), (46, 6, 0), (0, 0, 0)],
+        "auth, assoc, link up, keyed, joined"
+    );
+    assert!(events.iter().all(|event| event.address == cafe.bssid.0));
+    // The signal follows the station's scans.
+    let mut weaker = cafe.clone();
+    weaker.signal_dbm = -80;
+    let mut later = view(40, &networks, 2);
+    later.carrier = true;
+    later.association = Some(&weaker);
+    let _ = host.serve(&later);
+    let (status, rssi) = host.ioctl(127, &[0; 10], 10);
+    assert_eq!(status, 0);
+    assert_eq!(i32::from_le_bytes(rssi[..4].try_into().unwrap()), -80);
+}
+
+/// A wrong password fails as a firmware supplicant's handshake timeout, a
+/// network not found as no networks, a refusal as a failed authentication,
+/// and a station that says nothing as a timeout; the guest is never linked.
+#[test]
+fn each_failed_join_ends_as_the_firmware_reports_it() {
+    let networks = around();
+    let cases: [Case; 4] = [
+        (
+            Some(Join::WrongPassword {
+                ssid: b"Cafe".to_vec(),
+            }),
+            0,
+            vec![(46, 7, 15), (6, 0, 15), (0, 1, 0)],
+        ),
+        (
+            Some(Join::NotInRange {
+                ssid: b"Cafe".to_vec(),
+            }),
+            0,
+            vec![(0, 3, 0)],
+        ),
+        (
+            Some(Join::Failed {
+                ssid: b"Cafe".to_vec(),
+            }),
+            0,
+            vec![(3, 1, 0), (0, 1, 0)],
+        ),
+        (None, JOIN_WAIT_MS, vec![(0, 2, 0)]),
+    ];
+    for (outcome, later, expected) in cases {
+        let mut host = started();
+        let _ = host.serve(&view(0, &networks, 1));
+        host.key(4, 0x80, Some(b"wrong horse"));
+        host.join(b"Cafe");
+        let _ = host.serve(&view(10, &networks, 1));
+        // Another network's outcome is not this join's.
+        let other = Join::WrongPassword {
+            ssid: b"Home".to_vec(),
+        };
+        let mut turn = view(11, &networks, 1);
+        turn.join = Some(&other);
+        let _ = host.serve(&turn);
+        assert!(host.events().is_empty());
+        let mut turn = view(10 + later, &networks, 1);
+        turn.join = outcome.as_ref();
+        let _ = host.serve(&turn);
+        assert_eq!(kinds(&host.events()), expected, "{outcome:?}");
+        assert!(!host.chip.linked());
+    }
+}
+
+/// An open network's join carries no key; a protected one with no key, or
+/// one the station cannot use, fails at once without asking the station.
+#[test]
+fn an_open_join_has_no_key_and_a_missing_key_is_refused_at_once() {
+    let mut host = started();
+    let _ = host.serve(&view(0, &[], 0));
+    host.join(b"Library");
+    let commands = host.serve(&view(1, &[], 0));
+    assert!(matches!(
+        &commands[..],
+        [HostCommand::Join {
+            secret: Secret::Open,
+            ..
+        }]
+    ));
+    let mut host = started();
+    let _ = host.serve(&view(0, &[], 0));
+    host.key(4, 0x80, None);
+    host.join(b"Cafe");
+    assert!(host.serve(&view(1, &[], 0)).is_empty());
+    assert_eq!(kinds(&host.events()), [(3, 1, 0), (0, 1, 0)]);
+    host.key(4, 0x80, Some(b"short"));
+    host.join(b"Cafe");
+    assert!(
+        host.serve(&view(2, &[], 0)).is_empty(),
+        "under 8 characters"
+    );
+}
+
+/// The other ways macOS may hand over a key: a raw PMK, an SAE password
+/// through `sae_password`, and `wsec_info`'s passphrase TLV.
+#[test]
+fn a_pmk_an_sae_password_and_a_wsec_info_passphrase_are_keys() {
+    let mut pmk = vec![0u8; 4 + 32];
+    pmk[..2].copy_from_slice(&32u16.to_le_bytes());
+    pmk[4..].fill(7);
+    assert_eq!(
+        Credential::from_wsec_pmk(&pmk),
+        Some(Credential::Pmk(zeroize::Zeroizing::new([7; 32])))
+    );
+    let mut host = started();
+    let _ = host.serve(&view(0, &[], 0));
+    let mut sae = b"sae_password\0".to_vec();
+    sae.extend_from_slice(&12u16.to_le_bytes());
+    sae.extend_from_slice(b"a sae secret");
+    sae.resize(13 + 130, 0);
+    assert_eq!(host.ioctl(263, &sae, 0).0, 0);
+    assert_eq!(
+        host.ioctl(262, b"sae_password\0", 128).0,
+        -23,
+        "a key is never read back"
+    );
+    let log = host.chip.take_trace().concat();
+    assert!(
+        log.contains("WLAN set iovar sae_password (130 bytes)"),
+        "{log}"
+    );
+    assert!(!log.contains("a sae secret"), "the name, never the value");
+    host.key(4, 0x40000, None);
+    host.join(b"Home");
+    let commands = host.serve(&view(1, &[], 0));
+    assert!(matches!(
+        &commands[..],
+        [HostCommand::Join { secret: Secret::Passphrase(p), .. }] if p.as_bytes() == b"a sae secret"
+    ));
+    let mut info = vec![1, 0, 0, 2];
+    info.extend_from_slice(&0x102u16.to_le_bytes());
+    info.extend_from_slice(&4u16.to_le_bytes());
+    info.extend_from_slice(&4u32.to_le_bytes());
+    info.extend_from_slice(&0x108u16.to_le_bytes());
+    info.extend_from_slice(&10u16.to_le_bytes());
+    info.extend_from_slice(b"wsec words");
+    assert_eq!(
+        Credential::from_wsec_info(&info),
+        Some(Credential::Passphrase(zeroize::Zeroizing::new(
+            b"wsec words".to_vec()
+        )))
+    );
+    assert_eq!(Credential::from_wsec_info(&[2, 0, 0, 0]), None);
+    assert_eq!(Credential::from_wsec_info(&info[..12]), None, "torn TLV");
+}
+
+/// The joined BSS is in every list, even one taken before the join; the
+/// station moving to another BSS of the network is a roam; its link loss
+/// reaches the guest as a deauthentication and link down; and the guest
+/// leaving touches nothing on the station.
+#[test]
+fn a_joined_guest_follows_the_stations_link_roams_and_losses() {
+    let mut host = started();
+    let networks = around();
+    let home = networks[1].clone();
+    let mut up = view(0, &networks[..1], 1);
+    up.carrier = true;
+    up.association = Some(&home);
+    let _ = host.serve(&up);
+    host.escan(1);
+    let _ = host.serve(&up);
+    let found: Vec<_> = host
+        .events()
+        .iter()
+        .filter(|event| event.kind == 69 && event.status == 8)
+        .map(|event| listed(event).0)
+        .collect();
+    assert_eq!(found, [[0xa0, 0, 0, 0, 0, 1], [0xa0, 0, 0, 0, 0, 2]]);
+    // The station's own network, already joined: joined at once.
+    host.join(b"Home");
+    let commands = host.serve(&up);
+    assert!(matches!(&commands[..], [HostCommand::Join { .. }]));
+    let joined = Join::Joined {
+        ssid: b"Home".to_vec(),
+    };
+    let mut turn = view(1, &networks[..1], 1);
+    turn.carrier = true;
+    turn.association = Some(&home);
+    turn.join = Some(&joined);
+    let _ = host.serve(&turn);
+    assert!(host.chip.linked());
+    let _ = host.events();
+    // BSS info is the real one: its channel and signal.
+    let (status, info) = host.ioctl(136, &[0; 4], 2048);
+    assert_eq!(status, 0);
+    assert_eq!(u16::from_le_bytes([info[4 + 72], info[4 + 73]]), 0xd02c);
+    assert_eq!(i16::from_le_bytes([info[4 + 78], info[4 + 79]]), -61);
+    // The station moves to the 2.4 GHz BSS of the same network.
+    let other = networks[0].clone();
+    let mut moved = view(2, &networks, 2);
+    moved.carrier = true;
+    moved.association = Some(&other);
+    let _ = host.serve(&moved);
+    let events = host.events();
+    assert_eq!(kinds(&events), [(19, 0, 0), (16, 0, 0)]);
+    assert_eq!(events[0].address, other.bssid.0);
+    // The station's link goes for a moment and comes back on the first
+    // BSS: the guest stays joined, and the move back is a roam.
+    let _ = host.serve(&view(3, &networks, 2));
+    let _ = host.serve(&view(3 + RECONNECT_GRACE_MS - 1, &networks, 2));
+    assert!(host.events().is_empty(), "within the grace");
+    let mut back = view(3 + RECONNECT_GRACE_MS - 1, &networks, 2);
+    back.carrier = true;
+    back.association = Some(&home);
+    let _ = host.serve(&back);
+    assert_eq!(kinds(&host.events()), [(19, 0, 0), (16, 0, 0)]);
+    assert!(host.chip.linked());
+    // Gone for longer: the guest's link goes too.
+    let _ = host.serve(&view(100_000, &networks, 2));
+    assert!(host.events().is_empty());
+    let _ = host.serve(&view(100_000 + RECONNECT_GRACE_MS, &networks, 2));
+    assert_eq!(kinds(&host.events()), [(6, 0, 0), (16, 0, 0)]);
+    assert!(!host.chip.linked());
+    // Joined again, then the guest leaves: the station is not asked.
+    host.join(b"Home");
+    let _ = host.serve(&turn);
+    let mut turn = view(4, &networks, 2);
+    turn.carrier = true;
+    turn.association = Some(&home);
+    turn.join = Some(&joined);
+    let _ = host.serve(&turn);
+    assert!(host.chip.linked());
+    assert_eq!(kinds(&host.events()).last(), Some(&(0, 0, 0)));
+    assert_eq!(host.ioctl(52, &[0; 4], 0).0, 0);
+    assert!(host.serve(&turn).is_empty());
+    assert!(!host.chip.linked());
+}
+
+/// A BSS's IEs are cut at the last whole element within the limit, so its
+/// event fits a buffer; a 6 GHz channel takes Broadcom's 6 GHz band bits.
+#[test]
+fn long_ies_end_at_a_whole_element_and_each_band_has_its_chanspec() {
+    use super::super::msgbuf::{chanspec, trim_ies};
+    let ies = [0, 2, b'a', b'b', 48, 3, 1, 2, 3, 221, 1];
+    assert_eq!(trim_ies(&ies, 100), &ies[..9], "the torn last element goes");
+    assert_eq!(trim_ies(&ies, 8), &ies[..4]);
+    assert_eq!(trim_ies(&[], 8), &[] as &[u8]);
+    assert_eq!(chanspec(Band::Ghz2, 1), 0x1001);
+    assert_eq!(chanspec(Band::Ghz5, 149), 0xd095);
+    assert_eq!(chanspec(Band::Ghz6, 233), 0x50e9);
+}

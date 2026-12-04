@@ -109,6 +109,9 @@ struct RootLink {
     /// The configured Wi-Fi network's name for a Wi-Fi adapter, empty for a
     /// wired one: hidden in what the link says ([`Self::hidden`]).
     ssid: Vec<u8>,
+    /// The names of the networks macOS's own Wi-Fi menu asked the adapter
+    /// to join ([`Self::join_network_now`]), hidden as `ssid` is.
+    guest_names: Vec<Vec<u8>>,
 }
 
 /// The frames an adapter took and gave, for the log line of an attempt that
@@ -139,6 +142,7 @@ impl RootLink {
             root,
             frames: Rc::default(),
             ssid,
+            guest_names: Vec::new(),
         }
     }
 
@@ -152,6 +156,7 @@ impl RootLink {
         unsafe {
             drop(core::ptr::read(&link.frames));
             drop(core::ptr::read(&link.ssid));
+            drop(core::ptr::read(&link.guest_names));
             ManuallyDrop::take(&mut link.device)
         }
     }
@@ -163,17 +168,25 @@ impl RootLink {
     /// network's lines. A wired adapter's, with no name, stay as they are.
     fn hidden(&self, error: LinkError) -> LinkError {
         match error {
-            LinkError::Adapter(why) => {
-                LinkError::Adapter(network_link::hide_ssid(&why, &self.ssid))
-            }
+            LinkError::Adapter(why) => LinkError::Adapter(self.hide(&why)),
             error => error,
         }
+    }
+
+    /// `text` with every network name the link knows hidden: the
+    /// configured one and each macOS asked to join.
+    fn hide(&self, text: &str) -> String {
+        self.guest_names
+            .iter()
+            .fold(network_link::hide_ssid(text, &self.ssid), |text, name| {
+                network_link::hide_ssid(&text, name)
+            })
     }
 
     /// The adapter's state line (`Link::diagnostic`) with the network's
     /// name hidden, as in [`Self::hidden`].
     fn state(&self, state: Option<String>) -> Option<String> {
-        state.map(|state| network_link::hide_ssid(&state, &self.ssid))
+        state.map(|state| self.hide(&state))
     }
 
     /// Send `frame` inside the host drivers.
@@ -242,6 +255,28 @@ impl RootLink {
         // SAFETY: as in `carrier`.
         let _root = unsafe { RestoreRoot::try_enter(self.root) }?;
         Some(self.arrived())
+    }
+
+    /// [`Link::request_scan`] for a service turn, as [`Self::transmit_now`].
+    fn request_scan_now(&mut self) -> Option<bool> {
+        // SAFETY: as in `carrier`.
+        let _root = unsafe { RestoreRoot::try_enter(self.root) }?;
+        Some(self.device.request_scan())
+    }
+
+    /// [`Link::join_network`] for a service turn, as [`Self::transmit_now`]:
+    /// the network's name is hidden in the link's lines from then on.
+    fn join_network_now(
+        &mut self,
+        ssid: &[u8],
+        secret: stela_drivers::net::wifi::network::Secret,
+    ) -> Option<bool> {
+        // SAFETY: as in `carrier`.
+        let _root = unsafe { RestoreRoot::try_enter(self.root) }?;
+        if !self.guest_names.iter().any(|name| name == ssid) {
+            self.guest_names.push(ssid.to_vec());
+        }
+        Some(self.device.join_network(ssid, secret))
     }
 }
 
@@ -907,6 +942,22 @@ pub struct GuestNetwork {
     /// When the guest network opened (`output::now`), the DHCP window's
     /// clock.
     opened: u64,
+    /// What the guest's native Wi-Fi chip, when the board presents it, was
+    /// given of the host adapter and asked of it ([`Self::serve_wifi`]).
+    wifi: GuestWifi,
+}
+
+/// The host adapter's side of the guest's native Wi-Fi chip
+/// (`stela_soc::bcm4387::host`).
+#[derive(Default)]
+struct GuestWifi {
+    /// The adapter's scan count when its list was last copied, and the list.
+    generation: u64,
+    scan: Vec<stela_drivers::net::Scanned>,
+    /// What the chip asked of the adapter that waits for the host drivers.
+    commands: alloc::collections::VecDeque<stela_soc::bcm4387::host::HostCommand>,
+    /// What the adapter's latest join came to, until the chip is served.
+    join: Option<stela_drivers::net::Join>,
 }
 
 /// Reports between two host adapter state lines while the guest receives
@@ -995,9 +1046,7 @@ pub(super) fn remember_networks<'a>(
 fn record(join: &stela_drivers::net::Join) -> Option<stela_boot_core::wifi_prompt::Record> {
     use stela_boot_core::wifi_prompt::{Cause, Record};
     use stela_drivers::net::Join;
-    let ssid = match join {
-        Join::Joined { ssid } | Join::WrongPassword { ssid } | Join::NotInRange { ssid } => ssid,
-    };
+    let ssid = join.ssid();
     let networks = NETWORKS.0.try_borrow().ok()?;
     let which = networks
         .iter()
@@ -1007,6 +1056,9 @@ fn record(join: &stela_drivers::net::Join) -> Option<stela_boot_core::wifi_promp
         Join::Joined { .. } => Record::Joined(which),
         Join::WrongPassword { .. } => Record::Failed(which, Cause::Password),
         Join::NotInRange { .. } => Record::Failed(which, Cause::Range),
+        // Only a join macOS's own menu asked for fails so; the menu has no
+        // record of it.
+        Join::Failed { .. } => return None,
     })
 }
 
@@ -1100,8 +1152,11 @@ impl GuestNetwork {
     /// `ssid` is the configured Wi-Fi network's name, hidden in what a Wi-Fi
     /// adapter's link says. The wired adapters left that can take the
     /// guest's station address are taken from `links` as spares
-    /// ([`Self::carrier`]); the rest stay there, to be stopped.
-    pub fn open(links: &mut Links, ssid: Option<&str>) -> Result<Self> {
+    /// ([`Self::carrier`]); the rest stay there, to be stopped. A Wi-Fi
+    /// chip that only scans (`scan_only`: no network was set, so macOS's own
+    /// Wi-Fi menu joins one) is taken only when no other adapter is usable,
+    /// so a wired adapter is the guest's as it was before.
+    pub fn open(links: &mut Links, ssid: Option<&str>, scan_only: bool) -> Result<Self> {
         if links.devices.is_empty() {
             return Err(refuse!(
                 "the guest network needs a host network adapter of its own; none is left"
@@ -1125,10 +1180,23 @@ impl GuestNetwork {
         // address, so an adapter without a usable one is put back and the
         // next is chosen; with none left, macOS starts without a network.
         let mut usable = alloc::vec![true; links.devices.len()];
+        let mut deferred: Vec<bool> = wireless.iter().map(|&wifi| scan_only && wifi).collect();
         let link = loop {
-            let Some(index) =
-                network_link::usable_guest_adapter(&carriers, &wireless, &usable, wifi_configured)
-            else {
+            let eligible: Vec<bool> = usable
+                .iter()
+                .zip(&deferred)
+                .map(|(&usable, &deferred)| usable && !deferred)
+                .collect();
+            let Some(index) = network_link::usable_guest_adapter(
+                &carriers,
+                &wireless,
+                &eligible,
+                wifi_configured,
+            ) else {
+                if deferred.contains(&true) {
+                    deferred.fill(false);
+                    continue;
+                }
                 return Err(refuse!(
                     "the guest network needs a host network adapter with a station address; \
                      none left has one"
@@ -1192,6 +1260,7 @@ impl GuestNetwork {
             facts_reports: 0,
             dhcp: Default::default(),
             opened: output::now(),
+            wifi: GuestWifi::default(),
         })
     }
 
@@ -1199,16 +1268,65 @@ impl GuestNetwork {
         self.guest_mac
     }
 
-    /// The Wi-Fi network the host adapter is set to join, by name, and
-    /// whether its link is up: what the guest's native Wi-Fi function
-    /// answers its scans and joins with (`AppleDevices::wlan_serve`). None
-    /// for a wired adapter.
-    pub fn wifi_network(&self) -> (Option<&[u8]>, bool) {
-        let wireless = self.link.device.wireless() && !self.link.ssid.is_empty();
-        (
-            wireless.then_some(self.link.ssid.as_slice()),
-            self.carrier == Some(true),
-        )
+    /// Whether the host adapter is a Wi-Fi chip, which gives macOS its own
+    /// Wi-Fi hardware by default (`stela_boot_core::wifi_native`).
+    pub fn wireless(&self) -> bool {
+        self.link.device.wireless()
+    }
+
+    /// Serve the guest's native Wi-Fi chip, when the board presents it,
+    /// from the host adapter (`AppleDevices::wlan_serve`): its address,
+    /// link, association and scan list, the list copied only when a new
+    /// scan ended. What the chip asks of the adapter is carried out here,
+    /// in order, each waiting while another processor is inside the host
+    /// drivers.
+    pub fn serve_wifi(&mut self, devices: &mut AppleDevices) {
+        use stela_soc::bcm4387::host::{HostCommand, HostView};
+        if !devices.wlan_present() {
+            return;
+        }
+        let device = &self.link.device;
+        let generation = device.scan_generation();
+        if generation != self.wifi.generation {
+            self.wifi.generation = generation;
+            self.wifi.scan = device.scan_results();
+        }
+        let association = device.association();
+        let join = self.wifi.join.take();
+        let view = HostView {
+            now_ms: output::millis_since(self.opened),
+            station: self.guest_mac.0,
+            carrier: self.carrier == Some(true),
+            association: association.as_ref(),
+            scan_generation: generation,
+            scan: &self.wifi.scan,
+            join: join.as_ref(),
+            guest_alive: self.up == Some(true),
+        };
+        self.wifi.commands.extend(devices.wlan_serve(&view));
+        while let Some(command) = self.wifi.commands.front() {
+            let done = match command {
+                HostCommand::Scan => self.link.request_scan_now().is_some(),
+                HostCommand::Join { ssid, secret } => {
+                    match self.link.join_network_now(ssid, secret.clone()) {
+                        Some(taken) => {
+                            output::arguments(format_args!(
+                                "GUEST NETWORK macOS's Wi-Fi menu asked host adapter {} to join a \
+                                 network: {}\n",
+                                self.link.device.location(),
+                                if taken { "joining" } else { "refused" }
+                            ));
+                            true
+                        }
+                        None => false,
+                    }
+                }
+            };
+            if !done {
+                break;
+            }
+            self.wifi.commands.pop_front();
+        }
     }
 
     /// The host adapter's carrier, looked at once per [`CARRIER_MILLIS`],
@@ -1276,14 +1394,11 @@ impl GuestNetwork {
         }
         // What a Wi-Fi join came to, for the next boot's menu.
         if let Some(Some(join)) = self.link.join_now() {
-            // A join to a saved network other than the configured one: the
-            // guest's native Wi-Fi function sees the network the adapter is on.
-            if let stela_drivers::net::Join::Joined { ssid } = &join {
-                self.link.ssid = ssid.clone();
-            }
             if let Some(record) = record(&join) {
                 output::arguments(format_args!("{}", record.line()));
             }
+            // The guest's native Wi-Fi chip hears it too.
+            self.wifi.join = Some(join);
         }
         if !carrier && self.move_to_spare(now) {
             // The new adapter's carrier is looked at, and logged, next.

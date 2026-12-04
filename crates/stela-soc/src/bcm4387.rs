@@ -37,6 +37,7 @@
 //! structure. The model releases on the first such poll after a wrapper
 //! reset release; nothing it was given runs.
 pub mod bridge;
+pub mod host;
 pub mod msgbuf;
 pub mod otp;
 
@@ -49,6 +50,8 @@ use core::any::Any;
 use stela_contracts::Refusal;
 use stela_contracts::bus::Width;
 use stela_contracts::refuse;
+pub use stela_drivers::net::Scanned;
+pub use stela_drivers::net::wifi::Band;
 
 pub const VENDOR: u16 = 0x14e4;
 pub const DEVICE: u16 = 0x4433;
@@ -94,12 +97,11 @@ const D2H_DOORBELLS: u32 = 0x3 | 0x3_0000;
 pub enum Request {
     /// Scan, answering with [`Bcm4387::scan_result`] and [`Bcm4387::scan_done`].
     Scan { sync_id: u16 },
-    /// Join `ssid` (and `bssid` when nonzero) with the PSK `pmk` when the
-    /// guest gave one.
+    /// Join `ssid` (and `bssid` when nonzero) with the key the guest gave.
     Join {
         ssid: Vec<u8>,
         bssid: [u8; 6],
-        pmk: Option<Vec<u8>>,
+        credential: host::Credential,
     },
     /// Leave the network.
     Disconnect,
@@ -110,12 +112,29 @@ pub enum Request {
 pub struct Bss {
     pub bssid: [u8; 6],
     pub ssid: Vec<u8>,
-    pub channel: u8,
+    pub band: Band,
+    pub channel: u16,
     pub rssi: i16,
     pub capability: u16,
     pub beacon_period: u16,
     /// The information elements after the fixed beacon fields.
     pub ies: Vec<u8>,
+}
+
+impl From<&Scanned> for Bss {
+    /// A BSS the host station's scan heard, as the chip reports it.
+    fn from(heard: &Scanned) -> Self {
+        Self {
+            bssid: heard.bssid.0,
+            ssid: heard.ssid.clone(),
+            band: heard.band,
+            channel: heard.channel,
+            rssi: i16::from(heard.signal_dbm),
+            capability: heard.capabilities,
+            beacon_period: heard.beacon_interval,
+            ies: heard.elements.clone(),
+        }
+    }
 }
 
 /// The BCM4387 function.
@@ -133,6 +152,17 @@ pub struct Bcm4387 {
     mac: [u8; 6],
     /// The host station's address, once the boot's network gave it.
     host_mac: Option<[u8; 6]>,
+    /// What the guest asked of the host station and waits for.
+    guest: host::Guest,
+    /// Whether macOS's driver has read or written the BARs since the last
+    /// reset, brought the interface up, and how many resets it made.
+    touched: bool,
+    up_seen: bool,
+    resets: u32,
+    watch: host::Watch,
+    /// Why the chip fell back to the USB Ethernet bridge, once it has
+    /// ([`Self::fail`]).
+    failed: Option<String>,
     trace: VecDeque<String>,
     traced: u32,
 }
@@ -157,6 +187,12 @@ impl Bcm4387 {
             dongle: None,
             mac,
             host_mac: None,
+            guest: host::Guest::default(),
+            touched: false,
+            up_seen: false,
+            resets: 0,
+            watch: host::Watch::default(),
+            failed: None,
             trace: VecDeque::new(),
             traced: 0,
         }
@@ -202,6 +238,37 @@ impl Bcm4387 {
         }
     }
 
+    /// macOS's driver cannot use the chip: the guest's network goes back to
+    /// the USB Ethernet bridge, the guest's Wi-Fi is no longer joined, and
+    /// the chip refuses its joins from now on. The first reason is kept and
+    /// logged, whatever the trace holds.
+    pub fn fail(&mut self, reason: String) {
+        if self.failed.is_some() {
+            return;
+        }
+        if self.trace.len() >= TRACE_LINES {
+            self.trace.pop_front();
+        }
+        self.trace.push_back(format!(
+            "WIFI NATIVE fallback: {reason}; macOS's network goes back to the USB Ethernet \
+             bridge\n"
+        ));
+        if self.linked() {
+            self.disconnected(0);
+        }
+        self.failed = Some(reason);
+    }
+
+    /// Whether the chip owns the guest's network: no fallback yet.
+    pub fn active(&self) -> bool {
+        self.failed.is_none()
+    }
+
+    /// Why the chip fell back, once it has.
+    pub fn fallback(&self) -> Option<&str> {
+        self.failed.as_deref()
+    }
+
     /// The next thing the chip asks of the host's radio.
     pub fn take_request(&mut self) -> Option<Request> {
         self.dongle.as_mut()?.requests.pop_front()
@@ -221,10 +288,31 @@ impl Bcm4387 {
         }
     }
 
-    /// The host's radio joined (`Some(bssid)`) or failed to (`None`).
-    pub fn joined(&mut self, bssid: Option<[u8; 6]>) {
+    /// The host's radio joined `bss` (`Some`) or failed to (`None`).
+    pub fn joined(&mut self, bss: Option<&Bss>) {
         if let Some(dongle) = &mut self.dongle {
-            dongle.joined(bssid);
+            dongle.joined(bss);
+        }
+    }
+
+    /// The join the guest asked for failed ([`msgbuf::Dongle::join_failed`]).
+    pub fn join_failed(&mut self, failure: msgbuf::JoinFailure) {
+        if let Some(dongle) = &mut self.dongle {
+            dongle.join_failed(failure);
+        }
+    }
+
+    /// The host's radio moved to `bss`, of the network joined.
+    pub fn roamed(&mut self, bss: &Bss) {
+        if let Some(dongle) = &mut self.dongle {
+            dongle.roamed(bss);
+        }
+    }
+
+    /// The joined BSS's signal, in dBm.
+    pub fn set_signal(&mut self, rssi: i16) {
+        if let Some(dongle) = &mut self.dongle {
+            dongle.set_signal(rssi);
         }
     }
 
@@ -261,48 +349,33 @@ impl Bcm4387 {
         Some(frame)
     }
 
-    /// Answer what the guest asked of the radio from the host station
-    /// ([`bridge`]): `host` is its address, `network` the name of the
-    /// network it is joined to and `up` its link.
-    pub fn serve_host(&mut self, host: [u8; 6], network: Option<&[u8]>, up: bool) {
-        if self.dongle.is_none() {
-            // Before the firmware starts: the chip reports the station's
-            // address as its own.
-            self.mac = host;
-            return;
-        }
-        self.host_mac = Some(host);
-        let network = network.filter(|_| up);
-        while let Some(request) = self.take_request() {
-            match request {
-                Request::Scan { sync_id } => {
-                    if let Some(ssid) = network {
-                        self.scan_result(sync_id, &bridge::host_bss(ssid));
-                    }
-                    self.scan_done(sync_id);
-                }
-                Request::Join { ssid, .. } => match network {
-                    Some(name) if name == ssid.as_slice() => {
-                        self.joined(Some(bridge::host_bss(name).bssid))
-                    }
-                    _ => {
-                        self.note(format!(
-                            "WLAN join refused: the host station is {}\n",
-                            if network.is_some() {
-                                "on another network"
-                            } else {
-                                "not joined"
-                            }
-                        ));
-                        self.joined(None)
-                    }
-                },
-                Request::Disconnect => self.note(String::from("WLAN guest left the network\n")),
+    /// Answer what the guest asked of the radio from the host station as
+    /// `view` shows it ([`host`]), and say what the station is to do for
+    /// it. Before the firmware starts, the chip takes the station's address
+    /// as its own.
+    pub fn serve(&mut self, view: &host::HostView<'_>) -> Vec<host::HostCommand> {
+        self.up_seen |= self.dongle.as_ref().is_some_and(|dongle| dongle.up);
+        if self.failed.is_none() {
+            let progress = host::Progress {
+                touched: self.touched,
+                booted: self.dongle.is_some(),
+                up: self.up_seen,
+                stalled: self.dongle.as_ref().is_some_and(msgbuf::Dongle::stalled),
+                resets: self.resets,
+            };
+            if let Some(reason) = self.watch.check(view.now_ms, view.guest_alive, progress) {
+                self.fail(reason);
             }
         }
-        if network.is_none() && self.linked() {
-            self.disconnected(0);
+        if self.dongle.is_none() {
+            self.mac = view.station;
+            return Vec::new();
         }
+        self.host_mac = Some(view.station);
+        let mut guest = core::mem::take(&mut self.guest);
+        let commands = guest.serve(self, view);
+        self.guest = guest;
+        commands
     }
 
     /// Whether the guest's interface is up and joined.
@@ -450,6 +523,7 @@ impl Bcm4387 {
         address: Option<u32>,
         value: u64,
     ) {
+        self.touched = true;
         if self.traced >= TRACE_ACCESSES {
             return;
         }
@@ -497,6 +571,7 @@ impl Function for Bcm4387 {
                 Ok(u64::from(value))
             }
             2 => {
+                self.touched = true;
                 let mut bytes = [0; 8];
                 let length = width.bytes() as usize;
                 let address = offset as u32;
@@ -534,6 +609,7 @@ impl Function for Bcm4387 {
                 Ok(())
             }
             2 => {
+                self.touched = true;
                 let length = width.bytes() as usize;
                 self.ram_write(offset as u32, &value.to_le_bytes()[..length]);
                 if self.dongle.is_some() {
@@ -549,12 +625,21 @@ impl Function for Bcm4387 {
         self.mailbox_status & self.mailbox_mask != 0
     }
 
+    /// The chip starts over; what decides its fallback carries across,
+    /// with the reset counted and the bring-up's deadline started again at
+    /// the driver's next touch.
     fn reset(&mut self) {
         let mac = self.mac;
         let trace = core::mem::take(&mut self.trace);
+        let mut watch = core::mem::take(&mut self.watch);
+        let (resets, failed) = (self.resets + 1, self.failed.take());
         *self = Self::new(mac);
+        watch.rearm();
+        self.watch = watch;
+        self.resets = resets;
+        self.failed = failed;
         self.trace = trace;
-        self.note(String::from("WLAN chip reset\n"));
+        self.note(format!("WLAN chip reset ({resets} so far)\n"));
     }
 
     fn pending(&self) -> bool {
@@ -572,6 +657,7 @@ impl Function for Bcm4387 {
         let result = dongle.service(&mut ram, memory);
         let raised = core::mem::take(&mut dongle.raise);
         let lines: Vec<String> = core::mem::take(&mut dongle.log);
+        let unanswered = dongle.unanswered.take();
         self.dongle = Some(dongle);
         if raised {
             self.raise();
@@ -579,7 +665,19 @@ impl Function for Bcm4387 {
         for line in lines {
             self.note(line);
         }
-        result
+        // The model's own refusal, or a message it cannot answer, ends the
+        // guest's native Wi-Fi at once; the machine runs on.
+        if let Err(refusal) = result {
+            self.fail(format!(
+                "the chip model refused what macOS's Wi-Fi driver asked: {refusal}"
+            ));
+        }
+        if let Some(message) = unanswered {
+            self.fail(format!(
+                "macOS's Wi-Fi driver sent {message}, which the chip model cannot answer"
+            ));
+        }
+        Ok(())
     }
 
     fn describe(&self) -> &'static str {

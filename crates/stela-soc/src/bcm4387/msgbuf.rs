@@ -15,7 +15,8 @@
 //! addresses are zero. The shared version is 7, the highest Linux takes.
 //! [Inference: Apple's "FW supports IPC protocol V%d, Host supports V%d"
 //! check accepts it; the first hardware boot's log settles it.]
-use super::{Bss, RamView, Request};
+use super::host::Credential;
+use super::{Band, Bss, RamView, Request};
 use crate::apcie::function::HostMemory;
 use alloc::{collections::BTreeMap, collections::VecDeque, format, string::String, vec, vec::Vec};
 use stela_contracts::Refusal;
@@ -73,6 +74,15 @@ mod kind {
     pub const TX_STATUS: u8 = 0x10;
     pub const RXBUF_POST: u8 = 0x11;
     pub const RX_CMPLT: u8 = 0x12;
+    /// Broadcom's later message types (DHD `bcmmsgbuf.h`): the info buffer
+    /// post, and the dynamic ring creation Apple's host uses for its
+    /// debug rings. [Inference: their numbers and layouts as DHD has them;
+    /// the first hardware boot's `WLAN ring created` lines confirm them.]
+    pub const INFO_BUF_POST: u8 = 0x19;
+    pub const H2D_RING_CREATE: u8 = 0x1b;
+    pub const D2H_RING_CREATE: u8 = 0x1c;
+    pub const H2D_RING_CREATE_CMPLT: u8 = 0x1d;
+    pub const D2H_RING_CREATE_CMPLT: u8 = 0x1e;
 }
 
 /// Completion rings, by D2H index.
@@ -93,14 +103,17 @@ mod ioctl {
     pub const GET_SSID: u32 = 25;
     pub const SET_SSID: u32 = 26;
     pub const DISASSOC: u32 = 52;
+    pub const GET_RSSI: u32 = 127;
+    pub const SET_WSEC: u32 = 134;
     pub const GET_BSS_INFO: u32 = 136;
+    pub const SET_WPA_AUTH: u32 = 165;
     pub const GET_VAR: u32 = 262;
     pub const SET_VAR: u32 = 263;
     pub const SET_WSEC_PMK: u32 = 268;
     /// Setters that take their value and need no answer from the radio:
-    /// infra, auth, key, PM, roam trigger, beacon period, band, wsec,
-    /// WPA auth, scan times.
-    pub const ACCEPTED: [u32; 12] = [20, 22, 45, 55, 76, 86, 134, 142, 165, 185, 187, 32];
+    /// infra, auth, key, PM, roam trigger, beacon period, band, scan
+    /// times.
+    pub const ACCEPTED: [u32; 10] = [20, 22, 45, 55, 76, 86, 142, 185, 187, 32];
 }
 
 /// Events (`fweh.h` `BRCMF_E_*`).
@@ -110,13 +123,20 @@ mod event {
     pub const DEAUTH_IND: u32 = 6;
     pub const ASSOC: u32 = 7;
     pub const LINK: u32 = 16;
+    pub const ROAM: u32 = 19;
     pub const PSK_SUP: u32 = 46;
     pub const ESCAN_RESULT: u32 = 69;
     pub const STATUS_SUCCESS: u32 = 0;
     pub const STATUS_FAIL: u32 = 1;
+    pub const STATUS_TIMEOUT: u32 = 2;
+    pub const STATUS_NO_NETWORKS: u32 = 3;
     pub const STATUS_PARTIAL: u32 = 8;
-    /// `WLC_SUP_KEYED`, the supplicant's keyed state.
+    /// `WLC_SUP_KEYED`, the supplicant's keyed state, and `WLC_SUP_TIMEOUT`.
     pub const SUP_KEYED: u32 = 6;
+    pub const SUP_TIMEOUT: u32 = 7;
+    /// `WLC_E_SUP_WPA_PSK_TMO` (`bcmevent.h`): the 4-way handshake timed
+    /// out, which a wrong passphrase gives; 802.11 reason 15 is the same.
+    pub const REASON_PSK_TIMEOUT: u32 = 15;
 }
 
 /// `wl_bss_info` version 109, 128 bytes before its IEs.
@@ -134,6 +154,9 @@ struct Ring {
     /// completion ring.
     index: u16,
     active: bool,
+    /// A ring of Apple's own (a debug submission ring) whose items the
+    /// model takes and drops.
+    sink: bool,
 }
 
 /// A buffer the host posted: its ID, address and length.
@@ -162,12 +185,22 @@ pub struct Dongle {
     /// Frames for the guest waiting for a receive buffer.
     received: VecDeque<Vec<u8>>,
     vars: BTreeMap<String, Vec<u8>>,
-    pmk: Option<Vec<u8>>,
+    /// The key the guest gave for its next join, and its `wsec` and
+    /// `wpa_auth`: both 0 is an open network.
+    credential: Option<Credential>,
+    wsec: u32,
+    wpa_auth: u32,
     ssid: Vec<u8>,
     bssid: [u8; 6],
-    up: bool,
+    /// The BSS joined, as the host station's scan heard it.
+    joined_bss: Option<Bss>,
+    pub(super) up: bool,
+    /// A message the model cannot answer, which the chip falls back on.
+    pub(super) unanswered: Option<String>,
     /// Logged unknown names and message types.
     unknown: Vec<String>,
+    /// The set iovars' names logged so far ([`SET_NAMES`] at most).
+    set_names: Vec<String>,
     pub(super) requests: VecDeque<Request>,
     pub(super) transmitted: VecDeque<Vec<u8>>,
     pub(super) linked: bool,
@@ -175,6 +208,23 @@ pub struct Dongle {
     pub(super) host_mailbox: bool,
     pub(super) log: Vec<String>,
 }
+
+/// Why a join the guest asked for failed ([`Dongle::join_failed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinFailure {
+    /// The network refused the key: a wrong password.
+    Key,
+    /// No scan found the network.
+    NotFound,
+    /// Authentication or association failed, or the guest gave no usable
+    /// key.
+    Refused,
+    /// The station gave no outcome in time.
+    Timeout,
+}
+
+/// How many set iovars' names the log names.
+const SET_NAMES: usize = 256;
 
 /// Frames the model holds for the guest or the host before it drops more.
 const FRAME_BACKLOG: usize = 256;
@@ -202,11 +252,16 @@ impl Dongle {
             events: VecDeque::new(),
             received: VecDeque::new(),
             vars: BTreeMap::new(),
-            pmk: None,
+            credential: None,
+            wsec: 0,
+            wpa_auth: 0,
             ssid: Vec::new(),
             bssid: [0; 6],
+            joined_bss: None,
             up: false,
+            unanswered: None,
             unknown: Vec::new(),
+            set_names: Vec::new(),
             requests: VecDeque::new(),
             transmitted: VecDeque::new(),
             linked: false,
@@ -219,6 +274,11 @@ impl Dongle {
     /// The station address the guest gave the interface (`cur_etheraddr`).
     pub fn mac(&self) -> [u8; 6] {
         self.mac
+    }
+
+    /// The network the guest joined, while it is joined.
+    pub fn joined_network(&self) -> Option<(&[u8], [u8; 6])> {
+        self.linked.then_some((&self.ssid[..], self.bssid))
     }
 
     /// The structures the firmware leaves in RAM at its start, as (address,
@@ -269,6 +329,14 @@ impl Dongle {
             image.push((array, vec![0; 0x100]));
         }
         SHARED
+    }
+
+    /// Whether the host stopped taking the chip's messages: completions
+    /// waiting for room on their ring, or ioctl answers with no response
+    /// buffer posted. (Events wait for buffers by design while the guest's
+    /// interface is down, so they are not counted.)
+    pub fn stalled(&self) -> bool {
+        !self.outbox.is_empty() || !self.answers.is_empty() && self.ioctl_buffers.is_empty()
     }
 
     /// Whether there is work a service would do without a doorbell.
@@ -390,6 +458,9 @@ impl Dongle {
             ring.index = (ring.index + 1) % ring.items;
             taken += 1;
             self.h2d.insert(id, ring);
+            if ring.sink {
+                continue;
+            }
             self.message(id, &item, host)?;
             // A message may delete this ring.
             match self.h2d.get(&id) {
@@ -447,6 +518,7 @@ impl Dongle {
                         item_bytes: get16(item, 30),
                         index: 0,
                         active: true,
+                        sink: false,
                     },
                 );
                 self.log.push(format!(
@@ -486,6 +558,46 @@ impl Dongle {
                 status[1] = item[1];
                 self.outbox.push_back((D2H_TX, status));
             }
+            // Buffers for firmware information the model never has.
+            kind::INFO_BUF_POST => {}
+            // `h2d_ring_create_req` / `d2h_ring_create_req`: the ring's ID
+            // at 8, its host address at 16, items and item bytes at 24 and
+            // 26. A created submission ring is drained and its items
+            // dropped; a completion ring is never written. Either is
+            // acknowledged with status 0.
+            kind::H2D_RING_CREATE | kind::D2H_RING_CREATE => {
+                let id = get16(item, 8);
+                let (items, bytes) = (get16(item, 24), get16(item, 26));
+                let reply = if item[0] == kind::H2D_RING_CREATE {
+                    if items > 0 && bytes > 0 {
+                        self.h2d.insert(
+                            id,
+                            Ring {
+                                base: get64(item, 16),
+                                items,
+                                item_bytes: bytes,
+                                index: 0,
+                                active: true,
+                                sink: true,
+                            },
+                        );
+                    }
+                    kind::H2D_RING_CREATE_CMPLT
+                } else {
+                    kind::D2H_RING_CREATE_CMPLT
+                };
+                self.log.push(format!(
+                    "WLAN ring created: {} ring {id}, {items} x {bytes} bytes\n",
+                    if item[0] == kind::H2D_RING_CREATE {
+                        "submission"
+                    } else {
+                        "completion"
+                    }
+                ));
+                let mut done = header(reply, request);
+                put16(&mut done, 10, id);
+                self.outbox.push_back((D2H_CONTROL, done));
+            }
             other => {
                 let name = format!("message {other:#04x}");
                 if !self.unknown.contains(&name) {
@@ -493,10 +605,12 @@ impl Dongle {
                         "WLAN unanswered {name} on H2D ring {ring}: {:02x?}\n",
                         &item[..item.len().min(40)]
                     ));
-                    self.unknown.push(name);
+                    self.unknown.push(name.clone());
                 }
-                if other == kind::GEN_STATUS {
-                    return Ok(());
+                // A general status needs no answer; anything else leaves the
+                // driver waiting on the model.
+                if other != kind::GEN_STATUS && self.unanswered.is_none() {
+                    self.unanswered = Some(name);
                 }
             }
         }
@@ -536,25 +650,31 @@ impl Dongle {
                 (0, Vec::new())
             }
             ioctl::SET_SSID => {
-                let length = (get32(input, 0) as usize).min(32);
-                self.ssid = input.get(4..4 + length).unwrap_or_default().to_vec();
-                self.log.push(format!(
-                    "WLAN join requested: {} bytes of SSID, PMK {}\n",
-                    self.ssid.len(),
-                    if self.pmk.is_some() { "given" } else { "none" }
-                ));
-                self.requests.push_back(Request::Join {
-                    ssid: self.ssid.clone(),
-                    bssid: [0; 6],
-                    pmk: self.pmk.clone(),
-                });
+                // `brcmf_join_params_le`: the SSID, then the association
+                // parameters' BSSID.
+                self.join(input, 36);
                 (0, Vec::new())
             }
             ioctl::SET_WSEC_PMK => {
-                let length = usize::from(get16(input, 0)).min(64);
-                self.pmk = Some(input.get(4..4 + length).unwrap_or_default().to_vec());
+                self.credential = Credential::from_wsec_pmk(input);
                 (0, Vec::new())
             }
+            ioctl::SET_WSEC => {
+                self.wsec = get32(input, 0);
+                (0, Vec::new())
+            }
+            ioctl::SET_WPA_AUTH => {
+                self.wpa_auth = get32(input, 0);
+                (0, Vec::new())
+            }
+            ioctl::GET_RSSI if self.linked => {
+                // `scb_val_t`: the value, then the address.
+                let rssi = self.joined_bss.as_ref().map_or(-50, |bss| bss.rssi);
+                let mut answer = i32::from(rssi).to_le_bytes().to_vec();
+                answer.extend_from_slice(&self.bssid);
+                (0, answer)
+            }
+            ioctl::GET_RSSI => (BCME_NOTASSOCIATED, Vec::new()),
             ioctl::DISASSOC => {
                 self.requests.push_back(Request::Disconnect);
                 self.linked = false;
@@ -569,15 +689,16 @@ impl Dongle {
                 (0, answer)
             }
             ioctl::GET_BSS_INFO if self.linked => {
-                let bss = Bss {
+                let bss = self.joined_bss.clone().unwrap_or_else(|| Bss {
                     bssid: self.bssid,
                     ssid: self.ssid.clone(),
+                    band: Band::Ghz2,
                     channel: 1,
                     rssi: -50,
                     capability: 0x0411,
                     beacon_period: 100,
                     ies: Vec::new(),
-                };
+                });
                 let mut answer = 0u32.to_le_bytes().to_vec();
                 answer.extend_from_slice(&bss_info(&bss));
                 let length = answer.len() as u32;
@@ -611,9 +732,12 @@ impl Dongle {
                 "wl0: Dec  4 2026 00:00:00 version 23.10.1000.0 (Stambha modeled BCM4387) FWID 01-00000000\n",
             ),
             // Few features: AWDL, NAN, proximity and the rest stay off.
-            "cap" => {
-                text("sta wme 802.11d 802.11h dualband ampdu ampdu_tx ampdu_rx amsdurx mfp sae")
-            }
+            // SAE with hash-to-element, which the host station's own SAE
+            // runs whenever the AP's RSNXE offers it, so a WPA3 network
+            // that requires it (every 6 GHz one) is one macOS may join.
+            "cap" => text(
+                "sta wme 802.11d 802.11h dualband ampdu ampdu_tx ampdu_rx amsdurx mfp sae sae_h2e",
+            ),
             "cur_etheraddr" => self.mac.to_vec(),
             "clmver" => text("API: 20.0 Data: Stambha.Model Compiler: 1.0 ClmImport: 1.0"),
             "txcapver" => text("Stambha model"),
@@ -628,6 +752,13 @@ impl Dongle {
     }
 
     fn set_var(&mut self, name: &str, value: &[u8]) {
+        // Each name once, never its value: the first hardware boot's log
+        // shows which iovars carry macOS's keys and settings.
+        if self.set_names.len() < SET_NAMES && !self.set_names.iter().any(|seen| seen == name) {
+            self.set_names.push(String::from(name));
+            self.log
+                .push(format!("WLAN set iovar {name} ({} bytes)\n", value.len()));
+        }
         match name {
             "escan" => {
                 // `brcmf_escan_params_le`: version, action, sync ID.
@@ -639,6 +770,25 @@ impl Dongle {
             "cur_etheraddr" if value.len() >= 6 => {
                 self.mac.copy_from_slice(&value[..6]);
             }
+            // `brcmf_ext_join_params_le`: the SSID, 20 bytes of scan
+            // parameters, then the association parameters' BSSID.
+            "join" => self.join(value, 56),
+            "wsec" => self.wsec = get32(value, 0),
+            "wpa_auth" => self.wpa_auth = get32(value, 0),
+            // `brcmf_wsec_sae_pwd_le`: the SAE password's length and bytes.
+            "sae_password" => {
+                let length = usize::from(get16(value, 0)).min(128);
+                if let Some(password) = value.get(2..2 + length) {
+                    self.credential = Some(Credential::Passphrase(zeroize::Zeroizing::new(
+                        password.to_vec(),
+                    )));
+                }
+            }
+            "wsec_info" => {
+                if let Some(password) = Credential::from_wsec_info(value) {
+                    self.credential = Some(password);
+                }
+            }
             "clmload" | "txcapload" | "calload" => {
                 self.log.push(format!(
                     "WLAN {name} chunk of {} bytes accepted\n",
@@ -647,7 +797,37 @@ impl Dongle {
             }
             _ => {}
         }
-        self.vars.insert(String::from(name), value.to_vec());
+        // Keys are not kept where `get_var` would read them back.
+        if !matches!(name, "sae_password" | "wsec_info" | "join") {
+            self.vars.insert(String::from(name), value.to_vec());
+        }
+    }
+
+    /// A join the guest asked for: the SSID at the start of `params`, the
+    /// BSSID at `bssid_at` when present, with the key the guest gave.
+    fn join(&mut self, params: &[u8], bssid_at: usize) {
+        let length = (get32(params, 0) as usize).min(32);
+        self.ssid = params.get(4..4 + length).unwrap_or_default().to_vec();
+        let bssid = params
+            .get(bssid_at..bssid_at + 6)
+            .map_or([0; 6], |bytes| bytes.try_into().expect("six bytes"));
+        let credential = if self.wsec == 0 && self.wpa_auth == 0 {
+            Credential::Open
+        } else {
+            self.credential.clone().unwrap_or(Credential::Missing)
+        };
+        self.log.push(format!(
+            "WLAN join requested: {} bytes of SSID, {}, wsec {:#x} wpa_auth {:#x}\n",
+            self.ssid.len(),
+            credential.kind(),
+            self.wsec,
+            self.wpa_auth
+        ));
+        self.requests.push_back(Request::Join {
+            ssid: self.ssid.clone(),
+            bssid,
+            credential,
+        });
     }
 
     // Events.
@@ -727,15 +907,17 @@ impl Dongle {
         self.log.push(format!("WLAN scan {sync_id} complete\n"));
     }
 
-    pub fn joined(&mut self, bssid: Option<[u8; 6]>) {
-        match bssid {
-            Some(bssid) => {
+    pub fn joined(&mut self, bss: Option<&Bss>) {
+        match bss {
+            Some(bss) => {
+                let bssid = bss.bssid;
                 self.bssid = bssid;
+                self.joined_bss = Some(bss.clone());
                 self.linked = true;
                 self.event(event::AUTH, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
                 self.event(event::ASSOC, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
                 self.event(event::LINK, event::STATUS_SUCCESS, 0, 1, bssid, &[]);
-                if self.pmk.is_some() {
+                if self.wsec != 0 || self.wpa_auth != 0 {
                     self.event(event::PSK_SUP, event::SUP_KEYED, 0, 0, bssid, &[]);
                 }
                 self.event(event::SET_SSID, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
@@ -745,6 +927,58 @@ impl Dongle {
                 self.event(event::SET_SSID, event::STATUS_FAIL, 0, 0, [0; 6], &[]);
                 self.log.push(String::from("WLAN join failed\n"));
             }
+        }
+    }
+
+    /// The join the guest asked for failed, as the firmware reports each
+    /// cause [Inference: from brcmfmac's handling and Broadcom's
+    /// `bcmevent.h`; Apple's reading of them shows on hardware]: a key the
+    /// network refused as its 4-way handshake timing out
+    /// (`WLC_E_PSK_SUP` with `WLC_SUP_TIMEOUT` and `WLC_E_SUP_WPA_PSK_TMO`,
+    /// then a deauthentication with 802.11 reason 15), a network not found
+    /// as `WLC_E_SET_SSID` with `NO_NETWORKS`, and the rest as a failed or
+    /// timed-out `WLC_E_SET_SSID`.
+    pub fn join_failed(&mut self, failure: JoinFailure) {
+        let status = match failure {
+            JoinFailure::Key => {
+                let reason = event::REASON_PSK_TIMEOUT;
+                self.event(event::PSK_SUP, event::SUP_TIMEOUT, reason, 0, [0; 6], &[]);
+                self.event(
+                    event::DEAUTH_IND,
+                    event::STATUS_SUCCESS,
+                    reason,
+                    0,
+                    [0; 6],
+                    &[],
+                );
+                event::STATUS_FAIL
+            }
+            JoinFailure::NotFound => event::STATUS_NO_NETWORKS,
+            JoinFailure::Refused => {
+                self.event(event::AUTH, event::STATUS_FAIL, 0, 0, [0; 6], &[]);
+                event::STATUS_FAIL
+            }
+            JoinFailure::Timeout => event::STATUS_TIMEOUT,
+        };
+        self.linked = false;
+        self.event(event::SET_SSID, status, 0, 0, [0; 6], &[]);
+        self.log.push(format!("WLAN join failed: {failure:?}\n"));
+    }
+
+    /// The station moved to another BSS of the network joined.
+    pub fn roamed(&mut self, bss: &Bss) {
+        self.bssid = bss.bssid;
+        self.joined_bss = Some(bss.clone());
+        self.event(event::ROAM, event::STATUS_SUCCESS, 0, 0, bss.bssid, &[]);
+        self.event(event::LINK, event::STATUS_SUCCESS, 0, 1, bss.bssid, &[]);
+        self.log
+            .push(String::from("WLAN roamed to another BSS of the network\n"));
+    }
+
+    /// The joined BSS's signal, as the station last heard it.
+    pub fn set_signal(&mut self, rssi: i16) {
+        if let Some(bss) = &mut self.joined_bss {
+            bss.rssi = rssi;
         }
     }
 
@@ -874,10 +1108,29 @@ fn header(kind: u8, request: u32) -> Vec<u8> {
     message
 }
 
+/// The most IE bytes one BSS of a scan result carries, so that its event
+/// fits an event buffer (Linux posts 2 KiB ones): longer lists end at the
+/// last whole element that fits.
+pub const SCAN_IES_MAX: usize = 1536;
+
+/// `ies` cut at the last whole element within `max` bytes.
+pub fn trim_ies(ies: &[u8], max: usize) -> &[u8] {
+    let mut end = 0;
+    while let Some(&length) = ies.get(end + 1) {
+        let next = end + 2 + usize::from(length);
+        if next > ies.len() || next > max {
+            break;
+        }
+        end = next;
+    }
+    &ies[..end]
+}
+
 /// `wl_bss_info` version 109 with its IEs.
 pub fn bss_info(bss: &Bss) -> Vec<u8> {
+    let ies = trim_ies(&bss.ies, SCAN_IES_MAX);
     let mut info = vec![0u8; BSS_INFO_BYTES];
-    put32(&mut info, 0, (BSS_INFO_BYTES + bss.ies.len()) as u32);
+    put32(&mut info, 0, (BSS_INFO_BYTES + ies.len()) as u32);
     put32(&mut info, 4, BSS_INFO_VERSION);
     info[8..14].copy_from_slice(&bss.bssid);
     put16(&mut info, 14, bss.beacon_period);
@@ -885,21 +1138,28 @@ pub fn bss_info(bss: &Bss) -> Vec<u8> {
     let ssid = &bss.ssid[..bss.ssid.len().min(32)];
     info[18] = ssid.len() as u8;
     info[19..19 + ssid.len()].copy_from_slice(ssid);
-    put16(&mut info, 72, chanspec(bss.channel));
+    put16(&mut info, 72, chanspec(bss.band, bss.channel));
     put16(&mut info, 78, bss.rssi as u16);
-    info[88] = bss.channel;
+    info[88] = bss.channel.min(255) as u8;
     put16(&mut info, 116, BSS_INFO_BYTES as u16);
-    put32(&mut info, 120, bss.ies.len() as u32);
+    put32(&mut info, 120, ies.len() as u32);
     put16(&mut info, 124, (bss.rssi + 95).max(0) as u16);
-    info.extend_from_slice(&bss.ies);
+    info.extend_from_slice(ies);
     info
 }
 
-/// A 20 MHz chanspec in the 802.11ac encoding (brcmu `d11ac` chanspecs):
-/// channels up to 14 in 2.4 GHz, the rest in 5 GHz.
-pub fn chanspec(channel: u8) -> u16 {
-    let band = if channel <= 14 { 0x0000 } else { 0xc000 };
-    u16::from(channel) | 0x1000 | band
+/// A 20 MHz chanspec in the 802.11ac encoding (brcmu `d11ac` chanspecs,
+/// bandwidth 0x1000): band 0x0000 for 2.4 GHz and 0xc000 for 5 GHz, and
+/// 0x4000 for 6 GHz, the slot Broadcom's newer `bcmwifi_channels.h` gives
+/// `WL_CHANSPEC_BAND_6G`. [Inference: the 4387 firmware's own encoding;
+/// a 6 GHz network listed with a wrong band shows in the guest's scan.]
+pub fn chanspec(band: Band, channel: u16) -> u16 {
+    let band = match band {
+        Band::Ghz2 => 0x0000,
+        Band::Ghz5 => 0xc000,
+        Band::Ghz6 => 0x4000,
+    };
+    (channel & 0xff) | 0x1000 | band
 }
 
 fn put16(buffer: &mut [u8], at: usize, value: u16) {

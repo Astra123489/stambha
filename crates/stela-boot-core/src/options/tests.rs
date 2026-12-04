@@ -727,6 +727,11 @@ fn the_native_wifi_options_round_trip_and_are_off_by_default() {
     assert!(options.wifi_native_port && !options.wifi_native);
     assert_eq!(options.to_string(), line);
     assert!(!System::default().to_string().contains("wifi-native"));
+    let line = format!("--system --storage {DISK} --input {NO_WIFI_NATIVE}");
+    let options = round_trip(&line);
+    assert!(options.no_wifi_native && !options.wifi_native);
+    assert_eq!(options.to_string(), line);
+    assert!(!System::default().no_wifi_native);
 }
 
 /// The guest's USB speaker is off unless asked for, and `--audio-check`,

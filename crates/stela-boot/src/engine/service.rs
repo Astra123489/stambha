@@ -431,9 +431,8 @@ impl Service {
                     devices.network_recycle(frame);
                 }
                 // The guest's native Wi-Fi function, when it has one,
-                // scans and joins through the host adapter's network.
-                let (wifi, up) = network.wifi_network();
-                devices.wlan_serve(network.mac().0, wifi, up);
+                // scans and joins through the host adapter.
+                network.serve_wifi(devices);
                 network.deliver(devices);
             });
             split.add(4, delivering, host::rdtsc());

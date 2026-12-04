@@ -257,6 +257,13 @@ fn an_iovar_is_answered_through_the_control_rings() {
     let (status, answer) = host.ioctl(262, b"ver\0", 128);
     assert_eq!(status, 0);
     assert!(String::from_utf8_lossy(&answer).starts_with("wl0:"));
+    let (status, answer) = host.ioctl(262, b"cap\0", 256);
+    assert_eq!(status, 0);
+    let cap = String::from_utf8_lossy(&answer).into_owned();
+    assert!(
+        cap.contains(" sae sae_h2e") && !cap.contains("awdl"),
+        "{cap}"
+    );
     let (status, _) = host.ioctl(262, b"awdl_if\0", 16);
     assert_eq!(status, -23, "unknown iovars are unsupported");
     let (status, _) = host.ioctl(263, b"mpc\0\x00\x00\x00\x00", 0);
@@ -295,6 +302,7 @@ fn a_scan_is_asked_of_the_host_and_its_results_come_back_as_events() {
     let bss = Bss {
         bssid: [0xa0, 1, 2, 3, 4, 5],
         ssid: b"Home".to_vec(),
+        band: Band::Ghz2,
         channel: 6,
         rssi: -48,
         capability: 0x0431,
@@ -345,6 +353,9 @@ fn frames_flow_both_ways_once_joined() {
     let mut pmk = vec![0u8; 68];
     pmk[..2].copy_from_slice(&32u16.to_le_bytes());
     pmk[4..36].fill(0x5a);
+    // WPA2-PSK: wsec AES, wpa_auth WPA2_AUTH_PSK, then the PMK.
+    assert_eq!(host.ioctl(134, &4u32.to_le_bytes(), 0).0, 0);
+    assert_eq!(host.ioctl(165, &0x80u32.to_le_bytes(), 0).0, 0);
     assert_eq!(host.ioctl(268, &pmk, 0).0, 0);
     assert_eq!(host.ioctl(26, &ssid, 0).0, 0);
     assert_eq!(
@@ -352,10 +363,19 @@ fn frames_flow_both_ways_once_joined() {
         Some(Request::Join {
             ssid: b"Home".to_vec(),
             bssid: [0; 6],
-            pmk: Some(vec![0x5a; 32])
+            credential: host::Credential::Pmk(zeroize::Zeroizing::new([0x5a; 32])),
         })
     );
-    host.chip.joined(Some([0xa0, 1, 2, 3, 4, 5]));
+    host.chip.joined(Some(&Bss {
+        bssid: [0xa0, 1, 2, 3, 4, 5],
+        ssid: b"Home".to_vec(),
+        band: Band::Ghz5,
+        channel: 36,
+        rssi: -50,
+        capability: 0x11,
+        beacon_period: 100,
+        ies: Vec::new(),
+    }));
     assert!(host.chip.linked());
     // A flow ring and one transmitted frame.
     let mut create = vec![0u8; 40];
@@ -412,3 +432,6 @@ fn frames_flow_both_ways_once_joined() {
     host.memory.read(RX, &mut landed).unwrap();
     assert_eq!(landed, incoming);
 }
+
+mod fallback;
+mod guest;
