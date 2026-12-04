@@ -31,6 +31,7 @@ pub mod aic1;
 pub mod amcc;
 pub mod ans;
 pub mod apcie;
+pub mod bcm4387;
 pub mod asc;
 pub mod atc_phy;
 pub mod bridge;

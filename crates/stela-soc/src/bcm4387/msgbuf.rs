@@ -1,0 +1,923 @@
+//! The firmware side of Broadcom's PCIe message-buffer protocol, played by
+//! the model: the shared structure in chip RAM, the common rings, the
+//! control path (ioctls and iovars), events, and the data path as 802.3
+//! frames.
+//!
+//! Layouts are Broadcom's `pciedev_shared_t`, `ring_info`, `ring_mem` and
+//! `msgbuf` messages as Linux brcmfmac uses them (`pcie.c`
+//! `BRCMF_SHARED_*_OFFSET`, `BRCMF_RING_*_OFFSET`; `msgbuf.c` message
+//! structures; `fwil_types.h`; `fweh.h`). Apple's host fills the four
+//! index-array host addresses of `ring_info` at offsets 0x14..0x30
+//! (`AppleBCMWLANBusInterfacePCIe::initRingInfo`, 26B123
+//! 0xfffffe0008f5bb5c), so the shared structure claims DMA'd indices
+//! (`BRCMF_PCIE_SHARED_DMA_INDEX`) and the model reads and writes them in
+//! host memory, falling back to the arrays in chip RAM while those
+//! addresses are zero. The shared version is 7, the highest Linux takes.
+//! [Inference: Apple's "FW supports IPC protocol V%d, Host supports V%d"
+//! check accepts it; the first hardware boot's log settles it.]
+use super::{Bss, RamView, Request};
+use crate::apcie::function::HostMemory;
+use alloc::{collections::BTreeMap, collections::VecDeque, format, string::String, vec, vec::Vec};
+use stela_contracts::Refusal;
+
+/// Where the model's structures sit in chip RAM: above any firmware image
+/// macOS writes (4387 images are below 2 MiB) and below the NVRAM and the
+/// random seed at RAM's top.
+const SHARED: u32 = 0x70_0000;
+const RING_INFO: u32 = SHARED + 0x100;
+const RING_MEM: u32 = SHARED + 0x200;
+const H2D_MAILBOX_DATA: u32 = SHARED + 0x400;
+const D2H_MAILBOX_DATA: u32 = SHARED + 0x404;
+const CONSOLE: u32 = SHARED + 0x500;
+const CONSOLE_BUFFER: u32 = SHARED + 0x600;
+const CONSOLE_BYTES: u32 = 0x400;
+const H2D_W: u32 = SHARED + 0x1000;
+const H2D_R: u32 = SHARED + 0x1400;
+const D2H_W: u32 = SHARED + 0x1800;
+const D2H_R: u32 = SHARED + 0x1c00;
+
+pub const SHARED_VERSION: u32 = 7;
+const SHARED_DMA_INDEX: u32 = 0x1_0000;
+const MAX_FLOWRINGS: u16 = 40;
+/// Common submission rings: control and receive-buffer post.
+const H2D_COMMON: u16 = 2;
+/// Common completion rings: control, transmit and receive completion, and
+/// room for the debug rings Apple's host creates.
+const D2H_COMMON: u16 = 3;
+const D2H_EXTRA: u16 = 4;
+
+/// The common rings: (id, items, item bytes), version 7 sizes
+/// (`msgbuf.h`; v7 completions are 24 and 40 bytes).
+const CONTROL_SUBMIT: (u16, u16) = (64, 40);
+const RXPOST: (u16, u16) = (512, 32);
+const CONTROL_COMPLETE: (u16, u16) = (64, 24);
+const TX_COMPLETE: (u16, u16) = (512, 24);
+const RX_COMPLETE: (u16, u16) = (512, 40);
+
+/// Message types (`msgbuf.c` `MSGBUF_TYPE_*`).
+mod kind {
+    pub const GEN_STATUS: u8 = 0x01;
+    pub const FLOW_RING_CREATE: u8 = 0x03;
+    pub const FLOW_RING_CREATE_CMPLT: u8 = 0x04;
+    pub const FLOW_RING_DELETE: u8 = 0x05;
+    pub const FLOW_RING_DELETE_CMPLT: u8 = 0x06;
+    pub const FLOW_RING_FLUSH: u8 = 0x07;
+    pub const FLOW_RING_FLUSH_CMPLT: u8 = 0x08;
+    pub const IOCTLPTR_REQ: u8 = 0x09;
+    pub const IOCTLPTR_REQ_ACK: u8 = 0x0a;
+    pub const IOCTLRESP_BUF_POST: u8 = 0x0b;
+    pub const IOCTL_CMPLT: u8 = 0x0c;
+    pub const EVENT_BUF_POST: u8 = 0x0d;
+    pub const WL_EVENT: u8 = 0x0e;
+    pub const TX_POST: u8 = 0x0f;
+    pub const TX_STATUS: u8 = 0x10;
+    pub const RXBUF_POST: u8 = 0x11;
+    pub const RX_CMPLT: u8 = 0x12;
+}
+
+/// Completion rings, by D2H index.
+const D2H_CONTROL: usize = 0;
+const D2H_TX: usize = 1;
+const D2H_RX: usize = 2;
+
+/// `BCME_UNSUPPORTED` and `BCME_NOTASSOCIATED` (`brcmu_utils.h`).
+const BCME_UNSUPPORTED: i16 = -23;
+const BCME_NOTASSOCIATED: i16 = -17;
+
+/// Ioctls (`fwil.h` `BRCMF_C_*`).
+mod ioctl {
+    pub const GET_VERSION: u32 = 1;
+    pub const UP: u32 = 2;
+    pub const DOWN: u32 = 3;
+    pub const GET_BSSID: u32 = 23;
+    pub const GET_SSID: u32 = 25;
+    pub const SET_SSID: u32 = 26;
+    pub const DISASSOC: u32 = 52;
+    pub const GET_BSS_INFO: u32 = 136;
+    pub const GET_VAR: u32 = 262;
+    pub const SET_VAR: u32 = 263;
+    pub const SET_WSEC_PMK: u32 = 268;
+    /// Setters that take their value and need no answer from the radio:
+    /// infra, auth, key, PM, roam trigger, beacon period, band, wsec,
+    /// WPA auth, scan times.
+    pub const ACCEPTED: [u32; 12] = [20, 22, 45, 55, 76, 86, 134, 142, 165, 185, 187, 32];
+}
+
+/// Events (`fweh.h` `BRCMF_E_*`).
+mod event {
+    pub const SET_SSID: u32 = 0;
+    pub const AUTH: u32 = 3;
+    pub const DEAUTH_IND: u32 = 6;
+    pub const ASSOC: u32 = 7;
+    pub const LINK: u32 = 16;
+    pub const PSK_SUP: u32 = 46;
+    pub const ESCAN_RESULT: u32 = 69;
+    pub const STATUS_SUCCESS: u32 = 0;
+    pub const STATUS_FAIL: u32 = 1;
+    pub const STATUS_PARTIAL: u32 = 8;
+    /// `WLC_SUP_KEYED`, the supplicant's keyed state.
+    pub const SUP_KEYED: u32 = 6;
+}
+
+/// `wl_bss_info` version 109, 128 bytes before its IEs.
+const BSS_INFO_VERSION: u32 = 109;
+const BSS_INFO_BYTES: usize = 128;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Ring {
+    /// Host address of the ring; for a common ring read from its `ring_mem`
+    /// once the host wrote it.
+    base: u64,
+    items: u16,
+    item_bytes: u16,
+    /// The dongle's index: read for a submission ring, write for a
+    /// completion ring.
+    index: u16,
+    active: bool,
+}
+
+/// A buffer the host posted: its ID, address and length.
+#[derive(Debug, Clone, Copy)]
+struct Posted {
+    id: u32,
+    address: u64,
+    bytes: u16,
+}
+
+/// The dongle.
+pub struct Dongle {
+    mac: [u8; 6],
+    h2d: BTreeMap<u16, Ring>,
+    d2h: Vec<Ring>,
+    ioctl_buffers: VecDeque<Posted>,
+    event_buffers: VecDeque<Posted>,
+    rx_buffers: VecDeque<Posted>,
+    /// Completions waiting for ring room, by D2H ring.
+    outbox: VecDeque<(usize, Vec<u8>)>,
+    /// Ioctl answers waiting for a response buffer: (transaction, command,
+    /// status, data).
+    answers: VecDeque<(u16, u32, i16, Vec<u8>)>,
+    /// Event packets waiting for an event buffer.
+    events: VecDeque<Vec<u8>>,
+    /// Frames for the guest waiting for a receive buffer.
+    received: VecDeque<Vec<u8>>,
+    vars: BTreeMap<String, Vec<u8>>,
+    pmk: Option<Vec<u8>>,
+    ssid: Vec<u8>,
+    bssid: [u8; 6],
+    up: bool,
+    /// Logged unknown names and message types.
+    unknown: Vec<String>,
+    pub(super) requests: VecDeque<Request>,
+    pub(super) transmitted: VecDeque<Vec<u8>>,
+    pub(super) linked: bool,
+    pub(super) raise: bool,
+    pub(super) host_mailbox: bool,
+    pub(super) log: Vec<String>,
+}
+
+/// Frames the model holds for the guest or the host before it drops more.
+const FRAME_BACKLOG: usize = 256;
+
+impl Dongle {
+    pub fn new(mac: [u8; 6]) -> Self {
+        let ring = |(items, item_bytes): (u16, u16)| Ring {
+            items,
+            item_bytes,
+            active: true,
+            ..Ring::default()
+        };
+        let mut h2d = BTreeMap::new();
+        h2d.insert(0, ring(CONTROL_SUBMIT));
+        h2d.insert(1, ring(RXPOST));
+        Self {
+            mac,
+            h2d,
+            d2h: vec![ring(CONTROL_COMPLETE), ring(TX_COMPLETE), ring(RX_COMPLETE)],
+            ioctl_buffers: VecDeque::new(),
+            event_buffers: VecDeque::new(),
+            rx_buffers: VecDeque::new(),
+            outbox: VecDeque::new(),
+            answers: VecDeque::new(),
+            events: VecDeque::new(),
+            received: VecDeque::new(),
+            vars: BTreeMap::new(),
+            pmk: None,
+            ssid: Vec::new(),
+            bssid: [0; 6],
+            up: false,
+            unknown: Vec::new(),
+            requests: VecDeque::new(),
+            transmitted: VecDeque::new(),
+            linked: false,
+            raise: false,
+            host_mailbox: false,
+            log: Vec::new(),
+        }
+    }
+
+    /// The station address the guest gave the interface (`cur_etheraddr`).
+    pub fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    /// The structures the firmware leaves in RAM at its start, as (address,
+    /// bytes), and the shared structure's address.
+    pub fn publish(&mut self, image: &mut Vec<(u32, Vec<u8>)>) -> u32 {
+        let mut shared = vec![0u8; 0x100];
+        put32(&mut shared, 0x00, SHARED_VERSION | SHARED_DMA_INDEX);
+        put32(&mut shared, 0x14, CONSOLE);
+        // `max_host_rxbufs` and `dma_rxoffset`.
+        put16(&mut shared, 0x22, RXPOST.0);
+        put32(&mut shared, 0x24, 0);
+        put32(&mut shared, 0x28, H2D_MAILBOX_DATA);
+        put32(&mut shared, 0x2c, D2H_MAILBOX_DATA);
+        put32(&mut shared, 0x30, RING_INFO);
+        image.push((SHARED, shared));
+        let mut info = vec![0u8; 0x40];
+        put32(&mut info, 0x00, RING_MEM);
+        put32(&mut info, 0x04, H2D_W);
+        put32(&mut info, 0x08, H2D_R);
+        put32(&mut info, 0x0c, D2H_W);
+        put32(&mut info, 0x10, D2H_R);
+        put16(&mut info, 0x34, MAX_FLOWRINGS);
+        put16(&mut info, 0x36, H2D_COMMON + MAX_FLOWRINGS);
+        put16(&mut info, 0x38, D2H_COMMON + D2H_EXTRA);
+        image.push((RING_INFO, info));
+        // `ring_mem` of the five common rings, submission then completion.
+        let mut memory = vec![0u8; 5 * 16];
+        let rings = [
+            CONTROL_SUBMIT,
+            RXPOST,
+            CONTROL_COMPLETE,
+            TX_COMPLETE,
+            RX_COMPLETE,
+        ];
+        for (index, (items, bytes)) in rings.into_iter().enumerate() {
+            let at = index * 16;
+            put16(&mut memory, at, index as u16);
+            put16(&mut memory, at + 4, items);
+            put16(&mut memory, at + 6, bytes);
+        }
+        image.push((RING_MEM, memory));
+        let mut console = vec![0u8; 0x20];
+        put32(&mut console, 0x08, CONSOLE_BUFFER);
+        put32(&mut console, 0x0c, CONSOLE_BYTES);
+        image.push((CONSOLE, console));
+        image.push((CONSOLE_BUFFER, vec![0; CONSOLE_BYTES as usize]));
+        for array in [H2D_W, H2D_R, D2H_W, D2H_R, H2D_MAILBOX_DATA] {
+            image.push((array, vec![0; 0x100]));
+        }
+        SHARED
+    }
+
+    /// Whether there is work a service would do without a doorbell.
+    pub fn has_work(&self) -> bool {
+        !self.outbox.is_empty()
+            || self.host_mailbox
+            || !self.answers.is_empty() && !self.ioctl_buffers.is_empty()
+            || !self.events.is_empty() && !self.event_buffers.is_empty()
+            || !self.received.is_empty() && !self.rx_buffers.is_empty()
+    }
+
+    /// Take the host's submissions and post the completions that fit.
+    pub fn service(
+        &mut self,
+        ram: &mut RamView<'_>,
+        host: &mut dyn HostMemory,
+    ) -> Result<(), Refusal> {
+        if core::mem::take(&mut self.host_mailbox) {
+            self.mailbox(ram);
+        }
+        let ids: Vec<u16> = self.h2d.keys().copied().collect();
+        for id in ids {
+            self.drain(id, ram, host)?;
+        }
+        self.fill_buffers(host)?;
+        self.flush(ram, host)
+    }
+
+    /// Host-to-dongle mailbox data (brcmfmac `BRCMF_H2D_HOST_*`): D3 inform
+    /// is acknowledged (`BRCMF_D2H_DEV_D3_ACK`); the rest is logged.
+    fn mailbox(&mut self, ram: &mut RamView<'_>) {
+        let data = ram.read32(H2D_MAILBOX_DATA);
+        if data == 0 {
+            return;
+        }
+        ram.write32(H2D_MAILBOX_DATA, 0);
+        self.log.push(format!("WLAN host mailbox data {data:#x}\n"));
+        if data & 1 != 0 {
+            ram.write32(D2H_MAILBOX_DATA, 1);
+            self.raise = true;
+        }
+    }
+
+    fn index_address(&self, ram: &RamView<'_>, info_offset: u32, tcm: u32, ring: usize) -> IndexAt {
+        let host = ram.read64(RING_INFO + info_offset);
+        if host != 0 {
+            IndexAt::Host(host + 4 * ring as u64)
+        } else {
+            IndexAt::Ram(tcm + 4 * ring as u32)
+        }
+    }
+
+    fn read_index(
+        &self,
+        ram: &RamView<'_>,
+        at: IndexAt,
+        host: &mut dyn HostMemory,
+    ) -> Result<u16, Refusal> {
+        Ok(match at {
+            IndexAt::Host(address) => {
+                let mut word = [0; 4];
+                host.read(address, &mut word)?;
+                u32::from_le_bytes(word) as u16
+            }
+            IndexAt::Ram(address) => ram.read32(address) as u16,
+        })
+    }
+
+    fn write_index(
+        ram: &mut RamView<'_>,
+        at: IndexAt,
+        value: u16,
+        host: &mut dyn HostMemory,
+    ) -> Result<(), Refusal> {
+        match at {
+            IndexAt::Host(address) => host.write(address, &u32::from(value).to_le_bytes()),
+            IndexAt::Ram(address) => {
+                ram.write32(address, u32::from(value));
+                Ok(())
+            }
+        }
+    }
+
+    /// A common ring's host address from its `ring_mem` (offset 8).
+    fn ring_base(&mut self, ram: &RamView<'_>, common: usize) -> u64 {
+        ram.read64(RING_MEM + common as u32 * 16 + 8)
+    }
+
+    fn drain(
+        &mut self,
+        id: u16,
+        ram: &mut RamView<'_>,
+        host: &mut dyn HostMemory,
+    ) -> Result<(), Refusal> {
+        let mut ring = self.h2d[&id];
+        if id < H2D_COMMON {
+            ring.base = self.ring_base(ram, usize::from(id));
+        }
+        if !ring.active || ring.base == 0 {
+            return Ok(());
+        }
+        let write_at = self.index_address(ram, 0x14, H2D_W, usize::from(id));
+        let write = self.read_index(ram, write_at, host)?;
+        if write >= ring.items {
+            return Err(stela_contracts::refuse!(
+                "WLAN H2D ring {id} write index {write} past its {items} items",
+                id,
+                write,
+                items = ring.items
+            ));
+        }
+        let mut item = vec![0u8; usize::from(ring.item_bytes)];
+        let mut taken = 0;
+        while ring.index != write && taken < ring.items {
+            host.read(
+                ring.base + u64::from(ring.index) * u64::from(ring.item_bytes),
+                &mut item,
+            )?;
+            ring.index = (ring.index + 1) % ring.items;
+            taken += 1;
+            self.h2d.insert(id, ring);
+            self.message(id, &item, host)?;
+            // A message may delete this ring.
+            match self.h2d.get(&id) {
+                Some(current) => ring.active = current.active,
+                None => return Ok(()),
+            }
+        }
+        if taken > 0 {
+            let read_at = self.index_address(ram, 0x1c, H2D_R, usize::from(id));
+            Self::write_index(ram, read_at, ring.index, host)?;
+            if let Some(current) = self.h2d.get_mut(&id) {
+                current.index = ring.index;
+            }
+        }
+        Ok(())
+    }
+
+    fn message(
+        &mut self,
+        ring: u16,
+        item: &[u8],
+        host: &mut dyn HostMemory,
+    ) -> Result<(), Refusal> {
+        let request = get32(item, 4);
+        match item[0] {
+            kind::IOCTLPTR_REQ => {
+                let command = get32(item, 8);
+                let transaction = get16(item, 12);
+                let input = usize::from(get16(item, 14));
+                let output = usize::from(get16(item, 16));
+                let mut data = vec![0u8; input];
+                host.read(get64(item, 24), &mut data)?;
+                let mut ack = header(kind::IOCTLPTR_REQ_ACK, request);
+                put32(&mut ack, 12, command);
+                self.outbox.push_back((D2H_CONTROL, ack));
+                let (status, mut answer) = self.ioctl(command, &data, output);
+                answer.truncate(output);
+                self.answers
+                    .push_back((transaction, command, status, answer));
+            }
+            kind::IOCTLRESP_BUF_POST => self.ioctl_buffers.push_back(posted(item)),
+            kind::EVENT_BUF_POST => self.event_buffers.push_back(posted(item)),
+            kind::RXBUF_POST => self.rx_buffers.push_back(Posted {
+                id: request,
+                address: get64(item, 24),
+                bytes: get16(item, 10),
+            }),
+            kind::FLOW_RING_CREATE => {
+                let flow = get16(item, 22);
+                self.h2d.insert(
+                    flow,
+                    Ring {
+                        base: get64(item, 32),
+                        items: get16(item, 28),
+                        item_bytes: get16(item, 30),
+                        index: 0,
+                        active: true,
+                    },
+                );
+                self.log.push(format!(
+                    "WLAN flow ring {flow} created: {} x {} bytes, tid {}\n",
+                    get16(item, 28),
+                    get16(item, 30),
+                    item[20]
+                ));
+                let mut done = header(kind::FLOW_RING_CREATE_CMPLT, request);
+                put16(&mut done, 10, flow);
+                self.outbox.push_back((D2H_CONTROL, done));
+            }
+            kind::FLOW_RING_DELETE | kind::FLOW_RING_FLUSH => {
+                let flow = get16(item, 8);
+                let reply = if item[0] == kind::FLOW_RING_DELETE {
+                    self.h2d.remove(&flow);
+                    kind::FLOW_RING_DELETE_CMPLT
+                } else {
+                    kind::FLOW_RING_FLUSH_CMPLT
+                };
+                let mut done = header(reply, request);
+                put16(&mut done, 10, flow);
+                self.outbox.push_back((D2H_CONTROL, done));
+            }
+            kind::TX_POST => {
+                let length = usize::from(get16(item, 42));
+                let mut frame = Vec::with_capacity(14 + length);
+                frame.extend_from_slice(&item[8..22]);
+                let mut data = vec![0u8; length];
+                host.read(get64(item, 32), &mut data)?;
+                frame.extend_from_slice(&data);
+                if self.transmitted.len() < FRAME_BACKLOG {
+                    self.transmitted.push_back(frame);
+                }
+                let mut status = header(kind::TX_STATUS, request);
+                put16(&mut status, 10, ring);
+                status[1] = item[1];
+                self.outbox.push_back((D2H_TX, status));
+            }
+            other => {
+                let name = format!("message {other:#04x}");
+                if !self.unknown.contains(&name) {
+                    self.log.push(format!(
+                        "WLAN unanswered {name} on H2D ring {ring}: {:02x?}\n",
+                        &item[..item.len().min(40)]
+                    ));
+                    self.unknown.push(name);
+                }
+                if other == kind::GEN_STATUS {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Answer one ioctl: its status and the bytes the host reads back.
+    fn ioctl(&mut self, command: u32, input: &[u8], output: usize) -> (i16, Vec<u8>) {
+        let name = || {
+            let end = input.iter().position(|&b| b == 0).unwrap_or(input.len());
+            String::from_utf8_lossy(&input[..end]).into_owned()
+        };
+        match command {
+            ioctl::GET_VERSION => (0, 2u32.to_le_bytes().to_vec()),
+            ioctl::UP => {
+                self.up = true;
+                (0, Vec::new())
+            }
+            ioctl::DOWN => {
+                self.up = false;
+                (0, Vec::new())
+            }
+            ioctl::GET_VAR => {
+                let name = name();
+                match self.get_var(&name, output) {
+                    Some(value) => (0, value),
+                    None => {
+                        self.unsupported(format!("get {name}"));
+                        (BCME_UNSUPPORTED, Vec::new())
+                    }
+                }
+            }
+            ioctl::SET_VAR => {
+                let name = name();
+                let value = input.get(name.len() + 1..).unwrap_or_default().to_vec();
+                self.set_var(&name, &value);
+                (0, Vec::new())
+            }
+            ioctl::SET_SSID => {
+                let length = (get32(input, 0) as usize).min(32);
+                self.ssid = input.get(4..4 + length).unwrap_or_default().to_vec();
+                self.log.push(format!(
+                    "WLAN join requested: {} bytes of SSID, PMK {}\n",
+                    self.ssid.len(),
+                    if self.pmk.is_some() { "given" } else { "none" }
+                ));
+                self.requests.push_back(Request::Join {
+                    ssid: self.ssid.clone(),
+                    bssid: [0; 6],
+                    pmk: self.pmk.clone(),
+                });
+                (0, Vec::new())
+            }
+            ioctl::SET_WSEC_PMK => {
+                let length = usize::from(get16(input, 0)).min(64);
+                self.pmk = Some(input.get(4..4 + length).unwrap_or_default().to_vec());
+                (0, Vec::new())
+            }
+            ioctl::DISASSOC => {
+                self.requests.push_back(Request::Disconnect);
+                self.linked = false;
+                (0, Vec::new())
+            }
+            ioctl::GET_BSSID if self.linked => (0, self.bssid.to_vec()),
+            ioctl::GET_BSSID => (BCME_NOTASSOCIATED, Vec::new()),
+            ioctl::GET_SSID => {
+                let mut answer = vec![0u8; 36];
+                put32(&mut answer, 0, self.ssid.len() as u32);
+                answer[4..4 + self.ssid.len()].copy_from_slice(&self.ssid);
+                (0, answer)
+            }
+            ioctl::GET_BSS_INFO if self.linked => {
+                let bss = Bss {
+                    bssid: self.bssid,
+                    ssid: self.ssid.clone(),
+                    channel: 1,
+                    rssi: -50,
+                    capability: 0x0411,
+                    beacon_period: 100,
+                    ies: Vec::new(),
+                };
+                let mut answer = 0u32.to_le_bytes().to_vec();
+                answer.extend_from_slice(&bss_info(&bss));
+                let length = answer.len() as u32;
+                put32(&mut answer, 0, length);
+                (0, answer)
+            }
+            command if ioctl::ACCEPTED.contains(&command) => (0, Vec::new()),
+            command => {
+                self.unsupported(format!("ioctl {command}"));
+                (BCME_UNSUPPORTED, Vec::new())
+            }
+        }
+    }
+
+    fn unsupported(&mut self, what: String) {
+        if !self.unknown.contains(&what) {
+            self.log.push(format!("WLAN unsupported {what}\n"));
+            self.unknown.push(what);
+        }
+    }
+
+    /// An iovar's value: the model's own answers, then what the host set.
+    fn get_var(&self, name: &str, output: usize) -> Option<Vec<u8>> {
+        let text = |text: &str| {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.push(0);
+            bytes
+        };
+        Some(match name {
+            "ver" => text(
+                "wl0: Dec  4 2026 00:00:00 version 23.10.1000.0 (Stambha modeled BCM4387) FWID 01-00000000\n",
+            ),
+            // Few features: AWDL, NAN, proximity and the rest stay off.
+            "cap" => {
+                text("sta wme 802.11d 802.11h dualband ampdu ampdu_tx ampdu_rx amsdurx mfp sae")
+            }
+            "cur_etheraddr" => self.mac.to_vec(),
+            "clmver" => text("API: 20.0 Data: Stambha.Model Compiler: 1.0 ClmImport: 1.0"),
+            "txcapver" => text("Stambha model"),
+            "clmload_status" | "txcapload_status" | "calload_status" => vec![0; 4],
+            "event_msgs" | "event_msgs_ext" => self
+                .vars
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| vec![0; output.max(4)]),
+            _ => return self.vars.get(name).cloned(),
+        })
+    }
+
+    fn set_var(&mut self, name: &str, value: &[u8]) {
+        match name {
+            "escan" => {
+                // `brcmf_escan_params_le`: version, action, sync ID.
+                let sync_id = get16(value, 6);
+                self.requests.push_back(Request::Scan { sync_id });
+                self.log
+                    .push(format!("WLAN scan requested, sync {sync_id}\n"));
+            }
+            "cur_etheraddr" if value.len() >= 6 => {
+                self.mac.copy_from_slice(&value[..6]);
+            }
+            "clmload" | "txcapload" | "calload" => {
+                self.log.push(format!(
+                    "WLAN {name} chunk of {} bytes accepted\n",
+                    value.len()
+                ));
+            }
+            _ => {}
+        }
+        self.vars.insert(String::from(name), value.to_vec());
+    }
+
+    // Events.
+
+    fn event(
+        &mut self,
+        kind: u32,
+        status: u32,
+        reason: u32,
+        flags: u16,
+        address: [u8; 6],
+        data: &[u8],
+    ) {
+        let mut packet = Vec::with_capacity(14 + 10 + 48 + data.len());
+        packet.extend_from_slice(&self.mac);
+        packet.extend_from_slice(&self.mac);
+        packet.extend_from_slice(&0x886cu16.to_be_bytes());
+        // `brcmf_event` bcmeth header: subtype, length, version, OUI,
+        // user subtype.
+        packet.extend_from_slice(&0x8001u16.to_be_bytes());
+        packet.extend_from_slice(&((10 + 48 + data.len()) as u16).to_be_bytes());
+        packet.push(0);
+        packet.extend_from_slice(&[0x00, 0x10, 0x18]);
+        packet.extend_from_slice(&1u16.to_be_bytes());
+        // `brcmf_event_msg_be`.
+        packet.extend_from_slice(&2u16.to_be_bytes());
+        packet.extend_from_slice(&flags.to_be_bytes());
+        packet.extend_from_slice(&kind.to_be_bytes());
+        packet.extend_from_slice(&status.to_be_bytes());
+        packet.extend_from_slice(&reason.to_be_bytes());
+        packet.extend_from_slice(&0u32.to_be_bytes());
+        packet.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        packet.extend_from_slice(&address);
+        let mut ifname = [0u8; 16];
+        ifname[..3].copy_from_slice(b"wl0");
+        packet.extend_from_slice(&ifname);
+        packet.push(0);
+        packet.push(0);
+        packet.extend_from_slice(data);
+        if self.events.len() < FRAME_BACKLOG {
+            self.events.push_back(packet);
+        }
+    }
+
+    pub fn scan_result(&mut self, sync_id: u16, bss: &Bss) {
+        let info = bss_info(bss);
+        let mut result = Vec::with_capacity(12 + info.len());
+        result.extend_from_slice(&((12 + info.len()) as u32).to_le_bytes());
+        result.extend_from_slice(&BSS_INFO_VERSION.to_le_bytes());
+        result.extend_from_slice(&sync_id.to_le_bytes());
+        result.extend_from_slice(&1u16.to_le_bytes());
+        result.extend_from_slice(&info);
+        self.event(
+            event::ESCAN_RESULT,
+            event::STATUS_PARTIAL,
+            0,
+            0,
+            [0; 6],
+            &result,
+        );
+    }
+
+    pub fn scan_done(&mut self, sync_id: u16) {
+        let mut result = Vec::with_capacity(12);
+        result.extend_from_slice(&12u32.to_le_bytes());
+        result.extend_from_slice(&BSS_INFO_VERSION.to_le_bytes());
+        result.extend_from_slice(&sync_id.to_le_bytes());
+        result.extend_from_slice(&0u16.to_le_bytes());
+        self.event(
+            event::ESCAN_RESULT,
+            event::STATUS_SUCCESS,
+            0,
+            0,
+            [0; 6],
+            &result,
+        );
+        self.log.push(format!("WLAN scan {sync_id} complete\n"));
+    }
+
+    pub fn joined(&mut self, bssid: Option<[u8; 6]>) {
+        match bssid {
+            Some(bssid) => {
+                self.bssid = bssid;
+                self.linked = true;
+                self.event(event::AUTH, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
+                self.event(event::ASSOC, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
+                self.event(event::LINK, event::STATUS_SUCCESS, 0, 1, bssid, &[]);
+                if self.pmk.is_some() {
+                    self.event(event::PSK_SUP, event::SUP_KEYED, 0, 0, bssid, &[]);
+                }
+                self.event(event::SET_SSID, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
+                self.log.push(String::from("WLAN joined\n"));
+            }
+            None => {
+                self.event(event::SET_SSID, event::STATUS_FAIL, 0, 0, [0; 6], &[]);
+                self.log.push(String::from("WLAN join failed\n"));
+            }
+        }
+    }
+
+    pub fn disconnected(&mut self, reason: u32) {
+        let bssid = self.bssid;
+        self.linked = false;
+        self.event(
+            event::DEAUTH_IND,
+            event::STATUS_SUCCESS,
+            reason,
+            0,
+            bssid,
+            &[],
+        );
+        self.event(event::LINK, event::STATUS_SUCCESS, reason, 0, bssid, &[]);
+    }
+
+    pub fn deliver(&mut self, frame: &[u8]) -> bool {
+        if !self.linked || self.received.len() >= FRAME_BACKLOG {
+            return false;
+        }
+        self.received.push_back(frame.to_vec());
+        true
+    }
+
+    /// Put waiting answers, events and frames into the buffers the host
+    /// posted for them, queueing their completions.
+    fn fill_buffers(&mut self, host: &mut dyn HostMemory) -> Result<(), Refusal> {
+        while !self.answers.is_empty() && !self.ioctl_buffers.is_empty() {
+            let (transaction, command, status, answer) = self.answers.pop_front().expect("checked");
+            let buffer = self.ioctl_buffers.pop_front().expect("checked");
+            let length = answer.len().min(usize::from(buffer.bytes));
+            host.write(buffer.address, &answer[..length])?;
+            let mut done = header(kind::IOCTL_CMPLT, buffer.id);
+            put16(&mut done, 8, status as u16);
+            put16(&mut done, 12, length as u16);
+            put16(&mut done, 14, transaction);
+            put32(&mut done, 16, command);
+            self.outbox.push_back((D2H_CONTROL, done));
+        }
+        while !self.events.is_empty() && !self.event_buffers.is_empty() {
+            let packet = self.events.pop_front().expect("checked");
+            let buffer = self.event_buffers.pop_front().expect("checked");
+            let length = packet.len().min(usize::from(buffer.bytes));
+            host.write(buffer.address, &packet[..length])?;
+            let mut done = header(kind::WL_EVENT, buffer.id);
+            put16(&mut done, 12, length as u16);
+            self.outbox.push_back((D2H_CONTROL, done));
+        }
+        while !self.received.is_empty() && !self.rx_buffers.is_empty() {
+            let frame = self.received.pop_front().expect("checked");
+            let buffer = self.rx_buffers.pop_front().expect("checked");
+            let length = frame.len().min(usize::from(buffer.bytes));
+            host.write(buffer.address, &frame[..length])?;
+            let mut done = vec![0u8; usize::from(RX_COMPLETE.1)];
+            done[..8].copy_from_slice(&header(kind::RX_CMPLT, buffer.id)[..8]);
+            put16(&mut done, 10, 1);
+            put16(&mut done, 14, length as u16);
+            // `BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_3`.
+            put16(&mut done, 18, 1);
+            self.outbox.push_back((D2H_RX, done));
+        }
+        Ok(())
+    }
+
+    /// Write queued completions while their rings have room.
+    fn flush(&mut self, ram: &mut RamView<'_>, host: &mut dyn HostMemory) -> Result<(), Refusal> {
+        let mut written = [false; 8];
+        let mut blocked = [false; 8];
+        let mut kept = VecDeque::new();
+        while let Some((index, mut message)) = self.outbox.pop_front() {
+            if blocked[index] {
+                kept.push_back((index, message));
+                continue;
+            }
+            let mut ring = self.d2h[index];
+            if index < usize::from(D2H_COMMON) {
+                ring.base = self.ring_base(ram, usize::from(H2D_COMMON) + index);
+            }
+            let read_at = self.index_address(ram, 0x2c, D2H_R, index);
+            let read = self.read_index(ram, read_at, host)?;
+            let next = (ring.index + 1) % ring.items;
+            if ring.base == 0 || next == read {
+                blocked[index] = true;
+                kept.push_back((index, message));
+                continue;
+            }
+            message.resize(usize::from(ring.item_bytes), 0);
+            host.write(
+                ring.base + u64::from(ring.index) * u64::from(ring.item_bytes),
+                &message,
+            )?;
+            ring.index = next;
+            self.d2h[index] = ring;
+            written[index] = true;
+        }
+        self.outbox = kept;
+        for (index, _) in written.iter().enumerate().filter(|(_, written)| **written) {
+            let write_at = self.index_address(ram, 0x24, D2H_W, index);
+            let value = self.d2h[index].index;
+            Self::write_index(ram, write_at, value, host)?;
+            self.raise = true;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum IndexAt {
+    Host(u64),
+    Ram(u32),
+}
+
+fn posted(item: &[u8]) -> Posted {
+    Posted {
+        id: get32(item, 4),
+        address: get64(item, 16),
+        bytes: get16(item, 8),
+    }
+}
+
+/// A completion's common header (24 bytes for the control ring).
+fn header(kind: u8, request: u32) -> Vec<u8> {
+    let mut message = vec![0u8; 24];
+    message[0] = kind;
+    put32(&mut message, 4, request);
+    message
+}
+
+/// `wl_bss_info` version 109 with its IEs.
+pub fn bss_info(bss: &Bss) -> Vec<u8> {
+    let mut info = vec![0u8; BSS_INFO_BYTES];
+    put32(&mut info, 0, (BSS_INFO_BYTES + bss.ies.len()) as u32);
+    put32(&mut info, 4, BSS_INFO_VERSION);
+    info[8..14].copy_from_slice(&bss.bssid);
+    put16(&mut info, 14, bss.beacon_period);
+    put16(&mut info, 16, bss.capability);
+    let ssid = &bss.ssid[..bss.ssid.len().min(32)];
+    info[18] = ssid.len() as u8;
+    info[19..19 + ssid.len()].copy_from_slice(ssid);
+    put16(&mut info, 72, chanspec(bss.channel));
+    put16(&mut info, 78, bss.rssi as u16);
+    info[88] = bss.channel;
+    put16(&mut info, 116, BSS_INFO_BYTES as u16);
+    put32(&mut info, 120, bss.ies.len() as u32);
+    put16(&mut info, 124, (bss.rssi + 95).max(0) as u16);
+    info.extend_from_slice(&bss.ies);
+    info
+}
+
+/// A 20 MHz chanspec in the 802.11ac encoding (brcmu `d11ac` chanspecs):
+/// channels up to 14 in 2.4 GHz, the rest in 5 GHz.
+pub fn chanspec(channel: u8) -> u16 {
+    let band = if channel <= 14 { 0x0000 } else { 0xc000 };
+    u16::from(channel) | 0x1000 | band
+}
+
+fn put16(buffer: &mut [u8], at: usize, value: u16) {
+    buffer[at..at + 2].copy_from_slice(&value.to_le_bytes());
+}
+fn put32(buffer: &mut [u8], at: usize, value: u32) {
+    buffer[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+fn get16(buffer: &[u8], at: usize) -> u16 {
+    buffer
+        .get(at..at + 2)
+        .map_or(0, |bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+fn get32(buffer: &[u8], at: usize) -> u32 {
+    buffer.get(at..at + 4).map_or(0, |bytes| {
+        u32::from_le_bytes(bytes.try_into().expect("four bytes"))
+    })
+}
+fn get64(buffer: &[u8], at: usize) -> u64 {
+    u64::from(get32(buffer, at)) | u64::from(get32(buffer, at + 4)) << 32
+}

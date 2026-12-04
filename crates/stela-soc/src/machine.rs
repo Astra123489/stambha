@@ -1628,7 +1628,10 @@ impl Devices for AppleDevices {
                 3 => self.transfer_gfx(cpu, memory, now),
                 4 => self.transfer_sep(cpu, memory, now),
                 5 => self.transfer_dcp(cpu, memory, now),
-                _ => self.transfer_usb(cpu, memory, now),
+                // The PCIe functions share the last slot with USB.
+                _ => self
+                    .transfer_usb(cpu, memory, now)
+                    .and(self.transfer_pcie(cpu, memory, now)),
             };
             lap.end(&mut self.transfer_times, index + 1);
         }

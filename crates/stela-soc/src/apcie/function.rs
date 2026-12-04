@@ -6,6 +6,26 @@ use core::any::Any;
 use stela_contracts::Refusal;
 use stela_contracts::bus::Width;
 
+/// Host memory as a function's DMA reaches it: I/O addresses through the
+/// port's DART stream.
+pub trait HostMemory {
+    fn read(&mut self, iova: u64, buffer: &mut [u8]) -> Result<(), Refusal>;
+    fn write(&mut self, iova: u64, data: &[u8]) -> Result<(), Refusal>;
+}
+
+impl HostMemory for stela_contracts::dma::Port<'_, '_> {
+    fn read(&mut self, iova: u64, buffer: &mut [u8]) -> Result<(), Refusal> {
+        stela_contracts::dma::Port::read(self, iova, buffer).map_err(|error| {
+            stela_contracts::refuse!("PCIe DMA read at {iova:#x}: {error}", iova, ?error)
+        })
+    }
+    fn write(&mut self, iova: u64, data: &[u8]) -> Result<(), Refusal> {
+        stela_contracts::dma::Port::write(self, iova, data).map_err(|error| {
+            stela_contracts::refuse!("PCIe DMA write at {iova:#x}: {error}", iova, ?error)
+        })
+    }
+}
+
 /// A PCIe function behind a root port.
 pub trait Function: Any {
     fn config(&self) -> &ConfigSpace;
@@ -27,6 +47,14 @@ pub trait Function: Any {
     }
     /// PERST# or a link down reset the function to its power-on state.
     fn reset(&mut self) {}
+    /// Whether the function has DMA work for [`Function::service`].
+    fn pending(&self) -> bool {
+        false
+    }
+    /// Run the function's DMA work, reaching host memory through `memory`.
+    fn service(&mut self, _memory: &mut dyn HostMemory) -> Result<(), Refusal> {
+        Ok(())
+    }
     /// A one-line identity for the boot log.
     fn describe(&self) -> &'static str;
     fn as_any(&self) -> &dyn Any;

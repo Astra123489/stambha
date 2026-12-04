@@ -1,0 +1,622 @@
+//! The BCM4387 Wi-Fi function a `--wifi-native` boot presents behind the
+//! T8112 root complex's port 0 (`crate::apcie`), so that macOS 27's own
+//! `AppleBCMWLANBusInterfacePCIe` and `AppleBCMWLANCore` drive it as on an
+//! M2 Mac mini. The model plays the chip and its firmware: it takes the
+//! firmware download into its RAM and discards it, then answers the
+//! host-to-dongle message rings itself ([`msgbuf`]), its scans, joins and
+//! frames handed to the host's own radio by the boot (`take_request`,
+//! `scan_result`, `deliver`).
+//!
+//! Identity and address map, from `com.apple.driver.
+//! AppleBCMWLANBusInterfacePCIe` of the 26B123 kernelcache (static tables
+//! `kBCOM4387Chip*` at 0xfffffe000736f790..0xfffffe000736fa34, which
+//! `AppleBCMWLANChipManagerPCIe4387::initWithChip`, 0xfffffe0008f2fe08,
+//! installs) and Linux brcmfmac (`pcie.c`, `chip.c`, `msgbuf.c`):
+//! - PCI ID 14e4:4433 (`brcm_hw_ids.h` `BRCM_PCIE_4387_DEVICE_ID`); the
+//!   driver's `IOPCIMatch` is `0x400014e4&0xf000ffff`.
+//! - The backplane cores (`kBCOM4387ChipCores`, id, base): chipcommon 0 at
+//!   0x1800_0000, 3 at 0x1800_1000 (the PCIe core: `getDARSecurityStatusReg`,
+//!   0xfffffe0008f13a68, reads its 0xa74), 6 at 0x1801_0000 (GCI:
+//!   `checkHardware` 0x...8f30184 writes 4 to its 0x40 and reads it back,
+//!   and wants 0x204 bit 14 clear; `prepareHardware` 0x...8f3009c sets bit 0
+//!   of 0xe64), 8 at 0x1801_1000 (the GCI's second page, where the user
+//!   OTP sits at 0x13c, `kBCOM4387ChipUserOTP` = {0x13c, 0x2e0}, Linux's
+//!   GCI offset 0x113c), 9 at 0x1c00_0000.
+//! - BAR0 windows (`kBCOM4387ChipBackplaneWindows`): 0x0000 through
+//!   configuration register 0x80, 0x1000 (wrappers) through 0x70, 0x4000
+//!   through 0x74, 0x5000 (wrappers) through 0x78, and fixed windows at
+//!   0x2000 and 0x6000 (core 3), 0x3000 and 0x7000 (core 0) and 0x8000
+//!   (core 9). `AppleBCMWLANChipBackplane::mapCore` (0x...8f31c38) writes a
+//!   core's base into a window register and reads through it.
+//! - RAM (`kBCOM4387ChipMemories` first row): 0x79_4000 bytes at 0, BAR2.
+//!
+//! Firmware boot (brcmfmac `brcmf_pcie_download_fw_nvram`): the host writes
+//! the image and the NVRAM into RAM, a random seed below them, halts and
+//! releases the ARM through its wrapper's reset control (offset 0x800),
+//! then polls RAM's last word until it holds the address of the shared
+//! structure. The model releases on the first such poll after a wrapper
+//! reset release; nothing it was given runs.
+pub mod bridge;
+pub mod msgbuf;
+pub mod otp;
+
+use crate::apcie::config::{Bar, ConfigSpace};
+use crate::apcie::function::{Function, HostMemory};
+use alloc::{
+    boxed::Box, collections::BTreeMap, collections::VecDeque, format, string::String, vec::Vec,
+};
+use core::any::Any;
+use stela_contracts::Refusal;
+use stela_contracts::bus::Width;
+use stela_contracts::refuse;
+
+pub const VENDOR: u16 = 0x14e4;
+pub const DEVICE: u16 = 0x4433;
+/// Chip revision 7, which brcmfmac names C2 (`BRCMF_FW_ENTRY(...4387...)`).
+pub const CHIP_REVISION: u32 = 7;
+/// Chipcommon's ID register: chip 0x4387, revision, 10 cores
+/// (`kBCOM4387ChipCores`), AXI backplane (type 1).
+pub const CHIP_ID: u32 = 0x4387 | CHIP_REVISION << 16 | 10 << 24 | 1 << 28;
+/// BAR0 holds every window `kBCOM4387ChipBackplaneWindows` names (up to
+/// 0x9000), BAR2 the RAM.
+pub const BAR0_BYTES: u64 = 0x1_0000;
+pub const BAR2_BYTES: u64 = 0x100_0000;
+/// RAM bytes (`kBCOM4387ChipMemories`, id 0x20000).
+pub const RAM_BYTES: u32 = 0x79_4000;
+
+const CHIPCOMMON: u32 = 0x1800_0000;
+const PCIE_CORE: u32 = 0x1800_1000;
+const DAR: u32 = 0x1c00_0000;
+/// The backplane's wrapper space (`kBCOM4387ChipWrappers`, 0x1810_0000..).
+const WRAPPERS: core::ops::Range<u32> = 0x1810_0000..0x1820_0000;
+const WRAPPER_RESET_CONTROL: u32 = 0x800;
+/// Configuration registers selecting BAR0 windows.
+const WINDOW_0: u16 = 0x80;
+const WRAPPER_WINDOW_0: u16 = 0x70;
+const WINDOW_1: u16 = 0x74;
+const WRAPPER_WINDOW_1: u16 = 0x78;
+
+/// PCIe core mailbox registers, at the PCIe2 offsets brcmfmac uses for core
+/// revisions below 64 and from 64 (`BRCMF_PCIE_PCIE2REG_MAILBOXINT` 0x48,
+/// `_64_PCIE2REG_MAILBOXINT` 0xc30, masks 0x4c and 0xc34, host-to-dongle
+/// mailboxes 0x140/0x144 and 0xa20/0xa24). The model keeps one state for both.
+const MAILBOX_STATUS: [u32; 2] = [0x48, 0xc30];
+const MAILBOX_MASK: [u32; 2] = [0x4c, 0xc34];
+const H2D_MAILBOX_0: [u32; 2] = [0x140, 0xa20];
+const H2D_MAILBOX_1: [u32; 2] = [0x144, 0xa24];
+/// The doorbell bits a dongle-to-host message sets: D2H0 doorbells 0 and 1
+/// for both core generations (`BRCMF_PCIE_MB_INT_D2H0_DB0`/`DB1` and the
+/// `_64_` ones).
+const D2H_DOORBELLS: u32 = 0x3 | 0x3_0000;
+
+/// What the chip asks of the host's radio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// Scan, answering with [`Bcm4387::scan_result`] and [`Bcm4387::scan_done`].
+    Scan { sync_id: u16 },
+    /// Join `ssid` (and `bssid` when nonzero) with the PSK `pmk` when the
+    /// guest gave one.
+    Join {
+        ssid: Vec<u8>,
+        bssid: [u8; 6],
+        pmk: Option<Vec<u8>>,
+    },
+    /// Leave the network.
+    Disconnect,
+}
+
+/// One network a host scan found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bss {
+    pub bssid: [u8; 6],
+    pub ssid: Vec<u8>,
+    pub channel: u8,
+    pub rssi: i16,
+    pub capability: u16,
+    pub beacon_period: u16,
+    /// The information elements after the fixed beacon fields.
+    pub ies: Vec<u8>,
+}
+
+/// The BCM4387 function.
+pub struct Bcm4387 {
+    config: Box<ConfigSpace>,
+    backplane: BTreeMap<u32, u32>,
+    ram: BTreeMap<u32, Box<[u8; 4096]>>,
+    ram_written: u64,
+    halted: bool,
+    released: bool,
+    mailbox_status: u32,
+    mailbox_mask: u32,
+    doorbell: bool,
+    dongle: Option<msgbuf::Dongle>,
+    mac: [u8; 6],
+    /// The host station's address, once the boot's network gave it.
+    host_mac: Option<[u8; 6]>,
+    trace: VecDeque<String>,
+    traced: u32,
+}
+
+/// Trace lines kept for the boot log.
+const TRACE_LINES: usize = 512;
+/// Register accesses traced in full before only changes are.
+const TRACE_ACCESSES: u32 = 2000;
+
+impl Bcm4387 {
+    pub fn new(mac: [u8; 6]) -> Self {
+        Self {
+            config: Self::power_on(),
+            backplane: initial_backplane(),
+            ram: BTreeMap::new(),
+            ram_written: 0,
+            halted: false,
+            released: false,
+            mailbox_status: 0,
+            mailbox_mask: 0,
+            doorbell: false,
+            dongle: None,
+            mac,
+            host_mac: None,
+            trace: VecDeque::new(),
+            traced: 0,
+        }
+    }
+
+    fn power_on() -> Box<ConfigSpace> {
+        let mut config = ConfigSpace::new(VENDOR, DEVICE, CHIP_REVISION as u8, 0x02_8000, false);
+        config.bar(
+            0,
+            Bar {
+                size: BAR0_BYTES,
+                wide: true,
+                prefetchable: false,
+            },
+        );
+        config.bar(
+            2,
+            Bar {
+                size: BAR2_BYTES,
+                wide: true,
+                prefetchable: false,
+            },
+        );
+        config.set16(0x2c, VENDOR);
+        config.set16(0x2e, DEVICE);
+        config.power_management(None, 0x40);
+        config.msi(Some(0x40), 0x58);
+        config.express(Some(0x58), 0x68, 0, 2, 0);
+        config.set16(0x68 + 0x12, 2 | 1 << 4);
+        // The backplane window registers and the rest of the vendor block.
+        config.writable_range(0x70, 0x100);
+        config
+    }
+
+    /// The boot-log lines since the last call.
+    pub fn take_trace(&mut self) -> Vec<String> {
+        self.trace.drain(..).collect()
+    }
+
+    fn note(&mut self, line: String) {
+        if self.trace.len() < TRACE_LINES {
+            self.trace.push_back(line);
+        }
+    }
+
+    /// The next thing the chip asks of the host's radio.
+    pub fn take_request(&mut self) -> Option<Request> {
+        self.dongle.as_mut()?.requests.pop_front()
+    }
+
+    /// A network the host's scan found, for scan `sync_id`.
+    pub fn scan_result(&mut self, sync_id: u16, bss: &Bss) {
+        if let Some(dongle) = &mut self.dongle {
+            dongle.scan_result(sync_id, bss);
+        }
+    }
+
+    /// The host's scan ended.
+    pub fn scan_done(&mut self, sync_id: u16) {
+        if let Some(dongle) = &mut self.dongle {
+            dongle.scan_done(sync_id);
+        }
+    }
+
+    /// The host's radio joined (`Some(bssid)`) or failed to (`None`).
+    pub fn joined(&mut self, bssid: Option<[u8; 6]>) {
+        if let Some(dongle) = &mut self.dongle {
+            dongle.joined(bssid);
+        }
+    }
+
+    /// The host's radio lost the network.
+    pub fn disconnected(&mut self, reason: u32) {
+        if let Some(dongle) = &mut self.dongle {
+            dongle.disconnected(reason);
+        }
+    }
+
+    /// An 802.3 frame from the network for the guest, addressed to the host
+    /// station ([`bridge::incoming`]); false when the guest is not joined or
+    /// its backlog is full.
+    pub fn deliver(&mut self, frame: &[u8]) -> bool {
+        let host = self.host_mac;
+        self.dongle.as_mut().is_some_and(|dongle| {
+            let mut frame = frame.to_vec();
+            if let Some(host) = host {
+                bridge::incoming(&mut frame, dongle.mac(), host);
+            }
+            dongle.deliver(&frame)
+        })
+    }
+
+    /// The next 802.3 frame the guest sent, from the host station
+    /// ([`bridge::outgoing`]).
+    pub fn take_frame(&mut self) -> Option<Vec<u8>> {
+        let host = self.host_mac;
+        let dongle = self.dongle.as_mut()?;
+        let mut frame = dongle.transmitted.pop_front()?;
+        if let Some(host) = host {
+            bridge::outgoing(&mut frame, dongle.mac(), host);
+        }
+        Some(frame)
+    }
+
+    /// Answer what the guest asked of the radio from the host station
+    /// ([`bridge`]): `host` is its address, `network` the name of the
+    /// network it is joined to and `up` its link.
+    pub fn serve_host(&mut self, host: [u8; 6], network: Option<&[u8]>, up: bool) {
+        if self.dongle.is_none() {
+            // Before the firmware starts: the chip reports the station's
+            // address as its own.
+            self.mac = host;
+            return;
+        }
+        self.host_mac = Some(host);
+        let network = network.filter(|_| up);
+        while let Some(request) = self.take_request() {
+            match request {
+                Request::Scan { sync_id } => {
+                    if let Some(ssid) = network {
+                        self.scan_result(sync_id, &bridge::host_bss(ssid));
+                    }
+                    self.scan_done(sync_id);
+                }
+                Request::Join { ssid, .. } => match network {
+                    Some(name) if name == ssid.as_slice() => {
+                        self.joined(Some(bridge::host_bss(name).bssid))
+                    }
+                    _ => {
+                        self.note(format!(
+                            "WLAN join refused: the host station is {}\n",
+                            if network.is_some() {
+                                "on another network"
+                            } else {
+                                "not joined"
+                            }
+                        ));
+                        self.joined(None)
+                    }
+                },
+                Request::Disconnect => self.note(String::from("WLAN guest left the network\n")),
+            }
+        }
+        if network.is_none() && self.linked() {
+            self.disconnected(0);
+        }
+    }
+
+    /// Whether the guest's interface is up and joined.
+    pub fn linked(&self) -> bool {
+        self.dongle.as_ref().is_some_and(|dongle| dongle.linked)
+    }
+
+    // RAM.
+
+    fn ram_read(&self, address: u32, buffer: &mut [u8]) {
+        for (index, byte) in buffer.iter_mut().enumerate() {
+            let at = address.wrapping_add(index as u32);
+            *byte = self
+                .ram
+                .get(&(at >> 12))
+                .map_or(0, |page| page[(at & 0xfff) as usize]);
+        }
+    }
+
+    fn ram_write(&mut self, address: u32, data: &[u8]) {
+        for (index, &byte) in data.iter().enumerate() {
+            let at = address.wrapping_add(index as u32);
+            let page = self
+                .ram
+                .entry(at >> 12)
+                .or_insert_with(|| Box::new([0; 4096]));
+            page[(at & 0xfff) as usize] = byte;
+        }
+        self.ram_written += data.len() as u64;
+    }
+
+    fn ram32(&self, address: u32) -> u32 {
+        let mut word = [0; 4];
+        self.ram_read(address, &mut word);
+        u32::from_le_bytes(word)
+    }
+
+    /// The firmware's start, on the host's first poll of RAM's last word
+    /// after it released the ARM: the shared structure goes into RAM and its
+    /// address into that word, and a doorbell rings.
+    fn boot(&mut self) {
+        if self.dongle.is_some() || !self.released {
+            return;
+        }
+        let nvram = self.ram32(RAM_BYTES - 4);
+        let mut dongle = msgbuf::Dongle::new(self.mac);
+        let mut image = Vec::new();
+        let shared = dongle.publish(&mut image);
+        for (address, bytes) in image {
+            self.ram_write(address, &bytes);
+        }
+        self.ram_write(RAM_BYTES - 4, &shared.to_le_bytes());
+        self.dongle = Some(dongle);
+        self.raise();
+        let (module, vendor, version) = otp::MODULE;
+        self.note(format!(
+            "WLAN chip booted: {} RAM bytes written, NVRAM token {nvram:#010x}, shared at \
+             {shared:#x}, OTP module {module} vendor {vendor} version {version}\n",
+            self.ram_written
+        ));
+    }
+
+    fn raise(&mut self) {
+        self.mailbox_status |= D2H_DOORBELLS;
+    }
+
+    // Backplane.
+
+    fn window(&self, offset: u64) -> Option<u32> {
+        let selected = |register: u16| self.config.read32(register);
+        let base = match offset >> 12 {
+            0 => selected(WINDOW_0),
+            1 => selected(WRAPPER_WINDOW_0),
+            2 | 6 => PCIE_CORE,
+            3 | 7 => CHIPCOMMON,
+            4 => selected(WINDOW_1),
+            5 => selected(WRAPPER_WINDOW_1),
+            8 => DAR,
+            _ => return None,
+        };
+        Some(base.wrapping_add((offset & 0xfff) as u32))
+    }
+
+    fn backplane_read(&mut self, address: u32) -> u32 {
+        if let Some(index) = otp::offset(address) {
+            return otp::word(index);
+        }
+        let core = address & !0xfff;
+        let offset = address & 0xfff;
+        if core == PCIE_CORE || core == DAR {
+            if MAILBOX_STATUS.contains(&offset) {
+                return self.mailbox_status;
+            }
+            if MAILBOX_MASK.contains(&offset) {
+                return self.mailbox_mask;
+            }
+        }
+        if address == RAM_BYTES - 4 {
+            return self.ram32(address);
+        }
+        self.backplane.get(&address).copied().unwrap_or(0)
+    }
+
+    fn backplane_write(&mut self, address: u32, value: u32) {
+        let core = address & !0xfff;
+        let offset = address & 0xfff;
+        if core == PCIE_CORE || core == DAR {
+            if MAILBOX_STATUS.contains(&offset) {
+                self.mailbox_status &= !value;
+                return;
+            }
+            if MAILBOX_MASK.contains(&offset) {
+                self.mailbox_mask = value;
+                return;
+            }
+            if H2D_MAILBOX_0.contains(&offset) || H2D_MAILBOX_1.contains(&offset) {
+                self.doorbell = true;
+                if H2D_MAILBOX_1.contains(&offset)
+                    && let Some(dongle) = &mut self.dongle
+                {
+                    dongle.host_mailbox = true;
+                }
+            }
+        }
+        if WRAPPERS.contains(&address) && offset == WRAPPER_RESET_CONTROL {
+            let before = self.backplane.get(&address).copied().unwrap_or(0);
+            if value & 1 != 0 {
+                self.halted = true;
+            } else if before & 1 != 0 && self.halted {
+                self.released = true;
+                self.note(format!(
+                    "WLAN chip core at {:#x} released from reset\n",
+                    address & !0xfff
+                ));
+            }
+        }
+        self.backplane.insert(address, value);
+    }
+
+    fn trace_access(
+        &mut self,
+        write: bool,
+        bar: usize,
+        offset: u64,
+        address: Option<u32>,
+        value: u64,
+    ) {
+        if self.traced >= TRACE_ACCESSES {
+            return;
+        }
+        self.traced += 1;
+        let target = address.map_or(String::new(), |address| format!(" bp={address:#010x}"));
+        self.note(format!(
+            "WLAN bar{bar} {} {offset:#07x}{target} {value:#010x}\n",
+            if write { "w" } else { "r" }
+        ));
+    }
+}
+
+/// The backplane's state at power-on: chipcommon's ID.
+fn initial_backplane() -> BTreeMap<u32, u32> {
+    let mut backplane = BTreeMap::new();
+    backplane.insert(CHIPCOMMON, CHIP_ID);
+    backplane
+}
+
+impl Function for Bcm4387 {
+    fn config(&self) -> &ConfigSpace {
+        &self.config
+    }
+
+    fn config_mut(&mut self) -> &mut ConfigSpace {
+        &mut self.config
+    }
+
+    fn bar_read(&mut self, bar: usize, offset: u64, width: Width) -> Result<u64, Refusal> {
+        match bar {
+            0 => {
+                if width != Width::Word {
+                    return Err(refuse!(
+                        "BCM4387 BAR0 {width} read at {offset:#x}",
+                        ?width,
+                        offset
+                    ));
+                }
+                let address = self.window(offset);
+                let value = address.map_or(u32::MAX, |address| self.backplane_read(address));
+                if address == Some(RAM_BYTES - 4) {
+                    self.boot();
+                }
+                self.trace_access(false, bar, offset, address, u64::from(value));
+                Ok(u64::from(value))
+            }
+            2 => {
+                let mut bytes = [0; 8];
+                let length = width.bytes() as usize;
+                let address = offset as u32;
+                if address == RAM_BYTES - 4 && width == Width::Word {
+                    self.boot();
+                }
+                self.ram_read(address, &mut bytes[..length]);
+                Ok(u64::from_le_bytes(bytes))
+            }
+            _ => Err(refuse!("BCM4387 has no BAR{bar}", bar)),
+        }
+    }
+
+    fn bar_write(
+        &mut self,
+        bar: usize,
+        offset: u64,
+        width: Width,
+        value: u64,
+    ) -> Result<(), Refusal> {
+        match bar {
+            0 => {
+                if width != Width::Word {
+                    return Err(refuse!(
+                        "BCM4387 BAR0 {width} write at {offset:#x}",
+                        ?width,
+                        offset
+                    ));
+                }
+                let address = self.window(offset);
+                if let Some(address) = address {
+                    self.backplane_write(address, value as u32);
+                }
+                self.trace_access(true, bar, offset, address, value);
+                Ok(())
+            }
+            2 => {
+                let length = width.bytes() as usize;
+                self.ram_write(offset as u32, &value.to_le_bytes()[..length]);
+                if self.dongle.is_some() {
+                    self.doorbell = true;
+                }
+                Ok(())
+            }
+            _ => Err(refuse!("BCM4387 has no BAR{bar}", bar)),
+        }
+    }
+
+    fn interrupt(&self) -> bool {
+        self.mailbox_status & self.mailbox_mask != 0
+    }
+
+    fn reset(&mut self) {
+        let mac = self.mac;
+        let trace = core::mem::take(&mut self.trace);
+        *self = Self::new(mac);
+        self.trace = trace;
+        self.note(String::from("WLAN chip reset\n"));
+    }
+
+    fn pending(&self) -> bool {
+        self.dongle
+            .as_ref()
+            .is_some_and(|dongle| self.doorbell || dongle.has_work())
+    }
+
+    fn service(&mut self, memory: &mut dyn HostMemory) -> Result<(), Refusal> {
+        self.doorbell = false;
+        let Some(mut dongle) = self.dongle.take() else {
+            return Ok(());
+        };
+        let mut ram = RamView { chip: self };
+        let result = dongle.service(&mut ram, memory);
+        let raised = core::mem::take(&mut dongle.raise);
+        let lines: Vec<String> = dongle.log.drain(..).collect();
+        self.dongle = Some(dongle);
+        if raised {
+            self.raise();
+        }
+        for line in lines {
+            self.note(line);
+        }
+        result
+    }
+
+    fn describe(&self) -> &'static str {
+        "BCM4387 14e4:4433 (modeled chip and firmware)"
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// The chip's RAM, as the dongle reads and writes its shared structures.
+pub struct RamView<'a> {
+    chip: &'a mut Bcm4387,
+}
+
+impl RamView<'_> {
+    pub fn read(&self, address: u32, buffer: &mut [u8]) {
+        self.chip.ram_read(address, buffer)
+    }
+    pub fn write(&mut self, address: u32, data: &[u8]) {
+        self.chip.ram_write(address, data)
+    }
+    pub fn read32(&self, address: u32) -> u32 {
+        self.chip.ram32(address)
+    }
+    pub fn read64(&self, address: u32) -> u64 {
+        u64::from(self.read32(address)) | u64::from(self.read32(address + 4)) << 32
+    }
+    pub fn write32(&mut self, address: u32, value: u32) {
+        self.write(address, &value.to_le_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -249,6 +249,10 @@ impl AppleDevices {
 
     /// Hand the USB Ethernet adapter an owned frame from the host link.
     pub fn network_deliver_owned(&mut self, frame: Vec<u8>) -> Result<()> {
+        if let Some(chip) = self.wlan_mut(0) {
+            chip.deliver(&frame);
+            return Ok(());
+        }
         self.usb_network()?.deliver_owned(frame);
         Ok(())
     }
@@ -378,6 +382,9 @@ impl AppleDevices {
     /// The carrier of the host link the guest's USB Ethernet adapter is
     /// bridged to, which the guest sees as its cable (`Ecm::set_carrier`).
     pub fn network_carrier(&mut self, carrier: bool) {
+        // With the native Wi-Fi function the guest's network is the chip's:
+        // its USB Ethernet adapter stays unplugged.
+        let carrier = carrier && self.wlan_mut(0).is_none();
         if let Ok(network) = self.usb_network() {
             network.set_carrier(carrier);
         }
@@ -386,11 +393,17 @@ impl AppleDevices {
     /// Whether the guest's USB Ethernet adapter has room for a frame from
     /// the host network; false without an adapter.
     pub fn network_room(&mut self) -> bool {
+        if let Some(chip) = self.wlan_mut(0) {
+            return chip.linked();
+        }
         self.usb_network().is_ok_and(|network| network.has_room())
     }
 
     /// The next frame the guest sent through its USB Ethernet adapter.
     pub fn network_take(&mut self) -> Option<Vec<u8>> {
+        if let Some(chip) = self.wlan_mut(0) {
+            return chip.take_frame();
+        }
         self.usb_network().ok()?.take()
     }
 
