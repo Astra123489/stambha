@@ -336,7 +336,10 @@ fn an_le_connection_goes_to_the_controller() {
         [h("0f 04 00 01 0d 20")]
     );
     let complete = h("3e 13 01 00 40 00 00 00 c1 c2 c3 c4 c5 c6 18 00 00 00 f4 01 00");
-    assert_eq!(events(bridge.chip_event(&complete, 0)), [complete.clone()]);
+    assert_eq!(
+        events(bridge.chip_event(&complete, 0)),
+        core::slice::from_ref(&complete)
+    );
     assert!(
         !bridge.shadow.air().initiating,
         "the shadow initiates no more"

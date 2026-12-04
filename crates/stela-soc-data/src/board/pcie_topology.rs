@@ -264,8 +264,10 @@ fn memory_windows(raw: &[u8]) -> Option<Vec<(u64, u64, u64)>> {
     let wide =
         |row: &[u8], at: usize| u64::from(word(row, at)) | u64::from(word(row, at + 4)) << 32;
     Some(
-        raw.chunks_exact(28)
-            .map(|row| (wide(row, 4), wide(row, 12), wide(row, 20)))
+        raw.as_chunks::<28>()
+            .0
+            .iter()
+            .map(|row| (wide(&row[..], 4), wide(&row[..], 12), wide(&row[..], 20)))
             .collect(),
     )
 }

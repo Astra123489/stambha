@@ -571,7 +571,7 @@ impl Function for Bcm4387 {
         let mut ram = RamView { chip: self };
         let result = dongle.service(&mut ram, memory);
         let raised = core::mem::take(&mut dongle.raise);
-        let lines: Vec<String> = dongle.log.drain(..).collect();
+        let lines: Vec<String> = core::mem::take(&mut dongle.log);
         self.dongle = Some(dongle);
         if raised {
             self.raise();

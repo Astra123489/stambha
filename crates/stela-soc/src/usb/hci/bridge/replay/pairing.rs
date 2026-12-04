@@ -165,7 +165,7 @@ fn a_classic_keyboard_pairs_with_secure_simple_pairing_and_its_data_cross() {
     let request = l2cap(handle, 0x0001, &[0x02, 0x01, 4, 0, 0x11, 0, 0x40, 0]);
     rig.acl_out(&request);
     let completed = rig.run(30);
-    assert_eq!(rig.chip.acl, [request.clone()]);
+    assert_eq!(rig.chip.acl, core::slice::from_ref(&request));
     assert_eq!(
         completed,
         [vec![0x13, 5, 1, handle as u8, 0, 1, 0]],
