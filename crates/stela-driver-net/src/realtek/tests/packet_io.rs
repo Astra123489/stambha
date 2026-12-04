@@ -67,7 +67,7 @@ fn the_diagnostic_counts_the_receive_events_an_empty_receive_acknowledged() {
     let line = net.diagnostic().unwrap();
     for part in [
         "isr=0x50 ",
-        "rx buffers=2048 next=0 own=dddd taken=0 dropped=0 misplaced=0 resyncs=0 skipped=0 device_owned=256",
+        "rx buffers=2048 next=0 own=dddd taken=0 dropped=0 misplaced=0 resyncs=0 skipped=0 late=0 device_owned=256",
         "tx next=0 device_owned=0",
         "descriptors_empty=1 fifo_overflow=1 receive_error=0 link_change=0",
         "signalled=true",
@@ -201,6 +201,10 @@ fn receive_reusing_refills_the_callers_buffer_across_the_wrap() {
 /// its buffer changes nothing.
 #[test]
 fn a_frame_that_missed_its_buffer_is_dropped_and_ends_multiple_fetch() {
+    let _clock = crate::test_clock::virtualize();
+    let nominal = crate::Clock {
+        ticks_per_microsecond: 1,
+    };
     let mut registers = vec![0u32; 64];
     let mut memory = vec![0u64; (DESCRIPTORS * (RECEIVE_BUFFER + BUFFER) + (1 << 16)) / 8];
     let linux = receive_config(46) | RX_ACCEPT;
@@ -218,6 +222,11 @@ fn a_frame_that_missed_its_buffer_is_dropped_and_ends_multiple_fetch() {
     net.receive
         .descriptors
         .write(index * DESCRIPTOR, FIRST | LAST | 64);
+    // Its data may still land: the slot is looked at again for 2 ms.
+    assert_eq!(net.receive(), Ok(None));
+    assert_eq!((net.receive.misplaced, net.receive.next()), (0, index));
+    assert_eq!(registers[RX_CONFIG / 4], linux);
+    crate::test_clock::advance(nominal, 2_000);
     assert_eq!(net.receive(), Ok(None));
     assert_eq!((net.receive.misplaced, net.receive.dropped), (1, 1));
     assert_eq!(registers[RX_CONFIG / 4], linux & !RX_MULTI_EN);
@@ -229,6 +238,8 @@ fn a_frame_that_missed_its_buffer_is_dropped_and_ends_multiple_fetch() {
     net.receive
         .descriptors
         .write(index * DESCRIPTOR, FIRST | LAST | 64);
+    assert_eq!(net.receive(), Ok(None));
+    crate::test_clock::advance(nominal, 2_000);
     assert_eq!(net.receive(), Ok(None));
     assert_eq!(net.receive.misplaced, 2);
     assert_eq!(registers[RX_CONFIG / 4], linux);
@@ -306,4 +317,46 @@ fn an_out_of_order_completion_seen_once_moves_nothing() {
     assert_eq!(net.receive(), Ok(None));
     assert_eq!((net.receive.resyncs, net.receive.skipped), (0, 0));
     assert_eq!(net.receive.next(), 2);
+}
+
+/// A descriptor whose status is written back before its frame's data (as
+/// a write passing the data under PCIe Relaxed Ordering would leave it)
+/// is not dropped: the frame is taken once its data lands within 2 ms,
+/// counted late, the frames behind it follow in order, and Linux's fetch
+/// mode stays. RTL8168H boards whose DHCP answers never arrived had such
+/// descriptors counted misplaced and their frames dropped.
+#[test]
+fn a_frame_whose_data_lands_after_its_status_is_taken_late() {
+    let _clock = crate::test_clock::virtualize();
+    let nominal = crate::Clock {
+        ticks_per_microsecond: 1,
+    };
+    let mut registers = vec![0u32; 64];
+    let mut memory = vec![0u64; (DESCRIPTORS * (RECEIVE_BUFFER + BUFFER) + (1 << 16)) / 8];
+    let linux = receive_config(46) | RX_ACCEPT;
+    registers[RX_CONFIG / 4] = linux;
+    let mut net = modelled_as(0x5410_0000, true, &mut registers, &mut memory, false);
+    net.receive.initialize(true);
+    // A DHCP offer's size: its status first, its data at the next look.
+    let offer = vec![0x42; 342];
+    let index = net.receive.next();
+    let status = FIRST | LAST | (offer.len() as u32 + 4);
+    net.receive.descriptors.write(index * DESCRIPTOR, status);
+    net.receive.deliver_at(index + 1, &[0x77; 60]);
+    assert_eq!(net.receive(), Ok(None));
+    assert_eq!((net.receive.misplaced, net.receive.next()), (0, index));
+    net.receive.deliver_at(index, &offer);
+    assert_eq!(net.receive(), Ok(Some(offer)));
+    assert_eq!(net.receive(), Ok(Some(vec![0x77; 60])));
+    assert_eq!(net.receive(), Ok(None));
+    assert_eq!(
+        (net.receive.late, net.receive.misplaced, net.receive.dropped),
+        (1, 0, 0)
+    );
+    assert_eq!(registers[RX_CONFIG / 4], linux);
+    let line = net.diagnostic().unwrap();
+    assert!(
+        line.contains("taken=2 dropped=0 misplaced=0 resyncs=0 skipped=0 late=1 "),
+        "{line}"
+    );
 }
