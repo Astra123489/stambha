@@ -1199,6 +1199,18 @@ impl GuestNetwork {
         self.guest_mac
     }
 
+    /// The Wi-Fi network the host adapter is set to join, by name, and
+    /// whether its link is up: what the guest's native Wi-Fi function
+    /// answers its scans and joins with (`AppleDevices::wlan_serve`). None
+    /// for a wired adapter.
+    pub fn wifi_network(&self) -> (Option<&[u8]>, bool) {
+        let wireless = self.link.device.wireless() && !self.link.ssid.is_empty();
+        (
+            wireless.then_some(self.link.ssid.as_slice()),
+            self.carrier == Some(true),
+        )
+    }
+
     /// The host adapter's carrier, looked at once per [`CARRIER_MILLIS`],
     /// for the guest adapter's link (`AppleDevices::network_carrier`):
     /// macOS sees a host link without carrier as an unplugged cable, and
@@ -1263,10 +1275,15 @@ impl GuestNetwork {
             output::arguments(format_args!("{line}"));
         }
         // What a Wi-Fi join came to, for the next boot's menu.
-        if let Some(Some(join)) = self.link.join_now()
-            && let Some(record) = record(&join)
-        {
-            output::arguments(format_args!("{}", record.line()));
+        if let Some(Some(join)) = self.link.join_now() {
+            // A join to a saved network other than the configured one: the
+            // guest's native Wi-Fi function sees the network the adapter is on.
+            if let stela_drivers::net::Join::Joined { ssid } = &join {
+                self.link.ssid = ssid.clone();
+            }
+            if let Some(record) = record(&join) {
+                output::arguments(format_args!("{}", record.line()));
+            }
         }
         if !carrier && self.move_to_spare(now) {
             // The new adapter's carrier is looked at, and logged, next.
