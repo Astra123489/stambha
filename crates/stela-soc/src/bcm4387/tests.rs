@@ -346,6 +346,9 @@ fn frames_flow_both_ways_once_joined() {
     let mut pmk = vec![0u8; 68];
     pmk[..2].copy_from_slice(&32u16.to_le_bytes());
     pmk[4..36].fill(0x5a);
+    // WPA2-PSK: wsec AES, wpa_auth WPA2_AUTH_PSK, then the PMK.
+    assert_eq!(host.ioctl(134, &4u32.to_le_bytes(), 0).0, 0);
+    assert_eq!(host.ioctl(165, &0x80u32.to_le_bytes(), 0).0, 0);
     assert_eq!(host.ioctl(268, &pmk, 0).0, 0);
     assert_eq!(host.ioctl(26, &ssid, 0).0, 0);
     assert_eq!(
@@ -353,7 +356,7 @@ fn frames_flow_both_ways_once_joined() {
         Some(Request::Join {
             ssid: b"Home".to_vec(),
             bssid: [0; 6],
-            pmk: Some(vec![0x5a; 32])
+            credential: host::Credential::Pmk(zeroize::Zeroizing::new([0x5a; 32])),
         })
     );
     host.chip.joined(Some(&Bss {

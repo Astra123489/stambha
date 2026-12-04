@@ -15,6 +15,7 @@
 //! addresses are zero. The shared version is 7, the highest Linux takes.
 //! [Inference: Apple's "FW supports IPC protocol V%d, Host supports V%d"
 //! check accepts it; the first hardware boot's log settles it.]
+use super::host::Credential;
 use super::{Band, Bss, RamView, Request};
 use crate::apcie::function::HostMemory;
 use alloc::{collections::BTreeMap, collections::VecDeque, format, string::String, vec, vec::Vec};
@@ -93,14 +94,17 @@ mod ioctl {
     pub const GET_SSID: u32 = 25;
     pub const SET_SSID: u32 = 26;
     pub const DISASSOC: u32 = 52;
+    pub const GET_RSSI: u32 = 127;
+    pub const SET_WSEC: u32 = 134;
     pub const GET_BSS_INFO: u32 = 136;
+    pub const SET_WPA_AUTH: u32 = 165;
     pub const GET_VAR: u32 = 262;
     pub const SET_VAR: u32 = 263;
     pub const SET_WSEC_PMK: u32 = 268;
     /// Setters that take their value and need no answer from the radio:
-    /// infra, auth, key, PM, roam trigger, beacon period, band, wsec,
-    /// WPA auth, scan times.
-    pub const ACCEPTED: [u32; 12] = [20, 22, 45, 55, 76, 86, 134, 142, 165, 185, 187, 32];
+    /// infra, auth, key, PM, roam trigger, beacon period, band, scan
+    /// times.
+    pub const ACCEPTED: [u32; 10] = [20, 22, 45, 55, 76, 86, 142, 185, 187, 32];
 }
 
 /// Events (`fweh.h` `BRCMF_E_*`).
@@ -110,13 +114,20 @@ mod event {
     pub const DEAUTH_IND: u32 = 6;
     pub const ASSOC: u32 = 7;
     pub const LINK: u32 = 16;
+    pub const ROAM: u32 = 19;
     pub const PSK_SUP: u32 = 46;
     pub const ESCAN_RESULT: u32 = 69;
     pub const STATUS_SUCCESS: u32 = 0;
     pub const STATUS_FAIL: u32 = 1;
+    pub const STATUS_TIMEOUT: u32 = 2;
+    pub const STATUS_NO_NETWORKS: u32 = 3;
     pub const STATUS_PARTIAL: u32 = 8;
-    /// `WLC_SUP_KEYED`, the supplicant's keyed state.
+    /// `WLC_SUP_KEYED`, the supplicant's keyed state, and `WLC_SUP_TIMEOUT`.
     pub const SUP_KEYED: u32 = 6;
+    pub const SUP_TIMEOUT: u32 = 7;
+    /// `WLC_E_SUP_WPA_PSK_TMO` (`bcmevent.h`): the 4-way handshake timed
+    /// out, which a wrong passphrase gives; 802.11 reason 15 is the same.
+    pub const REASON_PSK_TIMEOUT: u32 = 15;
 }
 
 /// `wl_bss_info` version 109, 128 bytes before its IEs.
@@ -162,7 +173,11 @@ pub struct Dongle {
     /// Frames for the guest waiting for a receive buffer.
     received: VecDeque<Vec<u8>>,
     vars: BTreeMap<String, Vec<u8>>,
-    pmk: Option<Vec<u8>>,
+    /// The key the guest gave for its next join, and its `wsec` and
+    /// `wpa_auth`: both 0 is an open network.
+    credential: Option<Credential>,
+    wsec: u32,
+    wpa_auth: u32,
     ssid: Vec<u8>,
     bssid: [u8; 6],
     /// The BSS joined, as the host station's scan heard it.
@@ -176,6 +191,20 @@ pub struct Dongle {
     pub(super) raise: bool,
     pub(super) host_mailbox: bool,
     pub(super) log: Vec<String>,
+}
+
+/// Why a join the guest asked for failed ([`Dongle::join_failed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinFailure {
+    /// The network refused the key: a wrong password.
+    Key,
+    /// No scan found the network.
+    NotFound,
+    /// Authentication or association failed, or the guest gave no usable
+    /// key.
+    Refused,
+    /// The station gave no outcome in time.
+    Timeout,
 }
 
 /// Frames the model holds for the guest or the host before it drops more.
@@ -204,7 +233,9 @@ impl Dongle {
             events: VecDeque::new(),
             received: VecDeque::new(),
             vars: BTreeMap::new(),
-            pmk: None,
+            credential: None,
+            wsec: 0,
+            wpa_auth: 0,
             ssid: Vec::new(),
             bssid: [0; 6],
             joined_bss: None,
@@ -544,25 +575,31 @@ impl Dongle {
                 (0, Vec::new())
             }
             ioctl::SET_SSID => {
-                let length = (get32(input, 0) as usize).min(32);
-                self.ssid = input.get(4..4 + length).unwrap_or_default().to_vec();
-                self.log.push(format!(
-                    "WLAN join requested: {} bytes of SSID, PMK {}\n",
-                    self.ssid.len(),
-                    if self.pmk.is_some() { "given" } else { "none" }
-                ));
-                self.requests.push_back(Request::Join {
-                    ssid: self.ssid.clone(),
-                    bssid: [0; 6],
-                    pmk: self.pmk.clone(),
-                });
+                // `brcmf_join_params_le`: the SSID, then the association
+                // parameters' BSSID.
+                self.join(input, 36);
                 (0, Vec::new())
             }
             ioctl::SET_WSEC_PMK => {
-                let length = usize::from(get16(input, 0)).min(64);
-                self.pmk = Some(input.get(4..4 + length).unwrap_or_default().to_vec());
+                self.credential = Credential::from_wsec_pmk(input);
                 (0, Vec::new())
             }
+            ioctl::SET_WSEC => {
+                self.wsec = get32(input, 0);
+                (0, Vec::new())
+            }
+            ioctl::SET_WPA_AUTH => {
+                self.wpa_auth = get32(input, 0);
+                (0, Vec::new())
+            }
+            ioctl::GET_RSSI if self.linked => {
+                // `scb_val_t`: the value, then the address.
+                let rssi = self.joined_bss.as_ref().map_or(-50, |bss| bss.rssi);
+                let mut answer = i32::from(rssi).to_le_bytes().to_vec();
+                answer.extend_from_slice(&self.bssid);
+                (0, answer)
+            }
+            ioctl::GET_RSSI => (BCME_NOTASSOCIATED, Vec::new()),
             ioctl::DISASSOC => {
                 self.requests.push_back(Request::Disconnect);
                 self.linked = false;
@@ -648,6 +685,25 @@ impl Dongle {
             "cur_etheraddr" if value.len() >= 6 => {
                 self.mac.copy_from_slice(&value[..6]);
             }
+            // `brcmf_ext_join_params_le`: the SSID, 20 bytes of scan
+            // parameters, then the association parameters' BSSID.
+            "join" => self.join(value, 56),
+            "wsec" => self.wsec = get32(value, 0),
+            "wpa_auth" => self.wpa_auth = get32(value, 0),
+            // `brcmf_wsec_sae_pwd_le`: the SAE password's length and bytes.
+            "sae_password" => {
+                let length = usize::from(get16(value, 0)).min(128);
+                if let Some(password) = value.get(2..2 + length) {
+                    self.credential = Some(Credential::Passphrase(zeroize::Zeroizing::new(
+                        password.to_vec(),
+                    )));
+                }
+            }
+            "wsec_info" => {
+                if let Some(password) = Credential::from_wsec_info(value) {
+                    self.credential = Some(password);
+                }
+            }
             "clmload" | "txcapload" | "calload" => {
                 self.log.push(format!(
                     "WLAN {name} chunk of {} bytes accepted\n",
@@ -656,7 +712,37 @@ impl Dongle {
             }
             _ => {}
         }
-        self.vars.insert(String::from(name), value.to_vec());
+        // Keys are not kept where `get_var` would read them back.
+        if !matches!(name, "sae_password" | "wsec_info" | "join") {
+            self.vars.insert(String::from(name), value.to_vec());
+        }
+    }
+
+    /// A join the guest asked for: the SSID at the start of `params`, the
+    /// BSSID at `bssid_at` when present, with the key the guest gave.
+    fn join(&mut self, params: &[u8], bssid_at: usize) {
+        let length = (get32(params, 0) as usize).min(32);
+        self.ssid = params.get(4..4 + length).unwrap_or_default().to_vec();
+        let bssid = params
+            .get(bssid_at..bssid_at + 6)
+            .map_or([0; 6], |bytes| bytes.try_into().expect("six bytes"));
+        let credential = if self.wsec == 0 && self.wpa_auth == 0 {
+            Credential::Open
+        } else {
+            self.credential.clone().unwrap_or(Credential::Missing)
+        };
+        self.log.push(format!(
+            "WLAN join requested: {} bytes of SSID, {}, wsec {:#x} wpa_auth {:#x}\n",
+            self.ssid.len(),
+            credential.kind(),
+            self.wsec,
+            self.wpa_auth
+        ));
+        self.requests.push_back(Request::Join {
+            ssid: self.ssid.clone(),
+            bssid,
+            credential,
+        });
     }
 
     // Events.
@@ -746,7 +832,7 @@ impl Dongle {
                 self.event(event::AUTH, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
                 self.event(event::ASSOC, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
                 self.event(event::LINK, event::STATUS_SUCCESS, 0, 1, bssid, &[]);
-                if self.pmk.is_some() {
+                if self.wsec != 0 || self.wpa_auth != 0 {
                     self.event(event::PSK_SUP, event::SUP_KEYED, 0, 0, bssid, &[]);
                 }
                 self.event(event::SET_SSID, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
@@ -756,6 +842,58 @@ impl Dongle {
                 self.event(event::SET_SSID, event::STATUS_FAIL, 0, 0, [0; 6], &[]);
                 self.log.push(String::from("WLAN join failed\n"));
             }
+        }
+    }
+
+    /// The join the guest asked for failed, as the firmware reports each
+    /// cause [Inference: from brcmfmac's handling and Broadcom's
+    /// `bcmevent.h`; Apple's reading of them shows on hardware]: a key the
+    /// network refused as its 4-way handshake timing out
+    /// (`WLC_E_PSK_SUP` with `WLC_SUP_TIMEOUT` and `WLC_E_SUP_WPA_PSK_TMO`,
+    /// then a deauthentication with 802.11 reason 15), a network not found
+    /// as `WLC_E_SET_SSID` with `NO_NETWORKS`, and the rest as a failed or
+    /// timed-out `WLC_E_SET_SSID`.
+    pub fn join_failed(&mut self, failure: JoinFailure) {
+        let status = match failure {
+            JoinFailure::Key => {
+                let reason = event::REASON_PSK_TIMEOUT;
+                self.event(event::PSK_SUP, event::SUP_TIMEOUT, reason, 0, [0; 6], &[]);
+                self.event(
+                    event::DEAUTH_IND,
+                    event::STATUS_SUCCESS,
+                    reason,
+                    0,
+                    [0; 6],
+                    &[],
+                );
+                event::STATUS_FAIL
+            }
+            JoinFailure::NotFound => event::STATUS_NO_NETWORKS,
+            JoinFailure::Refused => {
+                self.event(event::AUTH, event::STATUS_FAIL, 0, 0, [0; 6], &[]);
+                event::STATUS_FAIL
+            }
+            JoinFailure::Timeout => event::STATUS_TIMEOUT,
+        };
+        self.linked = false;
+        self.event(event::SET_SSID, status, 0, 0, [0; 6], &[]);
+        self.log.push(format!("WLAN join failed: {failure:?}\n"));
+    }
+
+    /// The station moved to another BSS of the network joined.
+    pub fn roamed(&mut self, bss: &Bss) {
+        self.bssid = bss.bssid;
+        self.joined_bss = Some(bss.clone());
+        self.event(event::ROAM, event::STATUS_SUCCESS, 0, 0, bss.bssid, &[]);
+        self.event(event::LINK, event::STATUS_SUCCESS, 0, 1, bss.bssid, &[]);
+        self.log
+            .push(String::from("WLAN roamed to another BSS of the network\n"));
+    }
+
+    /// The joined BSS's signal, as the station last heard it.
+    pub fn set_signal(&mut self, rssi: i16) {
+        if let Some(bss) = &mut self.joined_bss {
+            bss.rssi = rssi;
         }
     }
 

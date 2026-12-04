@@ -97,12 +97,11 @@ const D2H_DOORBELLS: u32 = 0x3 | 0x3_0000;
 pub enum Request {
     /// Scan, answering with [`Bcm4387::scan_result`] and [`Bcm4387::scan_done`].
     Scan { sync_id: u16 },
-    /// Join `ssid` (and `bssid` when nonzero) with the PSK `pmk` when the
-    /// guest gave one.
+    /// Join `ssid` (and `bssid` when nonzero) with the key the guest gave.
     Join {
         ssid: Vec<u8>,
         bssid: [u8; 6],
-        pmk: Option<Vec<u8>>,
+        credential: host::Credential,
     },
     /// Leave the network.
     Disconnect,
@@ -248,6 +247,27 @@ impl Bcm4387 {
     pub fn joined(&mut self, bss: Option<&Bss>) {
         if let Some(dongle) = &mut self.dongle {
             dongle.joined(bss);
+        }
+    }
+
+    /// The join the guest asked for failed ([`msgbuf::Dongle::join_failed`]).
+    pub fn join_failed(&mut self, failure: msgbuf::JoinFailure) {
+        if let Some(dongle) = &mut self.dongle {
+            dongle.join_failed(failure);
+        }
+    }
+
+    /// The host's radio moved to `bss`, of the network joined.
+    pub fn roamed(&mut self, bss: &Bss) {
+        if let Some(dongle) = &mut self.dongle {
+            dongle.roamed(bss);
+        }
+    }
+
+    /// The joined BSS's signal, in dBm.
+    pub fn set_signal(&mut self, rssi: i16) {
+        if let Some(dongle) = &mut self.dongle {
+            dongle.set_signal(rssi);
         }
     }
 
