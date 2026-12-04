@@ -412,7 +412,8 @@ fn a_bus_reset_mid_inquiry_keeps_the_old_results_out() {
 
 /// bluetoothd that keeps restarting its start-up, as it does when it rejects
 /// what it was answered: the first restart still reaches the controller,
-/// the second is the model's, and the start-up completes on it.
+/// the second's reset too, and the model answers from the command after
+/// it, so the start-up completes on it.
 #[test]
 fn bluetoothd_restarting_its_start_up_twice_falls_back_to_the_model() {
     let mut rig = Rig::started(Chip::new());
@@ -435,13 +436,78 @@ fn bluetoothd_restarting_its_start_up_twice_falls_back_to_the_model() {
     let fallback = rig.hci.fallback().expect("fell back");
     assert_eq!(
         (fallback.opcode, fallback.cause),
-        (Some(0x0c03), Cause::Restarted)
+        (Some(0xfc79), Cause::Restarted)
     );
     assert_eq!(
         rig.chip.received.len(),
-        2 * 24,
-        "the second restart is the model's"
+        2 * 24 + 1,
+        "the second restart is the model's after its reset"
     );
+    assert_eq!(rig.chip.opcodes().last(), Some(&0x0c03));
+}
+
+/// dev64's Intel AX211 boot (Dell Inspiron 16 Plus 7630, 0.6.5-test3,
+/// 2026-12-04), in the order its trace gives the guest's commands: the
+/// first bluetoothd exits after Write Class Of Device with no reset (its
+/// pipes stopped at 78.7 s); the next begins with a reset (97.7 s), runs
+/// the whole bring-up to 0xfd47 and powers the controller off with a reset
+/// (98.8 s), its pipes stopped at once; nothing follows until the user
+/// turns Bluetooth on (266.8 s), a reset and the whole bring-up, LE scan
+/// included. bluetoothd's process restarted once all boot. Through a
+/// scripted Intel controller and the current policy (pairing's lent
+/// commands and feature bits included) each answer has the model's event,
+/// status and length, as bluetoothd accepts; one restart and one power
+/// cycle are counted, the bridge never falls back, every reset and the
+/// scan reach the controller, and the advertisers reach macOS. The boot fell
+/// back at the power-off, counted as a second restart.
+#[test]
+fn an_intel_controller_stays_lent_through_a_restart_and_a_power_cycle() {
+    let mut chip = Chip::intel();
+    chip.advertisers = advertisers();
+    let mut rig = Rig::new(chip);
+    let mut model = Model::new(ADDRESS);
+    let bring_up = commands(BRING_UP);
+    let class = bring_up.iter().position(|c| opcode(c) == 0x0c24).unwrap();
+    let last_vendor = bring_up.iter().position(|c| opcode(c) == 0xfd47).unwrap();
+    let reset = packet(0x0c03, &[]);
+    let sessions: [&[Vec<u8>]; 4] = [
+        &bring_up[..=class],
+        &bring_up[..=last_vendor],
+        core::slice::from_ref(&reset),
+        &bring_up,
+    ];
+    for (session, commands) in sessions.into_iter().enumerate() {
+        for command in commands {
+            let op = opcode(command);
+            let answer = rig.command(command);
+            let answer = answer.iter().find(|e| answers(e, op)).unwrap();
+            let (code, status, returns, _) = summary(&model.command(command, 0)[0]);
+            assert_eq!(
+                summary(answer),
+                (code, status, returns, 1),
+                "session {session}: {op:#06x}"
+            );
+        }
+        assert_eq!(rig.hci.fallback(), None, "session {session}");
+    }
+    let counters = rig.hci.bridge_counters().unwrap();
+    assert_eq!((counters.restarts, counters.power_cycles), (1, 1));
+    let resets = rig
+        .chip
+        .opcodes()
+        .iter()
+        .filter(|&&op| op == 0x0c03)
+        .count();
+    assert_eq!(resets, 4, "every reset reached the controller");
+    // The power-on's scan ran on the controller; a new one reaches macOS.
+    assert_eq!(counters.le_scans, 1);
+    rig.command(&MAIN_CORE);
+    let mut events = rig.command(&SCAN_START);
+    events.extend(rig.run(100));
+    let expected: Vec<_> = advertisers().iter().map(|a| a.report(false)).collect();
+    assert_eq!(events[1..], expected);
+    rig.command(&SCAN_STOP);
+    assert_eq!(rig.hci.fallback(), None);
 }
 
 /// The LE advertisers of the replays' air.

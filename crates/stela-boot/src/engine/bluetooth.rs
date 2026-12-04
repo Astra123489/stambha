@@ -158,10 +158,11 @@ pub struct HostBluetooth {
     /// whether the guest wrote another address than the controller's.
     lend: Option<(Option<UsbBluetoothFallback>, UsbBluetoothLendCounters, bool)>,
     /// Whether the fallback and the address were reported, and the
-    /// restarts reported.
+    /// restarts and power cycles reported.
     fell_back: bool,
     address_differs: bool,
     restarts: u64,
+    power_cycles: u64,
     /// What the log said of the lent controller's LE scan.
     le: LeLog,
     /// The lent controller's pairing log, to report.
@@ -340,6 +341,7 @@ impl HostBluetooth {
             fell_back: false,
             address_differs: false,
             restarts: 0,
+            power_cycles: 0,
             le: LeLog::default(),
             notes: Vec::new(),
         })
@@ -366,6 +368,7 @@ impl HostBluetooth {
             fell_back: false,
             address_differs: false,
             restarts: 0,
+            power_cycles: 0,
             le: LeLog::default(),
             notes: Vec::new(),
         }
@@ -498,11 +501,20 @@ impl HostBluetooth {
         if lend.restarts > self.restarts {
             self.restarts = lend.restarts;
             output::arguments(format_args!(
-                "BLUETOOTH LEND bluetoothd reset the guest's controller after its start-up \
-                 ({} of {}); at {} the model takes over\n",
+                "BLUETOOTH LEND bluetoothd began the guest's controller's bring-up again \
+                 after a session it left with no reset ({} of {}); at {} the model takes \
+                 over\n",
                 lend.restarts,
                 stela_soc::usb::hci::bridge::RESTARTS,
                 stela_soc::usb::hci::bridge::RESTARTS,
+            ));
+        }
+        if lend.power_cycles > self.power_cycles {
+            self.power_cycles = lend.power_cycles;
+            output::arguments(format_args!(
+                "BLUETOOTH LEND bluetoothd powered the guest's controller off with an HCI \
+                 Reset and on again ({}), which is no restart: the controller stays lent\n",
+                lend.power_cycles,
             ));
         }
         if let Some(fallback) = fallback.filter(|_| !self.fell_back) {

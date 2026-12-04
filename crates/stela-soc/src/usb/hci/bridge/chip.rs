@@ -81,6 +81,16 @@ pub const FEATURES_2: [u8; 8] = [0x0f, 0x03, 0, 0, 0, 0, 0, 0];
 pub const LE_FEATURES: [u8; 8] = [0xff, 0x59, 0x01, 0, 0, 0, 0, 0];
 /// Read Buffer Size: ACL 1021 x 6, SCO 255 x 12.
 pub const BUFFERS: [u8; 7] = [0xfd, 0x03, 0xff, 0x06, 0x00, 0x0c, 0x00];
+/// An Intel AX211's (`intel/ibt-0040-0041`) LMP features page 0: no hold
+/// mode, park state or flow control lag, everything else the model lists.
+/// Typical values of the part, UNVERIFIED: dev64's boot log gives each
+/// answer's status (all success) and length alone.
+pub const INTEL_FEATURES: [u8; 8] = [0xbf, 0xfe, 0x0f, 0xfe, 0xdb, 0xff, 0x7b, 0x87];
+/// Its Read Buffer Size: ACL 1021 x 4, SCO 96 x 6 (UNVERIFIED, as above).
+pub const INTEL_BUFFERS: [u8; 7] = [0xfd, 0x03, 0x60, 0x04, 0x00, 0x06, 0x00];
+/// Its LE features: encryption, privacy, data length extension, 2M and
+/// coded PHYs, extended advertising and more (UNVERIFIED, as above).
+pub const INTEL_LE_FEATURES: [u8; 8] = [0xff, 0x7f, 0x01, 0, 0, 0, 0, 0];
 /// What Realtek firmware may send after a reset: a vendor event and a
 /// Command Complete that only gives credits.
 pub const VENDOR_EVENT: [u8; 4] = [0xff, 2, 0x34, 0x01];
@@ -310,8 +320,11 @@ pub struct Chip {
     /// Its connections, and the next handle it gives.
     pub connections: Vec<Connection>,
     next_handle: u16,
-    /// LE Read Buffer Size's return parameters.
+    /// LE Read Buffer Size's return parameters, its LE features and its
+    /// filter accept list's size.
     pub le_buffers: [u8; 3],
+    pub le_features: [u8; 8],
+    pub accept_list: u8,
     /// Whether it holds the buffers of the ACL data it takes, giving no
     /// Number Of Completed Packets.
     pub hold_acl: bool,
@@ -349,8 +362,33 @@ impl Chip {
             connections: Vec::new(),
             next_handle: 0x000b,
             le_buffers: [0xfb, 0x00, 0x08],
+            le_features: LE_FEATURES,
+            accept_list: 8,
             hold_acl: false,
             random_address: None,
+        }
+    }
+
+    /// An Intel AX211 after btintel's setup, as dev64's Dell lent one
+    /// (UNVERIFIED values, [`INTEL_FEATURES`]): Core 5.3's commands through
+    /// octet 46, its own features and buffers, LE data sharing the ACL
+    /// buffers (an LE Read Buffer Size of zero, Vol 4 Part E 7.8.2), a
+    /// filter accept list of 25, and a vendor event and credits alone after
+    /// each reset. Read Local Version, the one answer that names Intel,
+    /// never reaches it: the module's identity is the shadow's.
+    pub fn intel() -> Self {
+        let mut commands = [0; 64];
+        commands[..47].fill(0xff);
+        Self {
+            commands,
+            credits: 1,
+            features: INTEL_FEATURES,
+            buffers: INTEL_BUFFERS,
+            le_buffers: [0, 0, 0],
+            le_features: INTEL_LE_FEATURES,
+            accept_list: 25,
+            noise: true,
+            ..Self::new()
         }
     }
 
@@ -599,7 +637,7 @@ impl Chip {
                 self.random_address = Some(p[..6].try_into().expect("an address"));
                 self.ok(opcode, &[])
             }
-            0x200f => self.ok(opcode, &[8]),
+            0x200f => self.ok(opcode, &[self.accept_list]),
             0x2010..=0x2012 => self.ok(opcode, &[]),
             // Create Connection: a device in range answers the page.
             0x0405 => {
@@ -735,7 +773,7 @@ impl Chip {
                 vec![self.status(opcode, SUCCESS)]
             }
             0x200e => vec![self.complete(opcode, COMMAND_DISALLOWED, &[])],
-            0x2003 => self.ok(opcode, &LE_FEATURES),
+            0x2003 => self.ok(opcode, &self.le_features),
             // LE Set Scan Parameters (7.8.10): not while scanning.
             0x200b => {
                 let (interval, window) = (

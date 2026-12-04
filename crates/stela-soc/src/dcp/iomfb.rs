@@ -144,6 +144,10 @@ const LOG_CAPACITY: usize = 4096;
 const LOGGED_INPUT: usize = 64;
 /// How many `swap_submit_dcp` inputs are logged whole.
 const DUMPED_SWAPS: u32 = 2;
+/// Presents logged after each display sleep or wake ([`Log::Power`]): what
+/// the screen shows as it goes dark and lights again, which a glitch after
+/// a wake (dev64's Iris Xe, 2026-12-04) left the log without.
+pub const POWER_TRACED_SWAPS: u32 = 8;
 /// How many new layer shapes are logged ([`Log::Placement`]).
 const PLACEMENTS: u32 = 64;
 /// How many distinct swap surface layouts are reported and remembered; one
@@ -587,7 +591,7 @@ impl core::fmt::Display for Pacing {
         write!(
             f,
             " composed=gpu:{}/cpu:{} gpu_frames=flipped:{}/replaced:{} gpu_ms={:.2}/{:.2} \
-             gpu_copied_layers={}",
+             gpu_copied_layers={} gpu_overdrawn={}",
             self.gpu_composed,
             self.cpu_composed,
             gpu.flipped,
@@ -595,6 +599,7 @@ impl core::fmt::Display for Pacing {
             gpu.total_ns as f64 / 1e6 / f64::from(gpu.flipped + gpu.replaced).max(1.0),
             gpu.longest_ns as f64 / 1e6,
             gpu.copied,
+            gpu.overdrawn,
         )?;
         let Some(first) = self.swaps.first() else {
             return Ok(());
@@ -920,6 +925,9 @@ pub struct Methods {
     /// The scanout refused to turn its monitor off or on, which is
     /// reported once.
     sink_power_refused: bool,
+    /// Presents still to log since the last sleep or wake
+    /// ([`POWER_TRACED_SWAPS`]).
+    power_traced: u32,
     /// Open IOMFB clients (`first_client_open` minus `last_client_close`).
     clients: u32,
     /// The mode set by `set_digital_out_mode`, `(color, timing)`.
@@ -1079,6 +1087,7 @@ impl Methods {
             display,
             sink_powered: true,
             sink_power_refused: false,
+            power_traced: 0,
             clients: 0,
             digital_out: None,
             config_frame: (0, 0),
@@ -1442,6 +1451,18 @@ impl Methods {
                 if active { "wake" } else { "sleep" }
             ));
         }
+        let surfaces = self
+            .shown
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|layer| layer.surface)
+            .collect();
+        self.record_log(Log::Power {
+            on: active,
+            surfaces,
+        });
+        self.power_traced = POWER_TRACED_SWAPS;
     }
 
     /// The counter reads `now`: what the calls, notices and answers the link
@@ -1810,7 +1831,9 @@ impl Methods {
         self.presented = self.presented.saturating_add(1);
         self.pace(now, due, shown.swap_id, waiting);
         self.pacing.ahead += u32::from(super::gpu::completed() < shown.gpu_work);
-        if self.trace_swap(shown.swap_id) {
+        let after_power = self.power_traced > 0;
+        self.power_traced = self.power_traced.saturating_sub(1);
+        if self.trace_swap(shown.swap_id) || after_power {
             self.record_log(Log::Presented {
                 swap_id: shown.swap_id,
                 surfaces: layers.iter().map(|layer| layer.surface).collect(),

@@ -140,7 +140,7 @@ impl Scanout for KmsScanout {
             self.look();
             return Ok(());
         };
-        self.composition.settle(name, self.tsc_hz);
+        self.composition.settle(name, display, self.tsc_hz);
         console::release();
         let presented = display.present(rows);
         self.blank &= presented.is_err();
@@ -159,7 +159,7 @@ impl Scanout for KmsScanout {
             self.look();
             return Ok(true);
         };
-        self.composition.settle(name, self.tsc_hz);
+        self.composition.settle(name, display, self.tsc_hz);
         let prepared = display.prepare_rows(damage, fill)?;
         console::release();
         let presented = prepared.present();
