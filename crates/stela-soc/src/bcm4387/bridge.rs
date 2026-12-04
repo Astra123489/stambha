@@ -1,15 +1,6 @@
-//! The chip's bridge to the host's own Wi-Fi station, which the boot's
-//! network service keeps joined to the network the startup menu chose
-//! (`stela_driver_net::wifi`).
-//!
-//! First stage (M2/M3): the host station is one association and its driver
-//! gives the boot the joined network's name, not a scan list or its BSSID.
-//! So a guest scan answers that one network, a guest join of it succeeds
-//! while the host's link is up, and a join of any other fails. The guest's
-//! passphrase is not checked against the network's: the host station holds
-//! the real association. The BSSID the guest sees is a locally
-//! administered address made from the name; the guest's frames go out as
-//! the host station's.
+//! The guest's frames on the host's own Wi-Fi station, which the boot's
+//! network service keeps joined to the network the guest chose
+//! (`stela_driver_net::wifi`, [`super::host`]).
 //!
 //! The guest may give its interface another address (macOS's private Wi-Fi
 //! address): frames from that address leave with the host station's, and
@@ -17,43 +8,6 @@
 //! addresses included, and a guest DHCP request asks for a broadcast reply,
 //! which is how a network answers a client whose address the access point
 //! does not know.
-use super::Bss;
-use alloc::vec::Vec;
-
-/// The joined network as the guest's scans see it.
-pub fn host_bss(ssid: &[u8]) -> Bss {
-    let mut bssid = [0x02, 0, 0, 0, 0, 0];
-    // FNV-1a of the name for the other five bytes.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &byte in ssid {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-    }
-    bssid[1..].copy_from_slice(&hash.to_le_bytes()[..5]);
-    let channel = 6;
-    let mut ies = Vec::new();
-    ies.push(0);
-    ies.push(ssid.len().min(32) as u8);
-    ies.extend_from_slice(&ssid[..ssid.len().min(32)]);
-    // Supported rates: 1, 2, 5.5, 11 (basic), 6, 9, 12, 18 Mb/s.
-    ies.extend_from_slice(&[1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24]);
-    ies.extend_from_slice(&[3, 1, channel]);
-    // RSN: version 1, CCMP group and pairwise, PSK.
-    ies.extend_from_slice(&[
-        48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0,
-        0,
-    ]);
-    Bss {
-        bssid,
-        ssid: ssid.to_vec(),
-        channel,
-        rssi: -45,
-        // ESS, privacy, short slot time.
-        capability: 0x0411,
-        beacon_period: 100,
-        ies,
-    }
-}
-
 const ETHERTYPE_ARP: u16 = 0x0806;
 const ETHERTYPE_IPV4: u16 = 0x0800;
 
@@ -161,15 +115,5 @@ mod tests {
         let udp = 14 + 20;
         assert_eq!(frame[udp + 8 + 10], 0x80);
         assert_eq!(&frame[udp + 6..udp + 8], &[0, 0]);
-    }
-
-    #[test]
-    fn the_host_network_is_one_wpa2_bss_with_a_stable_local_bssid() {
-        let bss = host_bss(b"Home");
-        assert_eq!(bss.bssid[0], 0x02);
-        assert_eq!(host_bss(b"Home").bssid, bss.bssid);
-        assert_ne!(host_bss(b"Other").bssid, bss.bssid);
-        assert_eq!(&bss.ies[..6], &[0, 4, b'H', b'o', b'm', b'e']);
-        assert!(bss.ies.windows(2).any(|w| w == [48, 20]));
     }
 }

@@ -295,6 +295,7 @@ fn a_scan_is_asked_of_the_host_and_its_results_come_back_as_events() {
     let bss = Bss {
         bssid: [0xa0, 1, 2, 3, 4, 5],
         ssid: b"Home".to_vec(),
+        band: Band::Ghz2,
         channel: 6,
         rssi: -48,
         capability: 0x0431,
@@ -355,7 +356,16 @@ fn frames_flow_both_ways_once_joined() {
             pmk: Some(vec![0x5a; 32])
         })
     );
-    host.chip.joined(Some([0xa0, 1, 2, 3, 4, 5]));
+    host.chip.joined(Some(&Bss {
+        bssid: [0xa0, 1, 2, 3, 4, 5],
+        ssid: b"Home".to_vec(),
+        band: Band::Ghz5,
+        channel: 36,
+        rssi: -50,
+        capability: 0x11,
+        beacon_period: 100,
+        ies: Vec::new(),
+    }));
     assert!(host.chip.linked());
     // A flow ring and one transmitted frame.
     let mut create = vec![0u8; 40];
@@ -412,3 +422,5 @@ fn frames_flow_both_ways_once_joined() {
     host.memory.read(RX, &mut landed).unwrap();
     assert_eq!(landed, incoming);
 }
+
+mod guest;

@@ -646,6 +646,57 @@ impl Link for Adapter {
             _ => None,
         }
     }
+    /// A Wi-Fi radio's scan list, for the guest's own Wi-Fi menu.
+    fn scan_generation(&self) -> u64 {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.scan_generation(),
+            Self::MediatekWifi(device) => device.scan_generation(),
+            Self::RealtekWifi(device) => device.scan_generation(),
+            Self::Rtw89Wifi(device) => device.scan_generation(),
+            _ => 0,
+        }
+    }
+    fn scan_results(&self) -> Vec<crate::net::Scanned> {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.scan_results(),
+            Self::MediatekWifi(device) => device.scan_results(),
+            Self::RealtekWifi(device) => device.scan_results(),
+            Self::Rtw89Wifi(device) => device.scan_results(),
+            _ => Vec::new(),
+        }
+    }
+    fn request_scan(&mut self) -> bool {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.request_scan(),
+            Self::MediatekWifi(device) => device.request_scan(),
+            Self::RealtekWifi(device) => device.request_scan(),
+            Self::Rtw89Wifi(device) => device.request_scan(),
+            _ => false,
+        }
+    }
+    fn join_network(&mut self, ssid: &[u8], secret: crate::net::wifi::network::Secret) -> bool {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.join_network(ssid, secret),
+            Self::MediatekWifi(device) => device.join_network(ssid, secret),
+            Self::RealtekWifi(device) => device.join_network(ssid, secret),
+            Self::Rtw89Wifi(device) => device.join_network(ssid, secret),
+            _ => false,
+        }
+    }
+    fn association(&self) -> Option<crate::net::Scanned> {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.association(),
+            Self::MediatekWifi(device) => device.association(),
+            Self::RealtekWifi(device) => device.association(),
+            Self::Rtw89Wifi(device) => device.association(),
+            _ => None,
+        }
+    }
     fn transmit(&mut self, frame: &[u8]) -> Result<(), LinkError> {
         match self {
             Self::Virtio(device) => device.transmit(frame),

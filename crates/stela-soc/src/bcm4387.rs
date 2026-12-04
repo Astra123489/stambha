@@ -37,6 +37,7 @@
 //! structure. The model releases on the first such poll after a wrapper
 //! reset release; nothing it was given runs.
 pub mod bridge;
+pub mod host;
 pub mod msgbuf;
 pub mod otp;
 
@@ -49,6 +50,8 @@ use core::any::Any;
 use stela_contracts::Refusal;
 use stela_contracts::bus::Width;
 use stela_contracts::refuse;
+pub use stela_drivers::net::Scanned;
+pub use stela_drivers::net::wifi::Band;
 
 pub const VENDOR: u16 = 0x14e4;
 pub const DEVICE: u16 = 0x4433;
@@ -110,12 +113,29 @@ pub enum Request {
 pub struct Bss {
     pub bssid: [u8; 6],
     pub ssid: Vec<u8>,
-    pub channel: u8,
+    pub band: Band,
+    pub channel: u16,
     pub rssi: i16,
     pub capability: u16,
     pub beacon_period: u16,
     /// The information elements after the fixed beacon fields.
     pub ies: Vec<u8>,
+}
+
+impl From<&Scanned> for Bss {
+    /// A BSS the host station's scan heard, as the chip reports it.
+    fn from(heard: &Scanned) -> Self {
+        Self {
+            bssid: heard.bssid.0,
+            ssid: heard.ssid.clone(),
+            band: heard.band,
+            channel: heard.channel,
+            rssi: i16::from(heard.signal_dbm),
+            capability: heard.capabilities,
+            beacon_period: heard.beacon_interval,
+            ies: heard.elements.clone(),
+        }
+    }
 }
 
 /// The BCM4387 function.
@@ -133,6 +153,8 @@ pub struct Bcm4387 {
     mac: [u8; 6],
     /// The host station's address, once the boot's network gave it.
     host_mac: Option<[u8; 6]>,
+    /// What the guest asked of the host station and waits for.
+    guest: host::Guest,
     trace: VecDeque<String>,
     traced: u32,
 }
@@ -157,6 +179,7 @@ impl Bcm4387 {
             dongle: None,
             mac,
             host_mac: None,
+            guest: host::Guest::default(),
             trace: VecDeque::new(),
             traced: 0,
         }
@@ -221,10 +244,10 @@ impl Bcm4387 {
         }
     }
 
-    /// The host's radio joined (`Some(bssid)`) or failed to (`None`).
-    pub fn joined(&mut self, bssid: Option<[u8; 6]>) {
+    /// The host's radio joined `bss` (`Some`) or failed to (`None`).
+    pub fn joined(&mut self, bss: Option<&Bss>) {
         if let Some(dongle) = &mut self.dongle {
-            dongle.joined(bssid);
+            dongle.joined(bss);
         }
     }
 
@@ -261,48 +284,20 @@ impl Bcm4387 {
         Some(frame)
     }
 
-    /// Answer what the guest asked of the radio from the host station
-    /// ([`bridge`]): `host` is its address, `network` the name of the
-    /// network it is joined to and `up` its link.
-    pub fn serve_host(&mut self, host: [u8; 6], network: Option<&[u8]>, up: bool) {
+    /// Answer what the guest asked of the radio from the host station as
+    /// `view` shows it ([`host`]), and say what the station is to do for
+    /// it. Before the firmware starts, the chip takes the station's address
+    /// as its own.
+    pub fn serve(&mut self, view: &host::HostView<'_>) -> Vec<host::HostCommand> {
         if self.dongle.is_none() {
-            // Before the firmware starts: the chip reports the station's
-            // address as its own.
-            self.mac = host;
-            return;
+            self.mac = view.station;
+            return Vec::new();
         }
-        self.host_mac = Some(host);
-        let network = network.filter(|_| up);
-        while let Some(request) = self.take_request() {
-            match request {
-                Request::Scan { sync_id } => {
-                    if let Some(ssid) = network {
-                        self.scan_result(sync_id, &bridge::host_bss(ssid));
-                    }
-                    self.scan_done(sync_id);
-                }
-                Request::Join { ssid, .. } => match network {
-                    Some(name) if name == ssid.as_slice() => {
-                        self.joined(Some(bridge::host_bss(name).bssid))
-                    }
-                    _ => {
-                        self.note(format!(
-                            "WLAN join refused: the host station is {}\n",
-                            if network.is_some() {
-                                "on another network"
-                            } else {
-                                "not joined"
-                            }
-                        ));
-                        self.joined(None)
-                    }
-                },
-                Request::Disconnect => self.note(String::from("WLAN guest left the network\n")),
-            }
-        }
-        if network.is_none() && self.linked() {
-            self.disconnected(0);
-        }
+        self.host_mac = Some(view.station);
+        let mut guest = core::mem::take(&mut self.guest);
+        let commands = guest.serve(self, view);
+        self.guest = guest;
+        commands
     }
 
     /// Whether the guest's interface is up and joined.

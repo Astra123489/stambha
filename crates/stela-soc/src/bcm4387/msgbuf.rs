@@ -15,7 +15,7 @@
 //! addresses are zero. The shared version is 7, the highest Linux takes.
 //! [Inference: Apple's "FW supports IPC protocol V%d, Host supports V%d"
 //! check accepts it; the first hardware boot's log settles it.]
-use super::{Bss, RamView, Request};
+use super::{Band, Bss, RamView, Request};
 use crate::apcie::function::HostMemory;
 use alloc::{collections::BTreeMap, collections::VecDeque, format, string::String, vec, vec::Vec};
 use stela_contracts::Refusal;
@@ -165,6 +165,8 @@ pub struct Dongle {
     pmk: Option<Vec<u8>>,
     ssid: Vec<u8>,
     bssid: [u8; 6],
+    /// The BSS joined, as the host station's scan heard it.
+    joined_bss: Option<Bss>,
     up: bool,
     /// Logged unknown names and message types.
     unknown: Vec<String>,
@@ -205,6 +207,7 @@ impl Dongle {
             pmk: None,
             ssid: Vec::new(),
             bssid: [0; 6],
+            joined_bss: None,
             up: false,
             unknown: Vec::new(),
             requests: VecDeque::new(),
@@ -219,6 +222,11 @@ impl Dongle {
     /// The station address the guest gave the interface (`cur_etheraddr`).
     pub fn mac(&self) -> [u8; 6] {
         self.mac
+    }
+
+    /// The network the guest joined, while it is joined.
+    pub fn joined_network(&self) -> Option<(&[u8], [u8; 6])> {
+        self.linked.then_some((&self.ssid[..], self.bssid))
     }
 
     /// The structures the firmware leaves in RAM at its start, as (address,
@@ -569,15 +577,16 @@ impl Dongle {
                 (0, answer)
             }
             ioctl::GET_BSS_INFO if self.linked => {
-                let bss = Bss {
+                let bss = self.joined_bss.clone().unwrap_or_else(|| Bss {
                     bssid: self.bssid,
                     ssid: self.ssid.clone(),
+                    band: Band::Ghz2,
                     channel: 1,
                     rssi: -50,
                     capability: 0x0411,
                     beacon_period: 100,
                     ies: Vec::new(),
-                };
+                });
                 let mut answer = 0u32.to_le_bytes().to_vec();
                 answer.extend_from_slice(&bss_info(&bss));
                 let length = answer.len() as u32;
@@ -727,10 +736,12 @@ impl Dongle {
         self.log.push(format!("WLAN scan {sync_id} complete\n"));
     }
 
-    pub fn joined(&mut self, bssid: Option<[u8; 6]>) {
-        match bssid {
-            Some(bssid) => {
+    pub fn joined(&mut self, bss: Option<&Bss>) {
+        match bss {
+            Some(bss) => {
+                let bssid = bss.bssid;
                 self.bssid = bssid;
+                self.joined_bss = Some(bss.clone());
                 self.linked = true;
                 self.event(event::AUTH, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
                 self.event(event::ASSOC, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
@@ -874,10 +885,29 @@ fn header(kind: u8, request: u32) -> Vec<u8> {
     message
 }
 
+/// The most IE bytes one BSS of a scan result carries, so that its event
+/// fits an event buffer (Linux posts 2 KiB ones): longer lists end at the
+/// last whole element that fits.
+pub const SCAN_IES_MAX: usize = 1536;
+
+/// `ies` cut at the last whole element within `max` bytes.
+pub fn trim_ies(ies: &[u8], max: usize) -> &[u8] {
+    let mut end = 0;
+    while let Some(&length) = ies.get(end + 1) {
+        let next = end + 2 + usize::from(length);
+        if next > ies.len() || next > max {
+            break;
+        }
+        end = next;
+    }
+    &ies[..end]
+}
+
 /// `wl_bss_info` version 109 with its IEs.
 pub fn bss_info(bss: &Bss) -> Vec<u8> {
+    let ies = trim_ies(&bss.ies, SCAN_IES_MAX);
     let mut info = vec![0u8; BSS_INFO_BYTES];
-    put32(&mut info, 0, (BSS_INFO_BYTES + bss.ies.len()) as u32);
+    put32(&mut info, 0, (BSS_INFO_BYTES + ies.len()) as u32);
     put32(&mut info, 4, BSS_INFO_VERSION);
     info[8..14].copy_from_slice(&bss.bssid);
     put16(&mut info, 14, bss.beacon_period);
@@ -885,21 +915,28 @@ pub fn bss_info(bss: &Bss) -> Vec<u8> {
     let ssid = &bss.ssid[..bss.ssid.len().min(32)];
     info[18] = ssid.len() as u8;
     info[19..19 + ssid.len()].copy_from_slice(ssid);
-    put16(&mut info, 72, chanspec(bss.channel));
+    put16(&mut info, 72, chanspec(bss.band, bss.channel));
     put16(&mut info, 78, bss.rssi as u16);
-    info[88] = bss.channel;
+    info[88] = bss.channel.min(255) as u8;
     put16(&mut info, 116, BSS_INFO_BYTES as u16);
-    put32(&mut info, 120, bss.ies.len() as u32);
+    put32(&mut info, 120, ies.len() as u32);
     put16(&mut info, 124, (bss.rssi + 95).max(0) as u16);
-    info.extend_from_slice(&bss.ies);
+    info.extend_from_slice(ies);
     info
 }
 
-/// A 20 MHz chanspec in the 802.11ac encoding (brcmu `d11ac` chanspecs):
-/// channels up to 14 in 2.4 GHz, the rest in 5 GHz.
-pub fn chanspec(channel: u8) -> u16 {
-    let band = if channel <= 14 { 0x0000 } else { 0xc000 };
-    u16::from(channel) | 0x1000 | band
+/// A 20 MHz chanspec in the 802.11ac encoding (brcmu `d11ac` chanspecs,
+/// bandwidth 0x1000): band 0x0000 for 2.4 GHz and 0xc000 for 5 GHz, and
+/// 0x4000 for 6 GHz, the slot Broadcom's newer `bcmwifi_channels.h` gives
+/// `WL_CHANSPEC_BAND_6G`. [Inference: the 4387 firmware's own encoding;
+/// a 6 GHz network listed with a wrong band shows in the guest's scan.]
+pub fn chanspec(band: Band, channel: u16) -> u16 {
+    let band = match band {
+        Band::Ghz2 => 0x0000,
+        Band::Ghz5 => 0xc000,
+        Band::Ghz6 => 0x4000,
+    };
+    (channel & 0xff) | 0x1000 | band
 }
 
 fn put16(buffer: &mut [u8], at: usize, value: u16) {

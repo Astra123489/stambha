@@ -113,12 +113,21 @@ impl AppleDevices {
             .downcast_mut::<Bcm4387>()
     }
 
-    /// Answer the BCM4387's scans and joins from the host station
-    /// (`Bcm4387::serve_host`); nothing without the native Wi-Fi function.
-    pub fn wlan_serve(&mut self, host: [u8; 6], network: Option<&[u8]>, up: bool) {
-        if let Some(chip) = self.wlan_mut(0) {
-            chip.serve_host(host, network, up);
-        }
+    /// Whether the board presents the BCM4387.
+    pub fn wlan_present(&mut self) -> bool {
+        self.wlan_mut(0).is_some()
+    }
+
+    /// Answer the BCM4387's scans and joins from the host station as `view`
+    /// shows it (`Bcm4387::serve`), and what the station is to do for the
+    /// guest; nothing without the native Wi-Fi function.
+    pub fn wlan_serve(
+        &mut self,
+        view: &crate::bcm4387::host::HostView<'_>,
+    ) -> Vec<crate::bcm4387::host::HostCommand> {
+        self.wlan_mut(0)
+            .map(|chip| chip.serve(view))
+            .unwrap_or_default()
     }
 
     /// The root complex's boot-log lines since the last call.
