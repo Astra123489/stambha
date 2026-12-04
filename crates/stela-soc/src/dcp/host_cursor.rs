@@ -117,16 +117,24 @@ const LOCKS: usize = 6;
 const UNLOCKS: usize = 7;
 const WARPS: usize = 8;
 const SHAPES: usize = 9;
-const COUNTS: usize = 10;
+const ALONE: usize = 10;
+const GIVEN_UNLOCKED: usize = 11;
+const COUNTS: usize = 12;
 
 /// What the host cursor did since the counts were last taken.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     /// Positions given the guest.
     pub given: u64,
-    /// Presents that showed the pointer where the host put it, with no
-    /// swap of the guest's.
+    /// Of them, those given while the hotspot did not hold: the display
+    /// showed the guest's own placement then, at the guest's pace.
+    pub given_unlocked: u64,
+    /// Presents that moved the pointer to where the host put it, a swap of
+    /// the guest's among them or not.
     pub drawn: u64,
+    /// Of them, those with no swap of the guest's: the host's pointer
+    /// alone moved.
+    pub alone: u64,
     /// Guest placements of its pointer at a new origin.
     pub guest_moves: u64,
     /// How far the guest's pointer stood from the host's at its placements
@@ -246,6 +254,9 @@ impl Shared {
         self.history[given as usize % HISTORY].store(pack(x, y), Ordering::Relaxed);
         self.given.store(given + 1, Ordering::Release);
         self.count(GIVEN, 1);
+        if !self.locked.load(Ordering::Relaxed) {
+            self.count(GIVEN_UNLOCKED, 1);
+        }
     }
 
     /// The positions given since boot.
@@ -275,9 +286,11 @@ impl Shared {
         self.counts[which].fetch_max(value, Ordering::Relaxed);
     }
 
-    /// A present showed the pointer where the host put it.
-    pub fn drawn(&self) {
+    /// A present moved the pointer to where the host put it: `alone` with
+    /// no swap of the guest's.
+    pub fn drawn(&self, alone: bool) {
         self.count(DRAWN, 1);
+        self.count(ALONE, u64::from(alone));
     }
 
     /// The counts since they were last taken, which start again from zero.
@@ -285,7 +298,9 @@ impl Shared {
         let take = |which: usize| self.counts[which].swap(0, Ordering::Relaxed);
         Counts {
             given: take(GIVEN),
+            given_unlocked: take(GIVEN_UNLOCKED),
             drawn: take(DRAWN),
+            alone: take(ALONE),
             guest_moves: take(GUEST_MOVES),
             diverged_total: take(DIVERGED_TOTAL),
             diverged_most: take(DIVERGED_MOST),

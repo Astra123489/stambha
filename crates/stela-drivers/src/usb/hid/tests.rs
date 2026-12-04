@@ -775,7 +775,8 @@ fn relative_and_absolute_pointer_reports_preserve_qemu_native_inputs() {
                     x: POINTER_MAX,
                     y: 0,
                 },
-                Input::Buttons(1),
+                // Buttons 1 and 5: the guest's absolute pointer has five.
+                Input::Buttons(0x11),
                 Input::Wheel(1),
                 Input::HWheel(-2),
             ]

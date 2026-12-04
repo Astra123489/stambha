@@ -344,10 +344,11 @@ impl Translator {
                 buttons |= 1 << n;
             }
         }
-        // The legacy absolute-pointer frontend has three buttons. Complete
-        // extra-button values remain in poll_hid's descriptor samples.
+        // The guest's absolute pointer has five buttons (left, right,
+        // middle, back, forward), as its mouse has. Complete extra-button
+        // values remain in poll_hid's descriptor samples.
         if !mouse {
-            buttons &= 7;
+            buttons &= 0x1f;
         }
         if buttons != self.buttons {
             self.buttons = buttons;

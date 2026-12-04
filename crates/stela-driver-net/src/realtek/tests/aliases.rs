@@ -149,8 +149,9 @@ fn pci_alias_aspm_selection_uses_capability_before_clock_or_enable() {
             assert_eq!(
                 function.config().writes,
                 if express {
-                    // Clock request off, then Linux's MaxReadReq of 4096.
-                    vec![(0x50, 0xa4fc), (0x48, 0x5810)]
+                    // Clock request off, then Linux's MaxReadReq of 4096
+                    // with Relaxed Ordering and No Snoop off.
+                    vec![(0x50, 0xa4fc), (0x48, 0x5000)]
                 } else {
                     vec![]
                 }

@@ -1739,6 +1739,20 @@ impl Methods {
             MOVED.fetch_add(1, core::sync::atomic::Ordering::Release);
         }
         self.pacing.overtaking += u32::from(ahead != 0);
+        // The pointer moved to where the host put it, by this present
+        // whatever else it shows: the host cursor's own count of the
+        // pointer's moves on screen, which a guest swap's present makes as
+        // well as one of the host's pointer alone.
+        if let Some(tracker) = &self.host_cursor
+            && tracker.locked()
+            && let (Some(Some(before)), Some(after)) = (
+                self.shown.map(|shown| shown[CURSOR_SLOT]),
+                planes[CURSOR_SLOT],
+            )
+            && before.destination != after.destination
+        {
+            tracker.shared().drawn(cursor);
+        }
         self.shown = Some(planes);
         self.shown_guest = Some(guest);
         self.unshown = 0;
@@ -1746,9 +1760,6 @@ impl Methods {
         if cursor {
             // The host's pointer alone: no swap was shown, and the guest's
             // frame rate is paced without it.
-            if let Some(tracker) = &self.host_cursor {
-                tracker.shared().drawn();
-            }
             return;
         }
         let waiting = self.frames.len();
