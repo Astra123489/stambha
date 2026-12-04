@@ -399,6 +399,12 @@ fn a_pmk_an_sae_password_and_a_wsec_info_passphrase_are_keys() {
         -23,
         "a key is never read back"
     );
+    let log = host.chip.take_trace().concat();
+    assert!(
+        log.contains("WLAN set iovar sae_password (130 bytes)"),
+        "{log}"
+    );
+    assert!(!log.contains("a sae secret"), "the name, never the value");
     host.key(4, 0x40000, None);
     host.join(b"Home");
     let commands = host.serve(&view(1, &[], 0));

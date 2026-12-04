@@ -199,6 +199,8 @@ pub struct Dongle {
     pub(super) unanswered: Option<String>,
     /// Logged unknown names and message types.
     unknown: Vec<String>,
+    /// The set iovars' names logged so far ([`SET_NAMES`] at most).
+    set_names: Vec<String>,
     pub(super) requests: VecDeque<Request>,
     pub(super) transmitted: VecDeque<Vec<u8>>,
     pub(super) linked: bool,
@@ -220,6 +222,9 @@ pub enum JoinFailure {
     /// The station gave no outcome in time.
     Timeout,
 }
+
+/// How many set iovars' names the log names.
+const SET_NAMES: usize = 256;
 
 /// Frames the model holds for the guest or the host before it drops more.
 const FRAME_BACKLOG: usize = 256;
@@ -256,6 +261,7 @@ impl Dongle {
             up: false,
             unanswered: None,
             unknown: Vec::new(),
+            set_names: Vec::new(),
             requests: VecDeque::new(),
             transmitted: VecDeque::new(),
             linked: false,
@@ -746,6 +752,13 @@ impl Dongle {
     }
 
     fn set_var(&mut self, name: &str, value: &[u8]) {
+        // Each name once, never its value: the first hardware boot's log
+        // shows which iovars carry macOS's keys and settings.
+        if self.set_names.len() < SET_NAMES && !self.set_names.iter().any(|seen| seen == name) {
+            self.set_names.push(String::from(name));
+            self.log
+                .push(format!("WLAN set iovar {name} ({} bytes)\n", value.len()));
+        }
         match name {
             "escan" => {
                 // `brcmf_escan_params_le`: version, action, sync ID.

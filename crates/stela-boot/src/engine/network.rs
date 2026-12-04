@@ -1311,8 +1311,8 @@ impl GuestNetwork {
                     match self.link.join_network_now(ssid, secret.clone()) {
                         Some(taken) => {
                             output::arguments(format_args!(
-                                "GUEST NETWORK macOS's Wi-Fi menu asked host adapter {} to join a                                  network: {}
-",
+                                "GUEST NETWORK macOS's Wi-Fi menu asked host adapter {} to join a \
+                                 network: {}\n",
                                 self.link.device.location(),
                                 if taken { "joining" } else { "refused" }
                             ));

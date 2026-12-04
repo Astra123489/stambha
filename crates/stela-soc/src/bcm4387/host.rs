@@ -324,8 +324,7 @@ impl Guest {
                 }
                 Request::Join { ssid, .. } if chip.failed.is_some() => {
                     chip.note(format!(
-                        "WLAN join refused after the fallback: {} bytes of SSID
-",
+                        "WLAN join refused after the fallback: {} bytes of SSID\n",
                         ssid.len()
                     ));
                     chip.join_failed(JoinFailure::Refused);
@@ -444,8 +443,8 @@ impl Guest {
             Some(bss) => {
                 if let Some(since) = self.lost_ms.take() {
                     chip.note(format!(
-                        "WLAN host station back on the network after {} ms: the guest stays                          joined
-",
+                        "WLAN host station back on the network after {} ms: the guest stays \
+                         joined\n",
                         view.now_ms.saturating_sub(since)
                     ));
                 }
