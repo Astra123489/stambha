@@ -1151,7 +1151,8 @@ impl Methods {
 
     /// Whether the pointer on screen stands elsewhere than the host cursor
     /// would show it now, with no swap: the host's pointer moved, or the
-    /// hotspot was lost and the guest's own placement is shown again.
+    /// hotspot was first learned and the host's position replaces the
+    /// guest's own placement.
     fn cursor_wanted(&self) -> bool {
         let (Some(_), Some(shown), Some(guest)) = (&self.host_cursor, self.shown, self.shown_guest)
         else {
