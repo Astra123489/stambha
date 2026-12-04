@@ -726,9 +726,12 @@ impl Dongle {
                 "wl0: Dec  4 2026 00:00:00 version 23.10.1000.0 (Stambha modeled BCM4387) FWID 01-00000000\n",
             ),
             // Few features: AWDL, NAN, proximity and the rest stay off.
-            "cap" => {
-                text("sta wme 802.11d 802.11h dualband ampdu ampdu_tx ampdu_rx amsdurx mfp sae")
-            }
+            // SAE with hash-to-element, which the host station's own SAE
+            // runs whenever the AP's RSNXE offers it, so a WPA3 network
+            // that requires it (every 6 GHz one) is one macOS may join.
+            "cap" => text(
+                "sta wme 802.11d 802.11h dualband ampdu ampdu_tx ampdu_rx amsdurx mfp sae sae_h2e",
+            ),
             "cur_etheraddr" => self.mac.to_vec(),
             "clmver" => text("API: 20.0 Data: Stambha.Model Compiler: 1.0 ClmImport: 1.0"),
             "txcapver" => text("Stambha model"),

@@ -2,7 +2,7 @@
 //! driver exchanges (escan, joins) against a [`HostView`] the test plays.
 use super::*;
 use crate::bcm4387::host::{
-    Credential, HOST_SCAN_MS, HostCommand, HostView, JOIN_WAIT_MS, SCAN_WAIT_MS,
+    Credential, HOST_SCAN_MS, HostCommand, HostView, JOIN_WAIT_MS, RECONNECT_GRACE_MS, SCAN_WAIT_MS,
 };
 use stela_drivers::net::Join;
 use stela_drivers::net::Mac;
@@ -473,8 +473,21 @@ fn a_joined_guest_follows_the_stations_link_roams_and_losses() {
     let events = host.events();
     assert_eq!(kinds(&events), [(19, 0, 0), (16, 0, 0)]);
     assert_eq!(events[0].address, other.bssid.0);
-    // The station's link goes.
+    // The station's link goes for a moment and comes back on the first
+    // BSS: the guest stays joined, and the move back is a roam.
     let _ = host.serve(&view(3, &networks, 2));
+    let _ = host.serve(&view(3 + RECONNECT_GRACE_MS - 1, &networks, 2));
+    assert!(host.events().is_empty(), "within the grace");
+    let mut back = view(3 + RECONNECT_GRACE_MS - 1, &networks, 2);
+    back.carrier = true;
+    back.association = Some(&home);
+    let _ = host.serve(&back);
+    assert_eq!(kinds(&host.events()), [(19, 0, 0), (16, 0, 0)]);
+    assert!(host.chip.linked());
+    // Gone for longer: the guest's link goes too.
+    let _ = host.serve(&view(100_000, &networks, 2));
+    assert!(host.events().is_empty());
+    let _ = host.serve(&view(100_000 + RECONNECT_GRACE_MS, &networks, 2));
     assert_eq!(kinds(&host.events()), [(6, 0, 0), (16, 0, 0)]);
     assert!(!host.chip.linked());
     // Joined again, then the guest leaves: the station is not asked.

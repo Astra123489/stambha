@@ -257,6 +257,13 @@ fn an_iovar_is_answered_through_the_control_rings() {
     let (status, answer) = host.ioctl(262, b"ver\0", 128);
     assert_eq!(status, 0);
     assert!(String::from_utf8_lossy(&answer).starts_with("wl0:"));
+    let (status, answer) = host.ioctl(262, b"cap\0", 256);
+    assert_eq!(status, 0);
+    let cap = String::from_utf8_lossy(&answer).into_owned();
+    assert!(
+        cap.contains(" sae sae_h2e") && !cap.contains("awdl"),
+        "{cap}"
+    );
     let (status, _) = host.ioctl(262, b"awdl_if\0", 16);
     assert_eq!(status, -23, "unknown iovars are unsupported");
     let (status, _) = host.ioctl(263, b"mpc\0\x00\x00\x00\x00", 0);

@@ -21,8 +21,10 @@
 //! supplicant runs the handshake, and its outcome comes back as the
 //! firmware's events: joined, a wrong key, a network not found, a refusal,
 //! or no outcome within [`JOIN_WAIT_MS`]. Once joined, the station's link
-//! loss is the guest's, a move to another BSS of the network is a roam,
-//! and the BSS's signal follows the station's scans.
+//! loss is the guest's unless the station is back within
+//! [`RECONNECT_GRACE_MS`] (its keeper rejoins by itself, as a firmware's
+//! roam would), a move to another BSS of the network is a roam, and the
+//! BSS's signal follows the station's scans.
 //!
 //! Fallback: [`Watch`] decides when macOS's Wi-Fi driver cannot use the
 //! chip; the chip then stops owning the guest's network, which goes back
@@ -44,6 +46,11 @@ pub const HOST_SCAN_MS: u64 = 10_000;
 /// SAE exchange, the association and the 4-way handshake each within the
 /// keeper's own bounds, with room.
 pub const JOIN_WAIT_MS: u64 = 60_000;
+/// How long the guest stays joined while the station has lost the network,
+/// as a firmware's own roam rides out a beacon loss: the station's keeper
+/// joins again by itself (a 100 ms pause, its scan, its join and handshake),
+/// and a station back on the network within this is no link loss to macOS.
+pub const RECONNECT_GRACE_MS: u64 = 15_000;
 
 /// The host station as one service turn sees it.
 pub struct HostView<'a> {
@@ -286,6 +293,8 @@ pub struct Guest {
     /// When the chip last asked the station for a scan.
     host_scan_ms: Option<u64>,
     join: Option<PendingJoin>,
+    /// Since when the station has been off the network the guest joined.
+    lost_ms: Option<u64>,
 }
 
 impl Guest {
@@ -367,7 +376,9 @@ impl Guest {
         }
         self.follow_join(chip, view);
         if self.join.is_none() {
-            follow_link(chip, view);
+            self.follow_link(chip, view);
+        } else {
+            self.lost_ms = None;
         }
         commands
     }
@@ -403,25 +414,48 @@ impl Guest {
     }
 }
 
-/// While the guest is joined: the station's link loss, or its move to
-/// another network, is the guest's; its move to another BSS of the network
-/// a roam; and the BSS's signal follows the station's scans.
-fn follow_link(chip: &mut Bcm4387, view: &HostView<'_>) {
-    let Some((ssid, bssid)) = chip
-        .dongle
-        .as_ref()
-        .and_then(|dongle| dongle.joined_network())
-        .map(|(ssid, bssid)| (ssid.to_vec(), bssid))
-    else {
-        return;
-    };
-    match view
-        .association
-        .filter(|bss| view.carrier && bss.ssid == ssid)
-    {
-        None => chip.disconnected(0),
-        Some(bss) if bss.bssid.0 != bssid => chip.roamed(&Bss::from(bss)),
-        Some(bss) => chip.set_signal(i16::from(bss.signal_dbm)),
+impl Guest {
+    /// While the guest is joined: the station's link loss, or its move to
+    /// another network, is the guest's once it has lasted
+    /// [`RECONNECT_GRACE_MS`]; the station's move to another BSS of the
+    /// network, after a loss or not, is a roam; and the BSS's signal follows
+    /// the station's scans.
+    fn follow_link(&mut self, chip: &mut Bcm4387, view: &HostView<'_>) {
+        let Some((ssid, bssid)) = chip
+            .dongle
+            .as_ref()
+            .and_then(|dongle| dongle.joined_network())
+            .map(|(ssid, bssid)| (ssid.to_vec(), bssid))
+        else {
+            self.lost_ms = None;
+            return;
+        };
+        match view
+            .association
+            .filter(|bss| view.carrier && bss.ssid == ssid)
+        {
+            None => {
+                let since = *self.lost_ms.get_or_insert(view.now_ms);
+                if view.now_ms >= since.saturating_add(RECONNECT_GRACE_MS) {
+                    self.lost_ms = None;
+                    chip.disconnected(0);
+                }
+            }
+            Some(bss) => {
+                if let Some(since) = self.lost_ms.take() {
+                    chip.note(format!(
+                        "WLAN host station back on the network after {} ms: the guest stays                          joined
+",
+                        view.now_ms.saturating_sub(since)
+                    ));
+                }
+                if bss.bssid.0 != bssid {
+                    chip.roamed(&Bss::from(bss));
+                } else {
+                    chip.set_signal(i16::from(bss.signal_dbm));
+                }
+            }
+        }
     }
 }
 
