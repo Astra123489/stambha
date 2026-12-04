@@ -24,18 +24,33 @@
 //! placements: the guest shows its pointer at `position - hotspot` for a
 //! position it was given, so each placement's origin plus the hotspot is one
 //! of the positions recently given ([`Shared`] keeps the last [`HISTORY`]).
-//! A hotspot that explains a placement holds. One that explains none drops
-//! the lock, and the guest's own placement is shown, as without the host
-//! cursor, until a hotspot is found again:
+//! Until a hotspot is learned the guest's own placement is shown, as without
+//! the host cursor. From then on the pointer is shown at the host's position
+//! only, never at the guest's: a placement the hotspot does not explain
+//! (counted as a miss) changes nothing until another hotspot is certain:
 //!
 //! - the host's pointer still for [`STILL_TICKS`]: the guest has caught up,
 //!   so the hotspot is the newest position less the origin when that lies
 //!   inside the surface (a new shape); outside it, the guest moved its
 //!   pointer itself (a warp) and the host takes the guest's position as its
 //!   own;
-//! - while it moves: the candidates two placements at different origins
-//!   share, once one alone is left (motion along a straight line leaves
-//!   several, which later placements narrow).
+//! - while it moves: the one hotspot, give or take the guest's rounding,
+//!   that the last [`CONFIRM`] placements it did not explain, at origins of
+//!   their own, all share (motion along a straight line leaves several,
+//!   which later placements narrow).
+//!
+//! Near the screen's edges WindowServer keeps its pointer layer whole on the
+//! screen: the layer stays against the edge and the image is drawn further
+//! across its surface (a 128 by 128 surface on a 1920 by 1080 monitor stays
+//! at y 952 while the pointer is lower, over the Dock). Such a placement's
+//! origin is not the position less the hotspot, so it teaches nothing of
+//! the hotspot. The position it was for is taken as the one, among those it
+//! fits, that the guest's last lag points at, and the layer is shown moved
+//! by as far as the host's position is from that one ([`Tracker::place`]).
+//! Read as hotspots, such placements gave Pajerito79's 0.6.5 test 3 (5, 72)
+//! to (5, 88) over the Dock, each lost at the next move, and the display
+//! went back and forth between the host's pointer and the guest's lagging
+//! own, 38 times in ten seconds (`locks=38 unlocks=38`).
 //!
 //! With `--trackpad`, the touchpad's frames go to the guest's trackpad,
 //! which moves its pointer by one finger's travel itself, with macOS's
@@ -71,6 +86,13 @@ const MATCHED: usize = 256;
 pub const STILL_TICKS: u64 = crate::counter::FREQUENCY_HZ / 5;
 /// The largest pointer surface taken for a pointer, each way.
 const LARGEST: u32 = 256;
+/// The placements away from the edges the hotspot did not explain, each at
+/// an origin of its own, that one new hotspot has to explain before it is
+/// taken while the pointer moves.
+const CONFIRM: usize = 3;
+/// The guest's newest placements at an edge kept with the position each was
+/// for.
+const ANCHORS: usize = 8;
 /// How far, in pixels each way, a placement may stand from a position and
 /// still be its: the guest scales the tablet to points and its points to
 /// pixels, each of which may round.
@@ -98,7 +120,7 @@ pub struct Shared {
     history: [AtomicU64; HISTORY],
     given: AtomicU64,
     counts: [AtomicU64; COUNTS],
-    /// Whether the hotspot holds, and the hotspot (`x << 32 | y`), as the
+    /// Whether a hotspot is known, and the hotspot (`x << 32 | y`), as the
     /// display last set them.
     locked: AtomicBool,
     hotspot: AtomicU64,
@@ -114,20 +136,21 @@ const DIVERGED_TOTAL: usize = 3;
 const DIVERGED_MOST: usize = 4;
 const DIVERGED_SAMPLES: usize = 5;
 const LOCKS: usize = 6;
-const UNLOCKS: usize = 7;
+const MISSES: usize = 7;
 const WARPS: usize = 8;
 const SHAPES: usize = 9;
 const ALONE: usize = 10;
 const GIVEN_UNLOCKED: usize = 11;
-const COUNTS: usize = 12;
+const EDGES: usize = 12;
+const COUNTS: usize = 13;
 
 /// What the host cursor did since the counts were last taken.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     /// Positions given the guest.
     pub given: u64,
-    /// Of them, those given while the hotspot did not hold: the display
-    /// showed the guest's own placement then, at the guest's pace.
+    /// Of them, those given before a hotspot was known: the display showed
+    /// the guest's own placement then, at the guest's pace.
     pub given_unlocked: u64,
     /// Presents that moved the pointer to where the host put it, a swap of
     /// the guest's among them or not.
@@ -137,18 +160,24 @@ pub struct Counts {
     pub alone: u64,
     /// Guest placements of its pointer at a new origin.
     pub guest_moves: u64,
-    /// How far the guest's pointer stood from the host's at its placements
-    /// while locked, in pixels: in total, at most, and the placements.
+    /// How far the position the guest's pointer showed stood from the
+    /// host's newest at the placements the hotspot explained, in pixels: in
+    /// total, at most, and the placements.
     pub diverged_total: u64,
     pub diverged_most: u64,
     pub diverged_samples: u64,
+    /// Hotspots taken: the first, and each that replaced another.
     pub locks: u64,
-    pub unlocks: u64,
+    /// Placements away from the edges the hotspot did not explain; the
+    /// pointer stayed at the host's position with it.
+    pub misses: u64,
+    /// Placements the guest held whole on the screen against an edge.
+    pub edges: u64,
     /// Moves the guest made itself that the host took as its position.
     pub warps: u64,
     /// New hotspots found while the host's pointer was still.
     pub shapes: u64,
-    /// Whether the hotspot holds now, and the hotspot.
+    /// Whether a hotspot is known now, and the hotspot.
     pub locked: bool,
     pub hotspot: (i32, i32),
 }
@@ -306,7 +335,8 @@ impl Shared {
             diverged_most: take(DIVERGED_MOST),
             diverged_samples: take(DIVERGED_SAMPLES),
             locks: take(LOCKS),
-            unlocks: take(UNLOCKS),
+            misses: take(MISSES),
+            edges: take(EDGES),
             warps: take(WARPS),
             shapes: take(SHAPES),
             locked: self.locked.load(Ordering::Relaxed),
@@ -592,8 +622,8 @@ impl Pointer {
 }
 
 /// Where a pointer layer's whole surface stands, and its size: its
-/// destination less its source's offset, as the guest clips a pointer at
-/// the screen's edges by its source.
+/// destination less its source's offset, as a guest that clips a pointer at
+/// the screen's edges by its source would leave it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Shape {
     origin: (i32, i32),
@@ -642,6 +672,33 @@ impl Shape {
     fn holds(&self, hotspot: (i32, i32)) -> bool {
         (0..self.size.0).contains(&hotspot.0) && (0..self.size.1).contains(&hotspot.1)
     }
+
+    /// Whether the whole surface stands against the screen's left or right
+    /// edge, and against its top or bottom: where WindowServer holds its
+    /// pointer layer whole on the screen and draws the image further across
+    /// the surface instead, so the origin there is not the position less
+    /// the hotspot.
+    fn edges(&self, screen: (u32, u32)) -> (bool, bool) {
+        let edge = |at: i32, size: i32, screen: u32| at == 0 || at + size == screen as i32;
+        (
+            edge(self.origin.0, self.size.0, screen.0),
+            edge(self.origin.1, self.size.1, screen.1),
+        )
+    }
+
+    /// Whether this placement is the guest's pointer at position `at` with
+    /// `hotspot`: on each axis its origin is the position less the hotspot,
+    /// or, against an edge, that held whole on the screen.
+    fn shows(&self, at: (i32, i32), hotspot: (i32, i32), screen: (u32, u32)) -> bool {
+        let axis = |origin: i32, at: i32, hotspot: i32, size: i32, screen: u32| {
+            let free = at - hotspot;
+            let last = (screen as i32 - size).max(0);
+            (origin - free).abs() <= NEAR
+                || ((origin == 0 || origin == last) && (origin - free.clamp(0, last)).abs() <= NEAR)
+        };
+        axis(self.origin.0, at.0, hotspot.0, self.size.0, screen.0)
+            && axis(self.origin.1, at.1, hotspot.1, self.size.1, screen.1)
+    }
 }
 
 fn near(a: (i32, i32), b: (i32, i32)) -> bool {
@@ -653,20 +710,33 @@ fn distance(a: (i32, i32), b: (i32, i32)) -> u64 {
     (dx * dx + dy * dy).unsigned_abs().isqrt()
 }
 
+/// A placement away from the edges that the hotspot shown did not explain:
+/// its origin, its surface's size and every hotspot a position given could
+/// have placed it with.
+#[derive(Debug)]
+struct Evidence {
+    origin: (i32, i32),
+    size: (i32, i32),
+    candidates: Vec<(i32, i32)>,
+}
+
 /// The display's side: the hotspot learned from the guest's placements
 /// ([`Self::observe`]) and the pointer layer shown at the host's position
 /// ([`Self::place`]).
 pub struct Tracker {
     shared: &'static Shared,
+    /// The hotspot, once learned: the pointer is shown at the host's
+    /// position from then on, with this one until a new one is certain.
     hotspot: Option<(i32, i32)>,
-    locked: bool,
-    /// The origin a hotspot was found at, which a placement elsewhere
-    /// confirms.
-    found_at: Option<(i32, i32)>,
-    /// The candidates left from the placements no hotspot explained while
-    /// the host's pointer moved, and the last one's origin.
-    candidates: Vec<(i32, i32)>,
-    candidates_at: Option<(i32, i32)>,
+    /// The newest placements the hotspot did not explain since it last
+    /// explained one, oldest first, [`CONFIRM`] at most.
+    evidence: Vec<Evidence>,
+    /// How many positions back the one the guest last showed away from the
+    /// edges was: a placement at an edge is taken to lag as far.
+    lag: usize,
+    /// The guest's newest placements at an edge, each origin with the
+    /// position it was for, oldest first, [`ANCHORS`] at most.
+    anchors: Vec<((i32, i32), (i32, i32))>,
     /// The guest's last placement's origin.
     origin: Option<(i32, i32)>,
     /// The positions given at the last look, and the counter when that
@@ -680,10 +750,9 @@ impl Tracker {
         Self {
             shared,
             hotspot: None,
-            locked: false,
-            found_at: None,
-            candidates: Vec::new(),
-            candidates_at: None,
+            evidence: Vec::new(),
+            lag: 0,
+            anchors: Vec::new(),
             origin: None,
             given: shared.given(),
             still_since: 0,
@@ -694,9 +763,10 @@ impl Tracker {
         self.shared
     }
 
-    /// Whether the pointer is shown at the host's position.
+    /// Whether the pointer is shown at the host's position: once a hotspot
+    /// is learned, for the rest of the boot.
     pub fn locked(&self) -> bool {
-        self.locked
+        self.hotspot.is_some()
     }
 
     /// The display looked at counter `now`.
@@ -712,38 +782,34 @@ impl Tracker {
         self.shared.given() == self.given && now.saturating_sub(self.still_since) >= STILL_TICKS
     }
 
-    fn lock(&mut self, hotspot: (i32, i32), at: (i32, i32)) {
-        self.hotspot = Some(hotspot);
-        self.found_at = Some(at);
-        self.candidates.clear();
-        self.candidates_at = None;
-        if !self.locked {
-            self.locked = true;
+    /// Show the pointer with `hotspot` from now on.
+    fn lock(&mut self, hotspot: (i32, i32)) {
+        self.evidence.clear();
+        if self.hotspot.replace(hotspot) != Some(hotspot) {
             self.shared.count(LOCKS, 1);
         }
-        self.publish();
+        self.shared.locked.store(true, Ordering::Relaxed);
+        self.shared
+            .hotspot
+            .store(pack(hotspot.0, hotspot.1), Ordering::Relaxed);
     }
 
-    fn unlock(&mut self) {
-        if self.locked {
-            self.locked = false;
-            self.shared.count(UNLOCKS, 1);
-            self.publish();
-        }
-    }
-
-    fn publish(&self) {
-        self.shared.locked.store(self.locked, Ordering::Relaxed);
-        let (x, y) = self.hotspot.unwrap_or_default();
-        self.shared.hotspot.store(pack(x, y), Ordering::Relaxed);
+    /// The guest showed the position `shown` while the host's newest was
+    /// `newest`.
+    fn diverged(&self, newest: (i32, i32), shown: (i32, i32)) {
+        let diverged = distance(newest, shown);
+        self.shared.count(DIVERGED_TOTAL, diverged);
+        self.shared.most(DIVERGED_MOST, diverged);
+        self.shared.count(DIVERGED_SAMPLES, 1);
     }
 
     /// The guest placed its pointer as `layer` on a `screen`, in a swap it
     /// submitted at counter `now`.
     pub fn observe(&mut self, layer: &Layer, screen: (u32, u32), now: u64) {
         self.tick(now);
+        // A layer that is no pointer (a video in its slot) shows as the
+        // guest placed it ([`Self::place`]) and tells nothing of the hotspot.
         let Some(shape) = Shape::of(layer, screen) else {
-            self.unlock();
             return;
         };
         let origin = shape.origin;
@@ -751,31 +817,34 @@ impl Tracker {
             self.shared.count(GUEST_MOVES, 1);
         }
         let positions = self.shared.recent(MATCHED);
-        let explains = |hotspot: (i32, i32)| {
-            positions
-                .iter()
-                .any(|&(x, y)| near((x - origin.0, y - origin.1), hotspot))
-        };
-        if let Some(hotspot) = self.hotspot
-            && explains(hotspot)
-        {
-            if !self.locked && self.found_at != Some(origin) {
-                self.lock(hotspot, origin);
-            }
-            if self.locked
-                && let Some(&newest) = positions.first()
-            {
-                let diverged = distance(newest, (origin.0 + hotspot.0, origin.1 + hotspot.1));
-                self.shared.count(DIVERGED_TOTAL, diverged);
-                self.shared.most(DIVERGED_MOST, diverged);
-                self.shared.count(DIVERGED_SAMPLES, 1);
-            }
-            return;
-        }
-        self.unlock();
         let Some(&newest) = positions.first() else {
             return;
         };
+        let (left_right, top_bottom) = shape.edges(screen);
+        if left_right || top_bottom {
+            self.shared.count(EDGES, 1);
+            self.anchor(&shape, &positions, screen);
+            return;
+        }
+        if let Some(hotspot) = self.hotspot {
+            // The position shown: the one the hotspot puts nearest, the
+            // newest of equals.
+            let shown = positions
+                .iter()
+                .enumerate()
+                .map(|(back, &(x, y))| (back, (x, y), (x - origin.0, y - origin.1)))
+                .filter(|&(.., candidate)| near(candidate, hotspot))
+                .min_by_key(|&(back, _, candidate)| (distance(candidate, hotspot), back));
+            if let Some((back, shown, _)) = shown {
+                self.lag = back;
+                self.evidence.clear();
+                self.diverged(newest, shown);
+                return;
+            }
+            // Kept: the pointer stays where the host's is, with this
+            // hotspot, until another is certain.
+            self.shared.count(MISSES, 1);
+        }
         if self.still(now) {
             let hotspot = (newest.0 - origin.0, newest.1 - origin.1);
             if shape.holds(hotspot) {
@@ -783,7 +852,7 @@ impl Tracker {
                 if self.hotspot.is_some() {
                     self.shared.count(SHAPES, 1);
                 }
-                self.lock(hotspot, origin);
+                self.lock(hotspot);
             } else if let Some(hotspot) = self.hotspot {
                 // The guest moved its pointer itself: the host follows.
                 let placed = self
@@ -792,62 +861,133 @@ impl Tracker {
                 self.given = self.shared.given();
                 self.still_since = now;
                 self.shared.count(WARPS, 1);
-                self.lock((placed.0 - origin.0, placed.1 - origin.1), origin);
+                self.lock((placed.0 - origin.0, placed.1 - origin.1));
             }
             return;
         }
+        self.challenge(&shape, &positions);
+    }
+
+    /// A placement at an edge: the position it was for, among those it
+    /// fits with the hotspot the one whose lag is nearest the guest's last,
+    /// is kept for showing it ([`Self::place`]).
+    fn anchor(&mut self, shape: &Shape, positions: &[(i32, i32)], screen: (u32, u32)) {
+        let lag = self.lag;
+        let fitting = self.hotspot.and_then(|hotspot| {
+            positions
+                .iter()
+                .enumerate()
+                .filter(|&(_, &at)| shape.shows(at, hotspot, screen))
+                .min_by_key(|&(back, _)| back.abs_diff(lag))
+                .map(|(_, &at)| at)
+        });
+        if let Some(shown) = fitting {
+            self.diverged(positions[0], shown);
+        }
+        let shown = fitting.unwrap_or(positions[lag.min(positions.len() - 1)]);
+        self.anchors.retain(|&(at, _)| at != shape.origin);
+        if self.anchors.len() == ANCHORS {
+            self.anchors.remove(0);
+        }
+        self.anchors.push((shape.origin, shown));
+    }
+
+    /// A moving placement away from the edges that the hotspot did not
+    /// explain: a hotspot that the last [`CONFIRM`] such placements, at
+    /// origins of their own, all share (exactly, or within a pixel or two
+    /// for the guest's rounding) is taken once it is the only one.
+    fn challenge(&mut self, shape: &Shape, positions: &[(i32, i32)]) {
+        let origin = shape.origin;
         let mut candidates: Vec<(i32, i32)> = Vec::new();
-        for &(x, y) in &positions {
+        for &(x, y) in positions {
             let candidate = (x - origin.0, y - origin.1);
             if shape.holds(candidate) && !candidates.contains(&candidate) {
                 candidates.push(candidate);
             }
         }
-        if self.candidates_at.is_some_and(|at| at != origin) {
-            let kept = &self.candidates;
-            let exact: Vec<(i32, i32)> = candidates
+        if self
+            .evidence
+            .last()
+            .is_some_and(|last| last.size != shape.size)
+        {
+            self.evidence.clear();
+        }
+        if self
+            .evidence
+            .last()
+            .is_some_and(|last| last.origin == origin)
+        {
+            self.evidence.pop();
+        }
+        if self.evidence.len() == CONFIRM {
+            self.evidence.remove(0);
+        }
+        self.evidence.push(Evidence {
+            origin,
+            size: shape.size,
+            candidates,
+        });
+        if self.evidence.len() < CONFIRM {
+            return;
+        }
+        let (newest, older) = self.evidence.split_last().expect("one was pushed");
+        let kept = |close: fn((i32, i32), (i32, i32)) -> bool| -> Vec<(i32, i32)> {
+            newest
+                .candidates
                 .iter()
                 .copied()
-                .filter(|candidate| kept.contains(candidate))
-                .collect();
-            if let [hotspot] = exact.as_slice() {
-                self.lock(*hotspot, origin);
-                return;
-            }
-            if !exact.is_empty() {
-                candidates = exact;
-            } else {
-                // The guest's rounding may move a placement a pixel or two:
-                // candidates that close together are one.
-                let close: Vec<(i32, i32)> = candidates
-                    .iter()
-                    .copied()
-                    .filter(|&candidate| kept.iter().any(|&kept| near(kept, candidate)))
-                    .collect();
-                if let [first, rest @ ..] = close.as_slice() {
-                    if rest.iter().all(|&other| near(other, *first)) {
-                        self.lock(*first, origin);
-                        return;
-                    }
-                    candidates = close;
-                }
-            }
+                .filter(|&candidate| {
+                    older.iter().all(|placement| {
+                        placement
+                            .candidates
+                            .iter()
+                            .any(|&other| close(other, candidate))
+                    })
+                })
+                .collect()
+        };
+        let one = |found: &[(i32, i32)]| match found {
+            [first, rest @ ..] if rest.iter().all(|&other| near(other, *first)) => Some(*first),
+            _ => None,
+        };
+        let exact = kept(|a, b| a == b);
+        let found = if exact.is_empty() {
+            // The guest's rounding may move a placement a pixel or two.
+            one(&kept(near))
+        } else {
+            one(&exact)
+        };
+        if let Some(hotspot) = found {
+            self.lock(hotspot);
         }
-        self.candidates = candidates;
-        self.candidates_at = Some(origin);
     }
 
     /// `layer`, the guest's pointer on a `screen`, shown at the host's
-    /// position instead, while the hotspot holds; `None` otherwise or for a
+    /// position instead once the hotspot is known; `None` before, or for a
     /// layer that is no pointer. Only the part on the screen is shown.
     pub fn place(&self, layer: &Layer, screen: (u32, u32)) -> Option<Layer> {
-        if !self.locked {
-            return None;
-        }
         let hotspot = self.hotspot?;
         let shape = Shape::of(layer, screen)?;
         let (x, y) = self.shared.position();
-        let origin = (x - hotspot.0, y - hotspot.1);
+        let mut origin = (x - hotspot.0, y - hotspot.1);
+        // Against an edge the guest drew its image further across the
+        // surface for the position it showed: the layer moves by as far as
+        // the host's position is from that one.
+        let (left_right, top_bottom) = shape.edges(screen);
+        if (left_right || top_bottom)
+            && let Some(&(_, shown)) = self
+                .anchors
+                .iter()
+                .rev()
+                .find(|&&(at, _)| at == shape.origin)
+        {
+            if left_right {
+                origin.0 = shape.origin.0 + x - shown.0;
+            }
+            if top_bottom {
+                origin.1 = shape.origin.1 + y - shown.1;
+            }
+        }
         let skipped = (
             origin.0.min(0).saturating_neg(),
             origin.1.min(0).saturating_neg(),

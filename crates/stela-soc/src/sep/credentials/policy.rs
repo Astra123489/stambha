@@ -35,6 +35,14 @@
 //! 0, and the call succeeds; `_verifyPolicy` answers satisfied only for state
 //! 2 (+0x5ac).
 //!
+//! DeviceOwnerAuthenticationWithWatch calls
+//! `verifyPolicyDeviceOwnerAuthenticationWithWatch` 0xfffffe000929c7e8: a
+//! lone type 15 requirement (`Util_CreateRequirement(15)`), state 2 only
+//! when `findValidCredential` finds a valid type 9 credential, and the call
+//! succeeds either way. LocalAuthentication asks it before it offers the
+//! password sheet (System Settings' Screen Recording permission did on
+//! Pajerito79's 0.6.5 test 3), and refused, the sheet never took a password.
+//!
 //! **Model.** No biometry and no watch credential exist on this machine
 //! (environment variable 6 is 0, as `InitCredentialEngine` sets it), so
 //! those children stay 1 and only PasscodeValidated satisfies the root. The
@@ -88,38 +96,44 @@ impl<'a> Request<'a> {
             return Err(BAD_PARAMETER);
         }
         let preflight = rest[length + 1] != 0;
-        let mut parameters = &rest[fixed..];
-        let mut count = 0;
-        if !parameters.is_empty() {
-            let word = |bytes: &[u8]| -> Result<u32, i32> {
-                Ok(u32::from_le_bytes(
-                    bytes
-                        .get(..4)
-                        .ok_or(BAD_PARAMETER)?
-                        .try_into()
-                        .expect("4 bytes"),
-                ))
-            };
-            count = word(parameters)?;
-            if count > MAX_PARAMETERS {
-                return Err(BAD_PARAMETER);
-            }
-            parameters = &parameters[4..];
-            for _ in 0..count {
-                if parameters.len() < 8 {
-                    return Err(BAD_PARAMETER);
-                }
-                let length = word(&parameters[4..])? as usize;
-                parameters = parameters.get(8 + length..).ok_or(BAD_PARAMETER)?;
-            }
-        }
         Ok(Self {
             handle,
             policy,
             preflight,
-            parameters: count,
+            parameters: parameters(&rest[fixed..])?,
         })
     }
+}
+
+/// How many parameters `bytes` holds (`deserializeParameters`
+/// 0xfffffe00092d6824): nothing, or a u32 count below 11 and per parameter
+/// a u32 type, a u32 length and its bytes; what follows them is not read.
+pub(super) fn parameters(mut bytes: &[u8]) -> Result<u32, i32> {
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    let word = |bytes: &[u8]| -> Result<u32, i32> {
+        Ok(u32::from_le_bytes(
+            bytes
+                .get(..4)
+                .ok_or(BAD_PARAMETER)?
+                .try_into()
+                .expect("4 bytes"),
+        ))
+    };
+    let count = word(bytes)?;
+    if count > MAX_PARAMETERS {
+        return Err(BAD_PARAMETER);
+    }
+    bytes = &bytes[4..];
+    for _ in 0..count {
+        if bytes.len() < 8 {
+            return Err(BAD_PARAMETER);
+        }
+        let length = word(&bytes[4..])? as usize;
+        bytes = bytes.get(8 + length..).ok_or(BAD_PARAMETER)?;
+    }
+    Ok(count)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,6 +142,8 @@ pub(super) enum Policy {
     DeviceAdmin,
     /// `verifyPolicyBiometrics`'s policies.
     Biometrics,
+    /// `verifyPolicyDeviceOwnerAuthenticationWithWatch`'s.
+    Watch,
 }
 
 impl Policy {
@@ -141,6 +157,7 @@ impl Policy {
             b"HumanPresence"
             | b"UserIdentificationWithBiometrics"
             | b"DeviceOwnerAuthenticationWithBiometrics" => Some(Self::Biometrics),
+            b"DeviceOwnerAuthenticationWithWatch" => Some(Self::Watch),
             _ => None,
         }
     }
@@ -163,6 +180,14 @@ pub(super) fn biometrics(version: u8) -> (bool, Vec<u8>) {
     let mut bytes = Vec::new();
     node(&mut bytes, BIOMETRY, REQUIRED, data);
     bytes.resize(bytes.len() + data as usize, 0);
+    (false, bytes)
+}
+
+/// The watch policy on a machine with no watch credential: never
+/// satisfied, and its requirement is the lone watch leaf, which has no data.
+pub(super) fn watch() -> (bool, Vec<u8>) {
+    let mut bytes = Vec::new();
+    node(&mut bytes, WATCH, REQUIRED, 0);
     (false, bytes)
 }
 

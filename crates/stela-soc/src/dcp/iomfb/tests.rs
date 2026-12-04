@@ -3524,15 +3524,20 @@ fn the_host_cursor_moves_the_pointer_at_each_vblank_without_a_swap() {
     let counts = shared.take();
     assert_eq!((counts.locked, counts.diverged_samples), (true, 1));
 
-    // A layer the guest cannot have placed for any position given drops the
-    // lock: the next vblank shows the guest's own placement again.
+    // A layer the guest cannot have placed for any position given is a
+    // miss and moves nothing: the pointer stays where the host's is, with
+    // the hotspot it has, and the guest's own placement is never shown.
     complete(&mut methods, late, true);
-    let lost = pointer_at(&mut methods, 10, 10, false);
+    let stray = pointer_at(&mut methods, 10, 10, false);
     let now = now + period;
     methods.present(now, |_, _| true).unwrap();
-    assert_eq!(pointer(&methods), (10, 10));
-    complete(&mut methods, lost, true);
-    assert!(!shared.take().locked);
+    assert_eq!(pointer(&methods), (294, 276));
+    complete(&mut methods, stray, true);
+    let counts = shared.take();
+    assert_eq!(
+        (counts.locked, counts.hotspot, counts.misses),
+        (true, (6, 4), 1)
+    );
 }
 
 /// A 60 Hz panel's every vblank shows the host's newest pointer position
