@@ -108,17 +108,31 @@ pub enum Cause {
     /// (Vol 4 Part E 7.7.16): its firmware has failed, and whatever it was
     /// running is lost.
     HardwareError(u8),
-    /// bluetoothd reset the controller [`RESTARTS`] times after its
-    /// start-up: it restarts so when it rejects the bring-up's answers, and
-    /// Setup's first screen waits for it.
+    /// bluetoothd began its bring-up again [`RESTARTS`] times after its
+    /// start-up, each time after a session it left with no HCI Reset: it
+    /// restarts so when it rejects the bring-up's answers, and Setup's
+    /// first screen waits for it. An HCI Reset that powers the controller
+    /// off, which the next session's own reset follows, is none of these.
     Restarted,
     /// The controller answered a step of the guest's LE scan change, its
     /// own command `step`, with this error status.
     ScanRefused { step: u16, status: u8 },
 }
 
-/// HCI Resets after the start-up's first answered one at which the bridge
-/// falls back: one restart passes, the second is the model's.
+/// Restarts of bluetoothd's bring-up after the start-up's first answered
+/// HCI Reset at which the bridge falls back: one restart passes, the second
+/// is the model's.
+///
+/// A restart is an HCI Reset that a session's commands follow, after one
+/// that ended with no reset: bluetoothd exited mid-session (it exits so on
+/// "HCI initialization failed", reason 108) and its next instance begins
+/// with a reset. bluetoothd powering the controller off is an HCI Reset that
+/// ends its session: the guest closes its pipes, and the next command, when
+/// the controller is turned on again, is the next session's reset. Neither
+/// that reset nor the one powering it on is a restart (dev64's Intel AX211
+/// boot of 2026-12-04: a restart at 97.7 s, the power-off at 98.8 s, the
+/// guest's pipes stopped at once, and the power-on at 266.8 s with no
+/// command between, bluetoothd's process restarting once all boot).
 pub const RESTARTS: u64 = 2;
 
 /// [`DEADLINE`] in milliseconds, as the log says it.
@@ -136,8 +150,9 @@ impl fmt::Display for Cause {
             }
             Self::Restarted => write!(
                 f,
-                "bluetoothd reset the controller {RESTARTS} times after its start-up, \
-                 as it does when it rejects the bring-up"
+                "bluetoothd began its bring-up again {RESTARTS} times after its start-up, \
+                 each after a session it left with no reset, as it does when it rejects \
+                 the bring-up"
             ),
             Self::ScanRefused { step, status } => write!(
                 f,
@@ -178,8 +193,12 @@ pub struct Counters {
     /// what comes while it is kept out after a guest reset, and everything
     /// after the fallback.
     pub dropped: u64,
-    /// HCI Resets of the guest after the first the controller answered.
+    /// Restarts of the guest's bring-up after the first HCI Reset the
+    /// controller answered ([`RESTARTS`]).
     pub restarts: u64,
+    /// HCI Resets of the guest that ended a session, the next command being
+    /// a reset too: bluetoothd powering the controller off, then on.
+    pub power_cycles: u64,
     /// LE scans the controller started for the guest, the one it runs,
     /// and the last it started.
     pub le_scans: u64,
@@ -256,6 +275,12 @@ pub struct Bridge {
     running: Vec<Running>,
     /// Whether the controller answered an HCI Reset: the start-up ran.
     started: bool,
+    /// Whether the guest's last command was an HCI Reset.
+    last_reset: bool,
+    /// The guest's last HCI Reset after the start-up, until its next
+    /// command says whether it began a session or ended one ([`RESTARTS`]):
+    /// whether the command before it was a reset too.
+    unsorted_reset: Option<bool>,
     /// The commands the controller takes now, as its last Command Complete
     /// or Command Status said (Num_HCI_Command_Packets, Vol 4 Part E 4.4).
     credits: u8,
@@ -402,6 +427,8 @@ impl Bridge {
             chip_address: None,
             running: Vec::new(),
             started: false,
+            last_reset: false,
+            unsorted_reset: None,
             credits: 1,
             scan: scan::Scan::default(),
             acl: acl::Acl::default(),
@@ -568,6 +595,11 @@ impl Bridge {
         if self.fallen.is_some() {
             return guest(shadow);
         }
+        // The second restart of the bring-up: the model answers its first
+        // command after the reset, and everything after it.
+        if self.sort_reset(opcode(packet)) {
+            return self.fall_at(Some(opcode(packet)), shadow, Cause::Restarted, now);
+        }
         let accepted = lent.is_none()
             && shadow
                 .first()
@@ -600,17 +632,6 @@ impl Bridge {
             deadline: now.saturating_add(DEADLINE),
             unsent: None,
         };
-        // A reset after the start-up is bluetoothd restarting; at the
-        // second, the model takes over, answering this reset. A reset ends
-        // the controller's procedures with no event.
-        if pending.opcode == RESET && self.started {
-            self.counters.restarts += 1;
-            if self.counters.restarts >= RESTARTS {
-                self.running.clear();
-                self.pending = Some(pending);
-                return self.fall(Cause::Restarted, now);
-            }
-        }
         self.counters.forwarded += 1;
         // With no credit the command waits for the controller to give one
         // back; its deadline runs from now all the same.
@@ -637,6 +658,36 @@ impl Bridge {
         vec![Step::Chip(command)]
     }
 
+    /// Follows bluetoothd's sessions with the guest's command `opcode`, in
+    /// the order sent: an HCI Reset after the start-up is sorted by the
+    /// command after it ([`RESTARTS`]). A reset is a restart when a
+    /// session's command follows it and the command before it was no reset;
+    /// one a reset follows ended a session (a power cycle); one a reset came
+    /// before and a session's command follows began a session after that,
+    /// powering the controller on. The module's Write BD_ADDR, which bluetoothd sends
+    /// before a session's reset when the platform stored an address, sorts
+    /// nothing. Whether the restarts reach [`RESTARTS`] now.
+    fn sort_reset(&mut self, opcode: u16) -> bool {
+        if opcode == WRITE_BD_ADDR {
+            return false;
+        }
+        let reset = opcode == RESET;
+        let mut restarted = false;
+        match (self.unsorted_reset.take(), reset) {
+            (Some(_), true) => self.counters.power_cycles += 1,
+            (Some(false), false) => {
+                self.counters.restarts += 1;
+                restarted = self.counters.restarts >= RESTARTS;
+            }
+            _ => {}
+        }
+        if reset && self.started {
+            self.unsorted_reset = Some(self.last_reset);
+        }
+        self.last_reset = reset;
+        restarted
+    }
+
     /// The commands that waited, until one is in flight again.
     fn next(&mut self, now: u64) -> Vec<Step> {
         let mut steps = Vec::new();
@@ -655,12 +706,25 @@ impl Bridge {
     /// guest was told of (Connection Timeout), and the commands that waited
     /// are the shadow's.
     fn fall(&mut self, cause: Cause, now: u64) -> Vec<Step> {
-        let pending = self.pending.take();
-        self.fallen.get_or_insert(Fallback {
-            opcode: pending.as_ref().map(|p| p.opcode),
-            cause,
-        });
-        let mut steps = pending.map(|p| guest(p.shadow)).unwrap_or_default();
+        let (opcode, shadow) = self
+            .pending
+            .take()
+            .map(|p| (Some(p.opcode), p.shadow))
+            .unwrap_or_default();
+        self.fall_at(opcode, shadow, cause, now)
+    }
+
+    /// [`Self::fall`] at the command `opcode`, with nothing in flight, the
+    /// guest getting `shadow`, the shadow's answer to it, first.
+    fn fall_at(
+        &mut self,
+        opcode: Option<u16>,
+        shadow: Vec<Vec<u8>>,
+        cause: Cause,
+        now: u64,
+    ) -> Vec<Step> {
+        self.fallen.get_or_insert(Fallback { opcode, cause });
+        let mut steps = guest(shadow);
         for running in core::mem::take(&mut self.running) {
             let end = match running {
                 Running::Inquiry => {

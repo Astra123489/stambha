@@ -722,7 +722,7 @@ fn the_causes_name_the_deadline_and_restarts_the_bridge_uses() {
     assert!(
         Cause::Restarted
             .to_string()
-            .contains(&alloc::format!("controller {RESTARTS} times after"))
+            .contains(&alloc::format!("bring-up again {RESTARTS} times after"))
     );
 }
 
@@ -779,36 +779,50 @@ fn a_fallback_ends_the_procedures_the_controller_was_running() {
     assert!(events(bridge.advance(u64::MAX)).is_empty());
 }
 
-/// bluetoothd restarts, and resets its controller, when it rejects even a
-/// well-formed answer (reason 108), and Setup's first screen waits for it:
-/// a second restart after the start-up falls back, so the model answers it.
+/// bluetoothd restarts, and its next instance resets its controller, when
+/// it rejects even a well-formed answer (reason 108), and Setup's first
+/// screen waits for it: the first command of a second restarted bring-up
+/// after the start-up falls back, so the model answers it.
 #[test]
 fn bluetoothd_restarting_twice_after_its_start_up_falls_back() {
     let mut bridge = Bridge::new(ADDRESS);
     let reset = packet(0x0c03, &[]);
-    // The start-up's reset, then one restart: both the controller's.
+    let mask = packet(0x0c01, &[0xff; 8]);
+    // The start-up, then one restart: each a reset and the session's first
+    // command, all the controller's.
     for _ in 0..2 {
         chip(bridge.command(&reset, 0));
         events(bridge.chip_event(&complete(0x0c03, 1, 0, &[]), 0));
+        chip(bridge.command(&mask, 0));
+        events(bridge.chip_event(&complete(0x0c01, 1, 0, &[]), 0));
     }
     assert_eq!((bridge.fallen(), bridge.counters().restarts), (None, 1));
-    // The second restart: the model answers it and everything after.
+    // The second restart's reset still reaches the controller; the command
+    // after it is the model's, as is everything after.
+    chip(bridge.command(&reset, 0));
+    events(bridge.chip_event(&complete(0x0c03, 1, 0, &[]), 0));
+    assert_eq!(bridge.fallen(), None);
     assert_eq!(
-        events(bridge.command(&reset, 0)),
-        [complete(0x0c03, 1, 0, &[])]
+        events(bridge.command(&mask, 0)),
+        [complete(0x0c01, 1, 0, &[])]
     );
     let fallback = bridge.fallen().expect("fell back");
     assert_eq!(
         (fallback.opcode, fallback.cause),
-        (Some(0x0c03), Cause::Restarted)
+        (Some(0x0c01), Cause::Restarted)
     );
     assert_eq!(
         fallback.to_string(),
-        "0x0c03 bluetoothd reset the controller 2 times after its start-up, \
-         as it does when it rejects the bring-up"
+        "0x0c01 bluetoothd began its bring-up again 2 times after its start-up, \
+         each after a session it left with no reset, as it does when it rejects \
+         the bring-up"
     );
-    assert_eq!(bridge.counters().restarts, 2);
+    assert_eq!(
+        (bridge.counters().restarts, bridge.counters().power_cycles),
+        (2, 0)
+    );
     events(bridge.command(&packet(0x1009, &[]), 0));
+    events(bridge.command(&reset, 0));
     // Resets before the controller answered one are the start-up's own.
     let mut bridge = Bridge::new(ADDRESS);
     for _ in 0..3 {
@@ -822,6 +836,54 @@ fn bluetoothd_restarting_twice_after_its_start_up_falls_back() {
         );
     }
     assert_eq!((bridge.fallen(), bridge.counters().restarts), (None, 0));
+}
+
+/// bluetoothd powering the controller off is an HCI Reset that ends its
+/// session, and powering it on the next session's reset: neither is a
+/// restart, however often the user turns Bluetooth off and on, and the
+/// controller stays lent. A restart among them still counts.
+#[test]
+fn bluetoothd_powering_the_controller_off_and_on_is_no_restart() {
+    let mut bridge = Bridge::new(ADDRESS);
+    let reset = packet(0x0c03, &[]);
+    let mask = packet(0x0c01, &[0xff; 8]);
+    let send = |bridge: &mut Bridge, command: &[u8]| {
+        let sent = chip(bridge.command(command, 0));
+        let answer = events(bridge.chip_event(&complete(opcode(&sent), 1, 0, &[]), 0));
+        assert_eq!(answer, [complete(opcode(&sent), 1, 0, &[])]);
+    };
+    // The start-up, then three power cycles: off, then on with a session.
+    send(&mut bridge, &reset);
+    send(&mut bridge, &mask);
+    for _ in 0..3 {
+        send(&mut bridge, &reset);
+        send(&mut bridge, &reset);
+        send(&mut bridge, &mask);
+    }
+    assert_eq!(bridge.fallen(), None);
+    assert_eq!(
+        (bridge.counters().restarts, bridge.counters().power_cycles),
+        (0, 3)
+    );
+    // A restart (a session left with no reset), a power cycle, and a
+    // second restart: the model answers the command after its reset.
+    send(&mut bridge, &reset);
+    send(&mut bridge, &mask);
+    assert_eq!(bridge.counters().restarts, 1);
+    send(&mut bridge, &reset);
+    send(&mut bridge, &reset);
+    send(&mut bridge, &mask);
+    assert_eq!(bridge.fallen(), None);
+    send(&mut bridge, &reset);
+    assert_eq!(
+        events(bridge.command(&mask, 0)),
+        [complete(0x0c01, 1, 0, &[])]
+    );
+    assert_eq!(bridge.fallen().map(|f| f.cause), Some(Cause::Restarted));
+    assert_eq!(
+        (bridge.counters().restarts, bridge.counters().power_cycles),
+        (2, 4)
+    );
 }
 
 /// The controller's own command credits: a forwarded command waits until
