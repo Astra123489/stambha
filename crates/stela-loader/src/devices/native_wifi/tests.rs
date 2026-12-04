@@ -118,6 +118,10 @@ fn j473() -> DeviceTree {
             ("device_type", b"wlan\0"),
             ("amfm-managed-port-control", b""),
             ("module-instance", b"miyake\0"),
+            (
+                "function-sac",
+                &cells(&[0x104, u32::from_be_bytes(*b"SACC")]),
+            ),
         ],
         vec![],
     );
@@ -185,6 +189,14 @@ fn j473() -> DeviceTree {
                         gpio,
                     ],
                 ),
+                node(
+                    "sacm",
+                    &[
+                        ("compatible", b"sacm,1\0"),
+                        ("AAPL,phandle", &cells(&[0x104])),
+                    ],
+                    vec![],
+                ),
             ],
         ),
     }
@@ -213,6 +225,7 @@ fn without_the_option_admission_hides_the_whole_path_as_before() {
     }
     assert!(tree.property(AMFM, IGNORE).is_some());
     assert!(tree.property(WLAN, IGNORE).is_some());
+    assert!(tree.property(WLAN, "function-sac").is_some());
     assert!(tree.property(PORT0, "manual-enable").is_some());
     assert!(hidden.iter().any(|entry| entry == APCIE));
 }
@@ -250,6 +263,7 @@ fn the_port_stage_presents_port_0_alone_with_a_hidden_function() {
         "no Wi-Fi client binds"
     );
     assert!(tree.property(WLAN, IGNORE).is_some());
+    assert!(tree.property(WLAN, "function-sac").is_some());
     assert!(notes.contains(&String::from("-/arm-io/apcie/pci-bridge1")));
     assert!(notes.contains(&format!("{PORT0} -manual-enable")));
     // The ledger keeps what stays hidden and loses what is visible or gone.
@@ -277,6 +291,10 @@ fn the_chip_stage_also_presents_the_function_and_its_platform_clients() {
     );
     assert!(tree.property(AMFM, IGNORE).is_none());
     assert!(tree.property(WLAN, IGNORE).is_none());
+    assert!(
+        tree.property(WLAN, "function-sac").is_none(),
+        "its provider is hidden"
+    );
     assert!(
         !hidden
             .iter()

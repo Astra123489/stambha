@@ -38,6 +38,7 @@ const APCIE: &str = "/arm-io/apcie";
 const PORT0: &str = "/arm-io/apcie/pci-bridge0";
 const FUNCTION: &str = "wlan";
 const AMFM: &str = "/amfm";
+const SAC: &str = "function-sac";
 const WLAN: &str = "/arm-io/wlan";
 const MANUAL: [&str; 3] = [
     "manual-enable",
@@ -181,6 +182,25 @@ fn admit(tree: &mut DeviceTree, stage: NativeWifi) -> core::result::Result<Vec<S
             if node.remove_property(IGNORE).is_some() {
                 notes.push(format!("{path} -{IGNORE}"));
             }
+        }
+        // J473AP's `/arm-io/wlan` names `/sacm` (`sacm,1`) in its
+        // `function-sac`; nothing models that block, so a platform function
+        // looked up there would wait for a provider that never starts. The
+        // function goes while its provider is hidden. [Inference: the
+        // WLAN drivers treat a missing `function-sac` as no SAC; the
+        // hardware boot settles it.]
+        let sac = tree
+            .property(WLAN, SAC)
+            .and_then(|p| p.value.get(..4))
+            .map(|cell| u32::from_le_bytes(cell.try_into().expect("4 bytes")));
+        if let Some(provider) = sac
+            && path_of(&tree.root, "", provider)
+                .is_none_or(|path| tree.property(&path, COMPATIBLE).is_none())
+        {
+            tree.node_mut(WLAN)
+                .expect("checked above")
+                .remove_property(SAC);
+            notes.push(format!("{WLAN} -{SAC}"));
         }
     }
     Ok(notes)
