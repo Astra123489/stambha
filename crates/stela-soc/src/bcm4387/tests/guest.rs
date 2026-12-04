@@ -13,16 +13,16 @@ const EVENT_BUFFERS: u32 = 48;
 
 /// One event the chip posted: type, status, reason, address and data.
 #[derive(Debug, Clone)]
-struct Event {
-    kind: u32,
-    status: u32,
-    reason: u32,
-    address: [u8; 6],
-    data: Vec<u8>,
+pub(super) struct Event {
+    pub(super) kind: u32,
+    pub(super) status: u32,
+    pub(super) reason: u32,
+    pub(super) address: [u8; 6],
+    pub(super) data: Vec<u8>,
 }
 
 /// A booted chip with its rings up and event buffers posted.
-fn started() -> Host {
+pub(super) fn started() -> Host {
     let mut host = Host::new();
     host.memory
         .0
@@ -44,7 +44,7 @@ fn started() -> Host {
 impl Host {
     /// The events the chip posted since the last call, each buffer posted
     /// again once read.
-    fn events(&mut self) -> Vec<Event> {
+    pub(super) fn events(&mut self) -> Vec<Event> {
         if self.chip.pending() {
             self.chip.service(&mut self.memory).unwrap();
         }
@@ -76,14 +76,14 @@ impl Host {
     }
 
     /// The guest's `escan` with `sync_id`.
-    fn escan(&mut self, sync_id: u16) {
+    pub(super) fn escan(&mut self, sync_id: u16) {
         let mut escan = vec![0u8; 64];
         escan[..6].copy_from_slice(b"escan\0");
         escan[6 + 6..6 + 8].copy_from_slice(&sync_id.to_le_bytes());
         assert_eq!(self.ioctl(263, &escan, 0).0, 0);
     }
 
-    fn serve(&mut self, view: &HostView<'_>) -> Vec<HostCommand> {
+    pub(super) fn serve(&mut self, view: &HostView<'_>) -> Vec<HostCommand> {
         let commands = self.chip.serve(view);
         if self.chip.pending() {
             self.chip.service(&mut self.memory).unwrap();
@@ -93,7 +93,7 @@ impl Host {
 }
 
 /// The networks around: a 2.4 GHz, a 5 GHz and a 6 GHz BSS.
-fn around() -> Vec<Scanned> {
+pub(super) fn around() -> Vec<Scanned> {
     let rsn = vec![
         48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0,
     ];
@@ -114,7 +114,7 @@ fn around() -> Vec<Scanned> {
     ]
 }
 
-fn view<'a>(now_ms: u64, scan: &'a [Scanned], generation: u64) -> HostView<'a> {
+pub(super) fn view<'a>(now_ms: u64, scan: &'a [Scanned], generation: u64) -> HostView<'a> {
     HostView {
         now_ms,
         station: [0x10, 0x20, 0x30, 0x40, 0x50, 0x60],
@@ -210,7 +210,7 @@ fn a_first_scan_waits_for_the_stations_list() {
 impl Host {
     /// The guest's key for its next join: `wsec`, `wpa_auth`, then a
     /// passphrase through `WLC_SET_WSEC_PMK` when it gives one.
-    fn key(&mut self, wsec: u32, wpa_auth: u32, passphrase: Option<&[u8]>) {
+    pub(super) fn key(&mut self, wsec: u32, wpa_auth: u32, passphrase: Option<&[u8]>) {
         assert_eq!(self.ioctl(134, &wsec.to_le_bytes(), 0).0, 0);
         assert_eq!(self.ioctl(165, &wpa_auth.to_le_bytes(), 0).0, 0);
         if let Some(passphrase) = passphrase {
@@ -223,7 +223,7 @@ impl Host {
     }
 
     /// The guest's `WLC_SET_SSID` of `name`.
-    fn join(&mut self, name: &[u8]) {
+    pub(super) fn join(&mut self, name: &[u8]) {
         let mut ssid = vec![0u8; 36 + 6];
         ssid[..4].copy_from_slice(&(name.len() as u32).to_le_bytes());
         ssid[4..4 + name.len()].copy_from_slice(name);

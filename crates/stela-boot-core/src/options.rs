@@ -136,8 +136,14 @@ pub const USB4_APPROVE: &str = "--usb4-approve";
 pub const BLUETOOTH_TRACE: &str = "--bluetooth-trace";
 pub const BLUETOOTH_LEND: &str = "--bluetooth-lend";
 /// Presents the guest Apple's PCIe root complex with the BCM4387 Wi-Fi
-/// function on port 0, so macOS's own Wi-Fi drivers bind ([`Options::wifi_native`]).
+/// function on port 0, so macOS's own Wi-Fi drivers bind, whatever the
+/// guest network's adapter ([`Options::wifi_native`]). A boot whose guest
+/// network's adapter is Wi-Fi presents it by default ([`crate::wifi_native`]).
 pub const WIFI_NATIVE: &str = "--wifi-native";
+/// Keeps macOS's own Wi-Fi hardware off, where the default would present it
+/// ([`Options::no_wifi_native`]): the guest's network is the USB Ethernet
+/// bridge alone, as before native Wi-Fi.
+pub const NO_WIFI_NATIVE: &str = "--no-wifi-native";
 /// Presents the guest Apple's PCIe root complex with a neutral function on
 /// port 0, which no driver claims ([`Options::wifi_native_port`]).
 pub const WIFI_NATIVE_PORT: &str = "--wifi-native-port";
@@ -798,13 +804,16 @@ pub struct System {
     /// guest gets the model alone.
     pub bluetooth_lend: bool,
     /// Present the guest J473AP's PCIe root complex (`apcie,t8112`) with
-    /// port 0 and the modeled BCM4387 Wi-Fi function behind it
-    /// (`--wifi-native`). Off by default until a hardware boot proves the
-    /// chip model; without it the tree and devices are as before.
+    /// port 0 and the modeled BCM4387 Wi-Fi function behind it whatever the
+    /// guest network's adapter (`--wifi-native`). Without it the chip is
+    /// presented where the adapter is Wi-Fi ([`crate::wifi_native::choose`]).
     pub wifi_native: bool,
     /// Present the root complex and port 0 with a neutral function instead
     /// (`--wifi-native-port`), to prove the controller alone.
     pub wifi_native_port: bool,
+    /// Never present the chip or the root complex (`--no-wifi-native`),
+    /// whatever the other options say.
+    pub no_wifi_native: bool,
     /// Give the guest a USB speaker on the native hub's last port and hand
     /// its sound to the host's audio output (`--audio`, [`AUDIO`]). Without
     /// it the guest's USB devices are exactly as they were.
@@ -1060,6 +1069,7 @@ impl Default for System {
             bluetooth_lend: false,
             wifi_native: false,
             wifi_native_port: false,
+            no_wifi_native: false,
             audio: false,
             no_audio: false,
             no_bluetooth_lend: false,
@@ -1735,6 +1745,7 @@ impl fmt::Display for System {
         line.flag(BLUETOOTH_TRACE, self.bluetooth_trace)?;
         line.flag(WIFI_NATIVE, self.wifi_native)?;
         line.flag(WIFI_NATIVE_PORT, self.wifi_native_port)?;
+        line.flag(NO_WIFI_NATIVE, self.no_wifi_native)?;
         line.flag(AUDIO, self.audio)?;
         line.flag(NO_AUDIO, self.no_audio)?;
         line.flag(NO_BLUETOOTH_LEND, self.no_bluetooth_lend)?;

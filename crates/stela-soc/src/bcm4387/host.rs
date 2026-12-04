@@ -23,6 +23,11 @@
 //! or no outcome within [`JOIN_WAIT_MS`]. Once joined, the station's link
 //! loss is the guest's, a move to another BSS of the network is a roam,
 //! and the BSS's signal follows the station's scans.
+//!
+//! Fallback: [`Watch`] decides when macOS's Wi-Fi driver cannot use the
+//! chip; the chip then stops owning the guest's network, which goes back
+//! to the USB Ethernet bridge (`AppleDevices::network_carrier`), and
+//! refuses joins.
 use super::msgbuf::JoinFailure;
 use super::{Bcm4387, Bss, Request, Scanned};
 use alloc::{format, string::String, vec::Vec};
@@ -154,6 +159,109 @@ impl Credential {
     }
 }
 
+/// How long macOS's network may run (its USB Ethernet interface up) with
+/// its Wi-Fi driver never touching the chip: both drivers start in the same
+/// phase of its boot.
+pub const DRIVER_START_MS: u64 = 120_000;
+/// How long macOS's Wi-Fi driver may take from its first touch of the chip
+/// to bringing its interface up (`WLC_UP`): the firmware download, the
+/// boot and the bring-up iovars, under emulation.
+pub const BRING_UP_MS: u64 = 240_000;
+/// How long the chip's messages may wait for macOS's driver to take them
+/// (a full completion ring, an ioctl answer with no buffer posted for it)
+/// once its interface came up.
+pub const STALL_MS: u64 = 120_000;
+/// How many chip resets (PERST# or a link down) macOS's driver may make
+/// before the chip counts as failing in a loop.
+pub const MAX_RESETS: u32 = 4;
+
+/// How far macOS's Wi-Fi driver got with the chip ([`Watch::check`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Progress {
+    /// It read or wrote the chip's BARs.
+    pub touched: bool,
+    /// The modeled firmware started.
+    pub booted: bool,
+    /// It brought the interface up.
+    pub up: bool,
+    /// The chip's messages wait for it now.
+    pub stalled: bool,
+    pub resets: u32,
+}
+
+/// The deadlines that decide macOS's Wi-Fi driver cannot use the chip, so
+/// the guest's network falls back to the USB Ethernet bridge: no driver
+/// once macOS's network runs, a bring-up that never ends, a driver that
+/// stopped taking the chip's messages, or reset loops. A refusal of the
+/// model's own, or a message it cannot answer, falls back at once
+/// (`Bcm4387::fail`).
+#[derive(Debug, Default)]
+pub struct Watch {
+    alive_ms: Option<u64>,
+    touched_ms: Option<u64>,
+    stalled_ms: Option<u64>,
+}
+
+impl Watch {
+    /// Why the chip has failed at `now_ms`, if it has; `guest_alive` is
+    /// whether macOS's network runs.
+    pub fn check(&mut self, now_ms: u64, guest_alive: bool, progress: Progress) -> Option<String> {
+        if progress.resets > MAX_RESETS {
+            return Some(format!(
+                "macOS's Wi-Fi driver reset the chip {} times",
+                progress.resets
+            ));
+        }
+        if guest_alive {
+            self.alive_ms.get_or_insert(now_ms);
+        }
+        if !progress.touched {
+            self.touched_ms = None;
+            return self
+                .alive_ms
+                .filter(|&alive| now_ms >= alive.saturating_add(DRIVER_START_MS))
+                .map(|_| {
+                    format!(
+                        "macOS's network has run for {} s and its Wi-Fi driver never touched the chip",
+                        DRIVER_START_MS / 1000
+                    )
+                });
+        }
+        let touched = *self.touched_ms.get_or_insert(now_ms);
+        if !progress.up {
+            return (now_ms >= touched.saturating_add(BRING_UP_MS)).then(|| {
+                format!(
+                    "macOS's Wi-Fi driver brought no interface up within {} s of touching the chip \
+                     ({})",
+                    BRING_UP_MS / 1000,
+                    if progress.booted {
+                        "after the firmware started"
+                    } else {
+                        "the firmware never started"
+                    }
+                )
+            });
+        }
+        if !progress.stalled {
+            self.stalled_ms = None;
+            return None;
+        }
+        let since = *self.stalled_ms.get_or_insert(now_ms);
+        (now_ms >= since.saturating_add(STALL_MS)).then(|| {
+            format!(
+                "macOS's Wi-Fi driver has taken none of the chip's messages for {} s",
+                STALL_MS / 1000
+            )
+        })
+    }
+
+    /// A chip reset: the driver's bring-up starts again from its next touch.
+    pub fn rearm(&mut self) {
+        self.touched_ms = None;
+        self.stalled_ms = None;
+    }
+}
+
 /// A guest scan waiting for the station's list.
 #[derive(Debug, Clone, Copy)]
 struct PendingScan {
@@ -204,6 +312,14 @@ impl Guest {
                         self.host_scan_ms = Some(now);
                         commands.push(HostCommand::Scan);
                     }
+                }
+                Request::Join { ssid, .. } if chip.failed.is_some() => {
+                    chip.note(format!(
+                        "WLAN join refused after the fallback: {} bytes of SSID
+",
+                        ssid.len()
+                    ));
+                    chip.join_failed(JoinFailure::Refused);
                 }
                 Request::Join {
                     ssid, credential, ..

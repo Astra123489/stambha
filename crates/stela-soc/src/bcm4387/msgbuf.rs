@@ -74,6 +74,15 @@ mod kind {
     pub const TX_STATUS: u8 = 0x10;
     pub const RXBUF_POST: u8 = 0x11;
     pub const RX_CMPLT: u8 = 0x12;
+    /// Broadcom's later message types (DHD `bcmmsgbuf.h`): the info buffer
+    /// post, and the dynamic ring creation Apple's host uses for its
+    /// debug rings. [Inference: their numbers and layouts as DHD has them;
+    /// the first hardware boot's `WLAN ring created` lines confirm them.]
+    pub const INFO_BUF_POST: u8 = 0x19;
+    pub const H2D_RING_CREATE: u8 = 0x1b;
+    pub const D2H_RING_CREATE: u8 = 0x1c;
+    pub const H2D_RING_CREATE_CMPLT: u8 = 0x1d;
+    pub const D2H_RING_CREATE_CMPLT: u8 = 0x1e;
 }
 
 /// Completion rings, by D2H index.
@@ -145,6 +154,9 @@ struct Ring {
     /// completion ring.
     index: u16,
     active: bool,
+    /// A ring of Apple's own (a debug submission ring) whose items the
+    /// model takes and drops.
+    sink: bool,
 }
 
 /// A buffer the host posted: its ID, address and length.
@@ -182,7 +194,9 @@ pub struct Dongle {
     bssid: [u8; 6],
     /// The BSS joined, as the host station's scan heard it.
     joined_bss: Option<Bss>,
-    up: bool,
+    pub(super) up: bool,
+    /// A message the model cannot answer, which the chip falls back on.
+    pub(super) unanswered: Option<String>,
     /// Logged unknown names and message types.
     unknown: Vec<String>,
     pub(super) requests: VecDeque<Request>,
@@ -240,6 +254,7 @@ impl Dongle {
             bssid: [0; 6],
             joined_bss: None,
             up: false,
+            unanswered: None,
             unknown: Vec::new(),
             requests: VecDeque::new(),
             transmitted: VecDeque::new(),
@@ -308,6 +323,14 @@ impl Dongle {
             image.push((array, vec![0; 0x100]));
         }
         SHARED
+    }
+
+    /// Whether the host stopped taking the chip's messages: completions
+    /// waiting for room on their ring, or ioctl answers with no response
+    /// buffer posted. (Events wait for buffers by design while the guest's
+    /// interface is down, so they are not counted.)
+    pub fn stalled(&self) -> bool {
+        !self.outbox.is_empty() || !self.answers.is_empty() && self.ioctl_buffers.is_empty()
     }
 
     /// Whether there is work a service would do without a doorbell.
@@ -429,6 +452,9 @@ impl Dongle {
             ring.index = (ring.index + 1) % ring.items;
             taken += 1;
             self.h2d.insert(id, ring);
+            if ring.sink {
+                continue;
+            }
             self.message(id, &item, host)?;
             // A message may delete this ring.
             match self.h2d.get(&id) {
@@ -486,6 +512,7 @@ impl Dongle {
                         item_bytes: get16(item, 30),
                         index: 0,
                         active: true,
+                        sink: false,
                     },
                 );
                 self.log.push(format!(
@@ -525,6 +552,46 @@ impl Dongle {
                 status[1] = item[1];
                 self.outbox.push_back((D2H_TX, status));
             }
+            // Buffers for firmware information the model never has.
+            kind::INFO_BUF_POST => {}
+            // `h2d_ring_create_req` / `d2h_ring_create_req`: the ring's ID
+            // at 8, its host address at 16, items and item bytes at 24 and
+            // 26. A created submission ring is drained and its items
+            // dropped; a completion ring is never written. Either is
+            // acknowledged with status 0.
+            kind::H2D_RING_CREATE | kind::D2H_RING_CREATE => {
+                let id = get16(item, 8);
+                let (items, bytes) = (get16(item, 24), get16(item, 26));
+                let reply = if item[0] == kind::H2D_RING_CREATE {
+                    if items > 0 && bytes > 0 {
+                        self.h2d.insert(
+                            id,
+                            Ring {
+                                base: get64(item, 16),
+                                items,
+                                item_bytes: bytes,
+                                index: 0,
+                                active: true,
+                                sink: true,
+                            },
+                        );
+                    }
+                    kind::H2D_RING_CREATE_CMPLT
+                } else {
+                    kind::D2H_RING_CREATE_CMPLT
+                };
+                self.log.push(format!(
+                    "WLAN ring created: {} ring {id}, {items} x {bytes} bytes\n",
+                    if item[0] == kind::H2D_RING_CREATE {
+                        "submission"
+                    } else {
+                        "completion"
+                    }
+                ));
+                let mut done = header(reply, request);
+                put16(&mut done, 10, id);
+                self.outbox.push_back((D2H_CONTROL, done));
+            }
             other => {
                 let name = format!("message {other:#04x}");
                 if !self.unknown.contains(&name) {
@@ -532,10 +599,12 @@ impl Dongle {
                         "WLAN unanswered {name} on H2D ring {ring}: {:02x?}\n",
                         &item[..item.len().min(40)]
                     ));
-                    self.unknown.push(name);
+                    self.unknown.push(name.clone());
                 }
-                if other == kind::GEN_STATUS {
-                    return Ok(());
+                // A general status needs no answer; anything else leaves the
+                // driver waiting on the model.
+                if other != kind::GEN_STATUS && self.unanswered.is_none() {
+                    self.unanswered = Some(name);
                 }
             }
         }

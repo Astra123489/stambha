@@ -113,6 +113,12 @@ impl AppleDevices {
             .downcast_mut::<Bcm4387>()
     }
 
+    /// The BCM4387 while it owns the guest's network: presented, and not
+    /// fallen back to the USB Ethernet bridge (`Bcm4387::fail`).
+    pub fn wlan_active(&mut self) -> Option<&mut Bcm4387> {
+        self.wlan_mut(0).filter(|chip| chip.active())
+    }
+
     /// Whether the board presents the BCM4387.
     pub fn wlan_present(&mut self) -> bool {
         self.wlan_mut(0).is_some()

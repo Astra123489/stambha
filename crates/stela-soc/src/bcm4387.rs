@@ -154,6 +154,15 @@ pub struct Bcm4387 {
     host_mac: Option<[u8; 6]>,
     /// What the guest asked of the host station and waits for.
     guest: host::Guest,
+    /// Whether macOS's driver has read or written the BARs since the last
+    /// reset, brought the interface up, and how many resets it made.
+    touched: bool,
+    up_seen: bool,
+    resets: u32,
+    watch: host::Watch,
+    /// Why the chip fell back to the USB Ethernet bridge, once it has
+    /// ([`Self::fail`]).
+    failed: Option<String>,
     trace: VecDeque<String>,
     traced: u32,
 }
@@ -179,6 +188,11 @@ impl Bcm4387 {
             mac,
             host_mac: None,
             guest: host::Guest::default(),
+            touched: false,
+            up_seen: false,
+            resets: 0,
+            watch: host::Watch::default(),
+            failed: None,
             trace: VecDeque::new(),
             traced: 0,
         }
@@ -222,6 +236,37 @@ impl Bcm4387 {
         if self.trace.len() < TRACE_LINES {
             self.trace.push_back(line);
         }
+    }
+
+    /// macOS's driver cannot use the chip: the guest's network goes back to
+    /// the USB Ethernet bridge, the guest's Wi-Fi is no longer joined, and
+    /// the chip refuses its joins from now on. The first reason is kept and
+    /// logged, whatever the trace holds.
+    pub fn fail(&mut self, reason: String) {
+        if self.failed.is_some() {
+            return;
+        }
+        if self.trace.len() >= TRACE_LINES {
+            self.trace.pop_front();
+        }
+        self.trace.push_back(format!(
+            "WIFI NATIVE fallback: {reason}; macOS's network goes back to the USB Ethernet \
+             bridge\n"
+        ));
+        if self.linked() {
+            self.disconnected(0);
+        }
+        self.failed = Some(reason);
+    }
+
+    /// Whether the chip owns the guest's network: no fallback yet.
+    pub fn active(&self) -> bool {
+        self.failed.is_none()
+    }
+
+    /// Why the chip fell back, once it has.
+    pub fn fallback(&self) -> Option<&str> {
+        self.failed.as_deref()
     }
 
     /// The next thing the chip asks of the host's radio.
@@ -309,6 +354,19 @@ impl Bcm4387 {
     /// it. Before the firmware starts, the chip takes the station's address
     /// as its own.
     pub fn serve(&mut self, view: &host::HostView<'_>) -> Vec<host::HostCommand> {
+        self.up_seen |= self.dongle.as_ref().is_some_and(|dongle| dongle.up);
+        if self.failed.is_none() {
+            let progress = host::Progress {
+                touched: self.touched,
+                booted: self.dongle.is_some(),
+                up: self.up_seen,
+                stalled: self.dongle.as_ref().is_some_and(msgbuf::Dongle::stalled),
+                resets: self.resets,
+            };
+            if let Some(reason) = self.watch.check(view.now_ms, view.guest_alive, progress) {
+                self.fail(reason);
+            }
+        }
         if self.dongle.is_none() {
             self.mac = view.station;
             return Vec::new();
@@ -465,6 +523,7 @@ impl Bcm4387 {
         address: Option<u32>,
         value: u64,
     ) {
+        self.touched = true;
         if self.traced >= TRACE_ACCESSES {
             return;
         }
@@ -512,6 +571,7 @@ impl Function for Bcm4387 {
                 Ok(u64::from(value))
             }
             2 => {
+                self.touched = true;
                 let mut bytes = [0; 8];
                 let length = width.bytes() as usize;
                 let address = offset as u32;
@@ -549,6 +609,7 @@ impl Function for Bcm4387 {
                 Ok(())
             }
             2 => {
+                self.touched = true;
                 let length = width.bytes() as usize;
                 self.ram_write(offset as u32, &value.to_le_bytes()[..length]);
                 if self.dongle.is_some() {
@@ -564,12 +625,21 @@ impl Function for Bcm4387 {
         self.mailbox_status & self.mailbox_mask != 0
     }
 
+    /// The chip starts over; what decides its fallback carries across,
+    /// with the reset counted and the bring-up's deadline started again at
+    /// the driver's next touch.
     fn reset(&mut self) {
         let mac = self.mac;
         let trace = core::mem::take(&mut self.trace);
+        let mut watch = core::mem::take(&mut self.watch);
+        let (resets, failed) = (self.resets + 1, self.failed.take());
         *self = Self::new(mac);
+        watch.rearm();
+        self.watch = watch;
+        self.resets = resets;
+        self.failed = failed;
         self.trace = trace;
-        self.note(String::from("WLAN chip reset\n"));
+        self.note(format!("WLAN chip reset ({resets} so far)\n"));
     }
 
     fn pending(&self) -> bool {
@@ -587,6 +657,7 @@ impl Function for Bcm4387 {
         let result = dongle.service(&mut ram, memory);
         let raised = core::mem::take(&mut dongle.raise);
         let lines: Vec<String> = core::mem::take(&mut dongle.log);
+        let unanswered = dongle.unanswered.take();
         self.dongle = Some(dongle);
         if raised {
             self.raise();
@@ -594,7 +665,19 @@ impl Function for Bcm4387 {
         for line in lines {
             self.note(line);
         }
-        result
+        // The model's own refusal, or a message it cannot answer, ends the
+        // guest's native Wi-Fi at once; the machine runs on.
+        if let Err(refusal) = result {
+            self.fail(format!(
+                "the chip model refused what macOS's Wi-Fi driver asked: {refusal}"
+            ));
+        }
+        if let Some(message) = unanswered {
+            self.fail(format!(
+                "macOS's Wi-Fi driver sent {message}, which the chip model cannot answer"
+            ));
+        }
+        Ok(())
     }
 
     fn describe(&self) -> &'static str {

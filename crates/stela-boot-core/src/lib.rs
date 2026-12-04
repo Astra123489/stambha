@@ -165,6 +165,7 @@ pub mod video_bios;
 #[cfg(target_arch = "x86_64")]
 pub mod vtd;
 pub mod wifi_hardware;
+pub mod wifi_native;
 pub mod wifi_page;
 pub mod wifi_prompt;
 pub mod wifi_saved;

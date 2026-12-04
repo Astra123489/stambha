@@ -1152,8 +1152,11 @@ impl GuestNetwork {
     /// `ssid` is the configured Wi-Fi network's name, hidden in what a Wi-Fi
     /// adapter's link says. The wired adapters left that can take the
     /// guest's station address are taken from `links` as spares
-    /// ([`Self::carrier`]); the rest stay there, to be stopped.
-    pub fn open(links: &mut Links, ssid: Option<&str>) -> Result<Self> {
+    /// ([`Self::carrier`]); the rest stay there, to be stopped. A Wi-Fi
+    /// chip that only scans (`scan_only`: no network was set, so macOS's own
+    /// Wi-Fi menu joins one) is taken only when no other adapter is usable,
+    /// so a wired adapter is the guest's as it was before.
+    pub fn open(links: &mut Links, ssid: Option<&str>, scan_only: bool) -> Result<Self> {
         if links.devices.is_empty() {
             return Err(refuse!(
                 "the guest network needs a host network adapter of its own; none is left"
@@ -1177,10 +1180,23 @@ impl GuestNetwork {
         // address, so an adapter without a usable one is put back and the
         // next is chosen; with none left, macOS starts without a network.
         let mut usable = alloc::vec![true; links.devices.len()];
+        let mut deferred: Vec<bool> = wireless.iter().map(|&wifi| scan_only && wifi).collect();
         let link = loop {
-            let Some(index) =
-                network_link::usable_guest_adapter(&carriers, &wireless, &usable, wifi_configured)
-            else {
+            let eligible: Vec<bool> = usable
+                .iter()
+                .zip(&deferred)
+                .map(|(&usable, &deferred)| usable && !deferred)
+                .collect();
+            let Some(index) = network_link::usable_guest_adapter(
+                &carriers,
+                &wireless,
+                &eligible,
+                wifi_configured,
+            ) else {
+                if deferred.contains(&true) {
+                    deferred.fill(false);
+                    continue;
+                }
                 return Err(refuse!(
                     "the guest network needs a host network adapter with a station address; \
                      none left has one"
@@ -1250,6 +1266,12 @@ impl GuestNetwork {
 
     pub fn mac(&self) -> Mac {
         self.guest_mac
+    }
+
+    /// Whether the host adapter is a Wi-Fi chip, which gives macOS its own
+    /// Wi-Fi hardware by default (`stela_boot_core::wifi_native`).
+    pub fn wireless(&self) -> bool {
+        self.link.device.wireless()
     }
 
     /// Serve the guest's native Wi-Fi chip, when the board presents it,

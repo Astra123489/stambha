@@ -4431,6 +4431,7 @@ mod data_integration;
 mod passive;
 mod pc_sampler;
 mod trackpad;
+mod wifi_native;
 
 /// Host nanoseconds per modelled NOR SPI register access through a board
 /// shared between PEs, the PIO loop's STATUS read, STATUS write and FIFO

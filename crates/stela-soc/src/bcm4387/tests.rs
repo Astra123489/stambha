@@ -426,4 +426,5 @@ fn frames_flow_both_ways_once_joined() {
     assert_eq!(landed, incoming);
 }
 
+mod fallback;
 mod guest;
