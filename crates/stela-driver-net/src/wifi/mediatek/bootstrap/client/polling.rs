@@ -337,7 +337,11 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
                 continue;
             }
             if modern_data && matches!(frame.header().control & 0x00fc, 0x0080 | 0x0050) {
-                Self::observe_edca(s, frame)?;
+                // mac80211 skips what it cannot use in a beacon and keeps the
+                // association; the keeper logs each distinct notice once.
+                if let Some(ignored) = Self::observe_edca(s, frame)? {
+                    events.push(Event::Unsupported(ignored));
+                }
                 events.push(Event::Raw(f));
                 continue;
             }

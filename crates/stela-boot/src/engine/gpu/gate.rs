@@ -36,8 +36,8 @@ use stela_drivers::gpu::metal::{
     native::{self, ExportedMemory, Loader, MemoryExporter, NativeBackend, pipeline_store},
     open::{Attachment, FIRST_SUBMISSION_NS, Gpu, OpenError, PcieLink, open, reopen},
     service::{
-        JobSlice, REOPEN_FAILED, Served, ServiceHost, SharedService, identity::DeviceEpoch,
-        wire::Status,
+        JobSlice, REOPEN_FAILED, REOPEN_GIVEN_UP, Served, ServiceHost, SharedService,
+        identity::DeviceEpoch, wire::Status,
     },
     timing::{ExitWatch, Totals},
     vulkan::physical::PciBusInfo,
@@ -421,7 +421,7 @@ fn report(reason: &str) {
     }
     // A reopen that failed may leave macOS no GPU: the next pump decides,
     // outside the client's call.
-    if reason.starts_with(REOPEN_FAILED) {
+    if reason.starts_with(REOPEN_FAILED) || reason.starts_with(REOPEN_GIVEN_UP) {
         LOSS_DUE.store(true, Ordering::Release);
     }
 }
@@ -499,6 +499,7 @@ pub(super) fn watch_losses() {
             failing_ms: loss.failing_ticks / millis,
             error: loss.error.as_deref(),
             silent: silent.as_deref(),
+            given_up: loss.given_up.as_deref(),
         })
         .collect();
     if let Some(reason) = gpu_loss::verdict(&gpus) {

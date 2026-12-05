@@ -2,6 +2,7 @@
 //! (`BACKLIGHT_RAW`, such as `amdgpu_bl0` on eDP OLED panels or
 //! `intel_backlight`), driven by ACPI brightness key notifications.
 
+use alloc::{format, string::String};
 use core::sync::atomic::AtomicBool;
 
 /// Whether the brightness keys drive the GPU's own Linux backlight
@@ -51,9 +52,83 @@ pub fn step(current: u32, max: u32, event: u32) -> u32 {
     }
 }
 
+/// A GPU driver's own `BACKLIGHT_RAW` device, as [`report`] names it.
+#[derive(Clone, Copy, Debug)]
+pub struct Raw<'a> {
+    /// Its device's name, such as `intel_backlight` or `amdgpu_bl0`.
+    pub name: &'a str,
+    /// The driver and device that registered it, such as `i915 0000:00:02.0`.
+    pub owner: &'a str,
+    pub max: u32,
+}
+
+/// The boot log's line of a built-in panel's backlight once the display is
+/// taken: the GPU driver's device (`raw`), the level it held as the driver
+/// started (`started`, before the display was taken) and the level it holds
+/// now (`after`), each with its share of the maximum; or that no GPU driver
+/// registered one, so ACPI video sets the panel's brightness.
+pub fn report(raw: Option<Raw<'_>>, started: Option<u32>, after: u32) -> String {
+    let Some(raw) = raw else {
+        return String::from(
+            "BACKLIGHT none: no GPU driver registered a backlight of its own; the panel keeps \
+             what the firmware or ACPI video sets",
+        );
+    };
+    let share = |level: u32| match raw.max {
+        0 => String::from("?"),
+        max => format!("{}%", u64::from(level.min(max)) * 100 / u64::from(max)),
+    };
+    let before = match started {
+        Some(level) => format!("{level} ({})", share(level)),
+        None => String::from("unread"),
+    };
+    let dark = if after == 0 {
+        "; at zero the panel is dark"
+    } else if raw.max != 0 && u64::from(after) * 100 < u64::from(raw.max) * 5 {
+        "; under 5%, near the lowest"
+    } else {
+        ""
+    };
+    format!(
+        "BACKLIGHT {} set by {}: before the display {before}, after {after} ({}), max {}{dark}",
+        raw.name,
+        raw.owner,
+        share(after),
+        raw.max
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One line says which driver owns the backlight and what it did to it,
+    /// for a report like Fennec's of the lowest brightness as the GPU
+    /// started.
+    #[test]
+    fn the_line_names_the_driver_and_its_levels_before_and_after() {
+        let raw = Raw {
+            name: "intel_backlight",
+            owner: "i915 0000:00:02.0",
+            max: 96000,
+        };
+        assert_eq!(
+            report(Some(raw), Some(48000), 960),
+            "BACKLIGHT intel_backlight set by i915 0000:00:02.0: before the display 48000 \
+             (50%), after 960 (1%), max 96000; under 5%, near the lowest"
+        );
+        assert_eq!(
+            report(Some(raw), None, 0),
+            "BACKLIGHT intel_backlight set by i915 0000:00:02.0: before the display unread, \
+             after 0 (0%), max 96000; at zero the panel is dark"
+        );
+        assert_eq!(
+            report(Some(raw), Some(96000), 96000),
+            "BACKLIGHT intel_backlight set by i915 0000:00:02.0: before the display 96000 \
+             (100%), after 96000 (100%), max 96000"
+        );
+        assert!(report(None, None, 0).starts_with("BACKLIGHT none: "));
+    }
 
     #[test]
     fn oled_496k_steps_monotonically_down_and_up() {
