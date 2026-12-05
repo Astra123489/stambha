@@ -302,10 +302,11 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> ManagedLink<I, Q
     /// The data queue and receive refusals, for a join that went unanswered.
     pub fn transmit_detail(&self) -> alloc::string::String {
         alloc::format!(
-            "{} rx_rejected={} why={:?}",
+            "{} rx_rejected={} why={:?} wrong_peer={}",
             self.state().client.transmit_detail(),
             self.state().rejected_frames,
-            self.state().rejected_reasons
+            self.state().rejected_reasons,
+            self.state().client.station().wrong_peer_detail()
         )
     }
     pub fn country(&self) -> [u8; 2] {
