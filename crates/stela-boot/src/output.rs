@@ -844,7 +844,7 @@ fn keep_stop_record(reason: Option<&str>) -> Result<(), &'static str> {
             });
         });
         if let Some(reason) = reason.filter(|_| lines.text().is_empty()) {
-            for part in ["STELA FATAL ", reason, "\n"] {
+            for part in ["STAMBHA FATAL ", reason, "\n"] {
                 lines.push(part.as_bytes());
             }
         }
@@ -1270,7 +1270,7 @@ pub fn terminate(code: u32) -> ! {
     stop_heap_report();
     say_thinned();
     arguments(format_args!(
-        "STELA STOPPED code={code:#x}; power off to continue\n"
+        "STAMBHA STOPPED code={code:#x}; power off to continue\n"
     ));
     // Why it stopped is at the end of what is queued, and the log's USB disk
     // may be what stopped.
@@ -1292,14 +1292,14 @@ pub(crate) fn early_fatal(message: &str) -> ! {
         later_stop(&message, first_here)
     }
     crate::engine::write_guest_output_at_stop();
-    arguments(format_args!("\nSTELA FATAL {message}\n"));
+    arguments(format_args!("\nSTAMBHA FATAL {message}\n"));
     firmware_console("\nStambha stopped: ");
     firmware_console(message);
     firmware_console("\n");
     crate::stop_record::arm(crate::stop_record::Services::capture_without_heap(), None);
     let _ = keep_stop_record(Some(message));
     arguments(format_args!(
-        "STELA STOPPED code=0x11; power off to continue\n"
+        "STAMBHA STOPPED code=0x11; power off to continue\n"
     ));
     halt(0x11)
 }
@@ -1368,7 +1368,7 @@ fn later_stop(message: &dyn core::fmt::Display, first_here: bool) -> ! {
     // processor may be the one that stopped making progress.
     crate::engine::write_guest_output_at_stop();
     arguments(format_args!(
-        "\nSTELA LATER STOP {message}; the first stop's reason above stands\n"
+        "\nSTAMBHA LATER STOP {message}; the first stop's reason above stands\n"
     ));
     unqueue_serial();
     if first_here {
@@ -1531,7 +1531,7 @@ fn fatal_here(message: &dyn core::fmt::Display) -> ! {
     if let Some(probe) = crate::engine::gpu_probe_stop() {
         message = alloc::format!("{message}; {probe}");
     }
-    arguments(format_args!("\nSTELA FATAL {message}\n"));
+    arguments(format_args!("\nSTAMBHA FATAL {message}\n"));
     // The reason reaches the port before any later step can stop for good.
     unqueue_serial();
     crate::engine::stop_gpus_for_fatal();
@@ -1562,7 +1562,7 @@ fn fatal_here(message: &dyn core::fmt::Display) -> ! {
 #[cfg(feature = "nvk")]
 pub fn stopping(message: &str) {
     crate::engine::write_guest_output_at_stop();
-    arguments(format_args!("\nSTELA STOP {message}\n"));
+    arguments(format_args!("\nSTAMBHA STOP {message}\n"));
     unqueue_serial();
     stopped(message, &|| "Stambha stopped. The PC turns off.");
 }

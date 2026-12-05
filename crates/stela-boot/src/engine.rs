@@ -1600,7 +1600,7 @@ fn finish<H: Host>(
             });
             if let Some(message) = &panicked {
                 output::arguments(format_args!(
-                    "STELA FATAL macOS panicked: {}\n",
+                    "STAMBHA FATAL macOS panicked: {}\n",
                     stela_contracts::masked::mask_line(message)
                 ));
             } else if let Some(message) = guest_panic() {

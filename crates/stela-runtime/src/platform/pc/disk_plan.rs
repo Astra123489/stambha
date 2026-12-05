@@ -888,7 +888,7 @@ impl Plan {
                 ));
             }
             say(&format!(
-                "PASS the {what} GPT's blocks, {}, read through Stela's driver are byte for byte \
+                "PASS the {what} GPT's blocks, {}, read through Stambha's driver are byte for byte \
                  what the picker read through the firmware",
                 self.span(span.lba, span.blocks)
             ));

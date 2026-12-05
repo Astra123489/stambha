@@ -659,9 +659,9 @@ fn checking_says_every_write_and_writes_nothing() {
         "PLAN nothing else is written, and nothing is trimmed",
         "PASS the disk has 268435456 blocks of 512 bytes, as the picker saw",
         "PASS the primary GPT's blocks, LBA 0-33 (34 blocks, 17408 bytes), read through \
-         Stela's driver are byte for byte what the picker read through the firmware",
+         Stambha's driver are byte for byte what the picker read through the firmware",
         "PASS the backup GPT's blocks, LBA 268435423-268435455 (33 blocks, 16896 bytes), read \
-         through Stela's driver are byte for byte what the picker read through the firmware",
+         through Stambha's driver are byte for byte what the picker read through the firmware",
         "PASS both GPT copies are whole and alike: headers at LBA 1 and 268435455, 128 entries \
          of 128 bytes at LBA 2 and 268435423, usable LBA 34-268435422, 5 partitions",
         "PASS the new partition, LBA 83886080-230686719 (146800640 blocks, 75161927680 bytes), \
