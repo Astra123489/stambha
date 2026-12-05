@@ -252,10 +252,19 @@ pub(in crate::engine) fn run_job(taker: Taker) -> bool {
     }
     if taker == Taker::Busy {
         // After a slice, busy processors leave the next to a waiting one
-        // for as long as it took; with none due, they look again soon, so
-        // that the spacing never adds to a job's wait.
+        // for as long as it took, unless a guest call has waited a second
+        // for a job; with none due, they look again soon, so that the
+        // spacing never adds to a job's wait.
         let pause = match ran {
-            Some(step) => busy_pause_after_slice(step.ticks, millis),
+            Some(step) => {
+                let now = host::rdtsc();
+                let waited = shared()
+                    .iter()
+                    .map(|service| service.longest_parked_wait(now))
+                    .max()
+                    .unwrap_or(0);
+                busy_pause_after_slice(step.ticks, millis, waited)
+            }
             None => millis * busy_pause_millis(false),
         };
         NEXT_BUSY_JOB.store(host::rdtsc().wrapping_add(pause), Ordering::Relaxed);

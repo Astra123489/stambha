@@ -193,12 +193,31 @@ impl Taker {
     }
 }
 
+/// How long a guest call may wait for its job (`SharedService::
+/// longest_parked_wait`) before busy processors give the job about one
+/// processor rather than half of one, in milliseconds.
+pub const URGENT_WAIT_MILLIS: u64 = 1000;
+
 /// How long busy processors leave the queue after one of them ran a slice
-/// of `slice` ticks, with `millis` ticks to a millisecond: as long as the
-/// slice and at least a millisecond, so that a job in slices costs busy
-/// guests about half of one processor at most.
-pub const fn busy_pause_after_slice(slice: u64, millis: u64) -> u64 {
-    if slice > millis { slice } else { millis }
+/// of `slice` ticks, with `millis` ticks to a millisecond, while the guest
+/// call that waited longest for a job still to run has waited `waited`
+/// ticks: as long as the slice and at least a millisecond, so that a job in
+/// slices costs busy guests about half of one processor at most; once that
+/// call waited [`URGENT_WAIT_MILLIS`], a tenth of a millisecond, so that the
+/// job and those queued behind it run on about one processor's time.
+///
+/// On italiano's i7-8565U, every guest CPU busy after the login, one 42 s
+/// compile ran from 434 s to 538 s at half a processor while
+/// WindowServer's next pipelines queued behind it: WindowServer stopped
+/// drawing at 491 s and was gone at 522 s, the session with it.
+pub const fn busy_pause_after_slice(slice: u64, millis: u64, waited: u64) -> u64 {
+    if waited >= URGENT_WAIT_MILLIS * millis {
+        millis / 10
+    } else if slice > millis {
+        slice
+    } else {
+        millis
+    }
 }
 
 /// How long busy processors leave the queue after one of them looked, in
@@ -219,7 +238,9 @@ pub const fn busy_wait_millis() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Taker, busy_pause_after_slice, busy_pause_millis, busy_wait_millis};
+    use super::{
+        Taker, URGENT_WAIT_MILLIS, busy_pause_after_slice, busy_pause_millis, busy_wait_millis,
+    };
 
     #[test]
     fn a_job_waits_about_a_frame_with_every_processor_busy() {
@@ -239,7 +260,30 @@ mod tests {
             Taker::Boot.resume_after_millis(),
             Taker::Boot.after_millis()
         );
-        assert_eq!(busy_pause_after_slice(2_000, 1_000), 2_000);
-        assert_eq!(busy_pause_after_slice(10, 1_000), 1_000);
+        assert_eq!(busy_pause_after_slice(2_000, 1_000, 0), 2_000);
+        assert_eq!(busy_pause_after_slice(10, 1_000, 0), 1_000);
+    }
+
+    /// A slice of `slice` ticks, then the pause before the next: the
+    /// share of wall time the job runs, in percent.
+    fn share(slice: u64, millis: u64, waited: u64) -> u64 {
+        slice * 100 / (slice + busy_pause_after_slice(slice, millis, waited))
+    }
+
+    #[test]
+    fn a_job_a_guest_call_waited_a_second_for_takes_about_a_whole_processor() {
+        let millis = 1_000;
+        let urgent = URGENT_WAIT_MILLIS * millis;
+        // Under a second's wait, half a processor, slices of 2 ms or 200.
+        assert_eq!(share(2 * millis, millis, urgent - 1), 50);
+        assert_eq!(share(200 * millis, millis, urgent - 1), 50);
+        // From a second on, the job runs nearly whole: italiano's 42 s
+        // compile takes about 44 s, not 84 s and more.
+        assert_eq!(busy_pause_after_slice(2 * millis, millis, urgent), 100);
+        assert!(share(2 * millis, millis, urgent) >= 95);
+        assert!(share(200 * millis, millis, urgent) >= 99);
+        assert!(42_000 * 100 / share(2 * millis, millis, urgent) < 45_000);
+        // A slice as short as the pause still leaves the guests half.
+        assert_eq!(share(millis / 10, millis, urgent), 50);
     }
 }
