@@ -1879,3 +1879,81 @@ fn the_state_line_counts_sent_frames_written_back_with_a_collision_or_underrun_f
         net.shutdown().unwrap();
     }
 }
+/// The receive queue's thresholds after the reset, as the hardware holds
+/// them: different from any the driver chose, so a write shows.
+const RESET_RXDCTL: u32 = 0x0101_0000;
+#[test]
+fn every_profile_starts_its_receive_queue_with_the_reset_thresholds() {
+    // Linux e1000e writes RXDCTL on no PCH MAC (no ICH8 profile sets
+    // FLAG2_DMA_BURST); the I219-V7 (8086:15bc) took frames into its
+    // buffer and wrote none back under cache-line thresholds.
+    let setups: [fn() -> Setup; 6] = [
+        setup,
+        || setup_lpt(0x153a, 0),
+        || setup_i219(0x15bc, 0),
+        || setup_i219(0x15be, 0),
+        || setup_i219(0x0d55, 0),
+        || setup_i219(0x15fa, 0),
+    ];
+    for setup in setups {
+        let mut memory = Memory::new();
+        let (state, _, controller) = setup();
+        {
+            let mut m = state.borrow_mut();
+            m.mac.insert(RXDCTL, RESET_RXDCTL);
+            m.mac.insert(RXDCTL + QUEUE_STRIDE, RESET_RXDCTL);
+            m.operations.clear();
+        }
+        let mut net = open(controller, &mut memory);
+        assert!(net.carrier());
+        {
+            let m = state.borrow();
+            let written: Vec<_> = m
+                .operations
+                .iter()
+                .filter(|o| o[0] == 1 && (o[1] == RXDCTL || o[1] == RXDCTL + QUEUE_STRIDE))
+                .collect();
+            assert!(written.is_empty(), "{written:?}");
+            assert_eq!(m.mac[&RXDCTL], RESET_RXDCTL);
+            assert_eq!(m.mac[&(RXDCTL + QUEUE_STRIDE)], RESET_RXDCTL);
+        }
+        net.transmit(&[0x31; 60]).unwrap();
+        let index = net.next_rx;
+        inject(&mut net, index, RX_DONE | RX_EOP, 64, 0x32);
+        assert_eq!(net.receive().unwrap(), Some(vec![0x32; 60]));
+        net.shutdown().unwrap();
+    }
+}
+#[test]
+fn the_state_line_gives_the_receive_queue_control_and_the_pci_cache_line_size() {
+    let mut memory = Memory::new();
+    let (state, _, controller) = setup_i219(0x15bc, 0);
+    {
+        let mut m = state.borrow_mut();
+        m.mac.insert(RXDCTL, RESET_RXDCTL);
+        m.config.insert(0x0c, 0x4000);
+    }
+    let mut net = open(controller, &mut memory);
+    assert!(net.carrier());
+    let line = net.diagnostic().unwrap();
+    assert!(
+        line.contains(" rxdctl=0x01010000 pci_cache_line=0x00 "),
+        "{line}"
+    );
+    state.borrow_mut().config.insert(0x0c, 0x0010);
+    let line = net.diagnostic().unwrap();
+    assert!(
+        line.contains(" rxdctl=0x01010000 pci_cache_line=0x10 "),
+        "{line}"
+    );
+    net.shutdown().unwrap();
+    // The 82579 reads no configuration word past its start: no size.
+    let mut memory = Memory::new();
+    let (_, _, controller) = setup();
+    let mut net = open(controller, &mut memory);
+    assert!(net.carrier());
+    let line = net.diagnostic().unwrap();
+    assert!(line.contains(" rxdctl="), "{line}");
+    assert!(!line.contains("pci_cache_line"), "{line}");
+    net.shutdown().unwrap();
+}
