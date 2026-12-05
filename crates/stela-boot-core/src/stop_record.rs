@@ -305,8 +305,10 @@ pub fn read<P: AsRef<[u8]>>(header: Option<&[u8]>, pieces: &[Option<P>; PIECES])
     }
 }
 
-/// What a stop's line holds before its reason (`output::fatal`).
-const FATAL: &str = "STELA FATAL ";
+/// What a stop's line holds before its reason, after the program's name
+/// (`output::fatal`): `STAMBHA FATAL `, or `STELA FATAL ` in a record an
+/// older build left in the PC's firmware (`stela_contracts::log_names`).
+const FATAL: &str = "FATAL ";
 /// The most of a reason the screen shows ([`carried_notice`]).
 const REASON_CHARACTERS: usize = 200;
 
@@ -316,7 +318,7 @@ const REASON_CHARACTERS: usize = 200;
 pub fn stop_reason(text: &str) -> Option<&str> {
     text.lines()
         .rev()
-        .find_map(|line| line.split_once(FATAL).map(|(_, reason)| reason.trim()))
+        .find_map(|line| stela_contracts::log_names::after_own_within(line, FATAL).map(str::trim))
         .filter(|reason| !reason.is_empty())
 }
 
@@ -443,6 +445,15 @@ mod tests {
         assert_eq!(stop_reason("[ 1.000] STEP Starting the GPU\n"), None);
         assert_eq!(stop_reason("STELA FATAL \n"), None);
         assert_eq!(stop_reason(""), None);
+        // This build's lines, and an older build's line before them.
+        let renamed = text.replace("STELA ", "STAMBHA ");
+        assert_eq!(
+            stop_reason(&renamed),
+            Some("unexpected x86 exception: vector=6 drivers=here")
+        );
+        let mixed = "[  28.001] STELA FATAL older\n[  29.001] STAMBHA FATAL newer\n";
+        assert_eq!(stop_reason(mixed), Some("newer"));
+        assert_eq!(stop_reason("[  28.001] FATAL no name\n"), None);
     }
 
     #[test]

@@ -273,7 +273,7 @@ fn main() -> Status {
     core::hint::black_box(&HOST_FIRMWARE_INTERFACE);
     serial::initialize();
     output::arguments(format_args!(
-        "STELA UEFI MOUNT version={}\n",
+        "STAMBHA UEFI MOUNT version={}\n",
         env!("CARGO_PKG_VERSION")
     ));
     stela_runtime::pc::acpi::on_checksum_fault(acpi_checksum_fault);
@@ -364,7 +364,7 @@ fn main() -> Status {
         firmware::take_over(options, host_firmware).unwrap_or_else(|e| output::fatal(e));
     if let Some(screen) = handoff.screen {
         console::install(screen);
-        output::arguments(format_args!("STELA UEFI MOUNT\n"));
+        output::arguments(format_args!("STAMBHA UEFI MOUNT\n"));
     }
     // The storage check's tables do not map the firmware's runtime regions.
     stop_record::disarm();

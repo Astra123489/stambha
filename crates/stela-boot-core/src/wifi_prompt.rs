@@ -19,17 +19,16 @@
 //! place in `wifi.saved` ([`Which::Saved`]), never by its name; the menu
 //! shows the name, from those files.
 use alloc::{format, string::String};
+use stela_contracts::log_names;
 
 /// What each record line starts with, after the log's time stamp.
 pub const RECORD: &str = "WIFI RECORD ";
-/// The marker line each boot's log starts with
-/// (`stela_runtime::pc::device_starts::BOOT`).
-pub const BOOT: &str = "=== STELA BOOT ";
 /// The lines a boot ends with (`stela-boot`'s `engine::power` and
-/// `output::terminate`).
-const RESTART: &str = "STELA RESTART code=";
-const POWER_OFF: &str = "STELA POWER-OFF code=";
-const STOPPED: &str = "STELA STOPPED code=";
+/// `output::terminate`), after the program's name, of either name
+/// (`stela_contracts::log_names`).
+const RESTART: &str = "RESTART code=";
+const POWER_OFF: &str = "POWER-OFF code=";
+const STOPPED: &str = "STOPPED code=";
 
 /// A network, by where it is set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,7 +165,7 @@ pub struct Earlier {
 /// a boot whose marker the ring wrote over, which ended as its lines say.
 pub fn earlier(stream: &[u8]) -> Earlier {
     let text = String::from_utf8_lossy(stream);
-    let boot = match text.rfind(BOOT) {
+    let boot = match log_names::last_boot_marker(&text) {
         Some(at) => &text[at..],
         None if text.trim().is_empty() => {
             return Earlier {
@@ -183,11 +182,11 @@ pub fn earlier(stream: &[u8]) -> Earlier {
         wired: false,
     };
     for line in boot.lines() {
-        if line.contains(RESTART) {
+        if log_names::holds_own(line, RESTART) {
             earlier.ending = Ending::Restart;
-        } else if line.contains(POWER_OFF) {
+        } else if log_names::holds_own(line, POWER_OFF) {
             earlier.ending = Ending::PowerOff;
-        } else if line.contains(STOPPED) {
+        } else if log_names::holds_own(line, STOPPED) {
             earlier.ending = Ending::Stopped;
         }
         match Record::parse(line) {

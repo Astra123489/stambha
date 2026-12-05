@@ -334,7 +334,7 @@ fn start(handoff: u64) -> Started {
     crate::status::replay(&handoff.history[..handoff.history_bytes]);
     crate::host_inventory::restore(&handoff.host[..handoff.host_bytes.min(handoff.host.len())]);
     output::arguments(format_args!(
-        "STELA SYSTEM ENGINE window={:#x} placement={:?} tsc_hz={} guest_ranges={} \
+        "STAMBHA SYSTEM ENGINE window={:#x} placement={:?} tsc_hz={} guest_ranges={} \
          heap={}M code={}M pool={}M\n",
         layout::window(),
         handoff.placement,

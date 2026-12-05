@@ -144,8 +144,8 @@ pub fn device_skips() -> Skips {
 /// bytes read are parsed only as each boot's marker line comes, so a long
 /// last boot costs its read once, not a parse a chunk.
 fn read_device_skips(device: &mut dyn BlockDevice) {
-    let marker = device_starts::BOOT.as_bytes();
-    let read = boot_log::read_newest_marked(device, 64 * 1024, marker, device_starts::settled);
+    let markers = &device_starts::BOOTS;
+    let read = boot_log::read_newest_marked(device, 64 * 1024, markers, device_starts::settled);
     let Ok(newest) = read else {
         output::arguments(format_args!(
             "BOOT LOG FILE unreadable for its device-start record: no device is skipped\n"

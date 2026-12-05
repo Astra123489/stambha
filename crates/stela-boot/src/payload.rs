@@ -82,7 +82,7 @@ pub fn run(options: Vec<u8>) -> Result<Vec<u8>> {
         ));
     }
     output::arguments(format_args!(
-        "STELA PAYLOAD VERIFIED members={} bytes={}; nothing was written\n",
+        "STAMBHA PAYLOAD VERIFIED members={} bytes={}; nothing was written\n",
         subset.members.len(),
         subset.total_bytes()
     ));
