@@ -3651,6 +3651,11 @@ pub(super) fn serve(
             (Some(_), Some(function)) => display::Shown::By(function),
         };
         let wanted = screen.unwrap_or((0, 0));
+        // The level the GPU driver's own backlight holds as it started,
+        // before the display is taken, for [`panel_brightness`]'s line.
+        if let Ok(props) = client::backlight_props() {
+            BACKLIGHT_STARTED.store(u64::from(props.level) + 1, Ordering::Relaxed);
+        }
         display::take(wanted, shown, size);
         let failed = gate::open_service();
         // A stop in a fallback's start stores the USB's log, as one in the
@@ -3916,6 +3921,34 @@ fn report_drawer(errors: &[(usize, String)]) {
     ));
 }
 
+/// The level the GPU driver's own `BACKLIGHT_RAW` device held before the
+/// display was taken, plus one; zero where none was read ([`serve`]).
+#[cfg(feature = "nvk")]
+static BACKLIGHT_STARTED: AtomicU64 = AtomicU64::new(0);
+
+/// One line of the built-in panel's backlight as the GPU driver brought it
+/// up: the driver that owns it, its level before the display was taken and
+/// after, and its maximum, read from the device's properties alone. Fennec's
+/// laptops went to the lowest brightness as the GPU started, and no line
+/// said which driver set what.
+#[cfg(feature = "nvk")]
+fn report_backlight() {
+    let started = BACKLIGHT_STARTED.load(Ordering::Relaxed).checked_sub(1);
+    let line = match client::backlight_props() {
+        Ok(props) => stela_boot_core::panel_backlight::report(
+            Some(stela_boot_core::panel_backlight::Raw {
+                name: props.name(),
+                owner: props.owner(),
+                max: props.max,
+            }),
+            started.map(|level| level as u32),
+            props.level,
+        ),
+        Err(_) => stela_boot_core::panel_backlight::report(None, None, 0),
+    };
+    output::arguments(format_args!("{line}\n"));
+}
+
 /// When a GPU's display shows on a laptop's built-in panel, set the panel's
 /// brightness through ACPI video, as Linux's ACPI video driver does when it
 /// registers the panel's backlight, which nouveau asks of it where it has
@@ -3934,6 +3967,7 @@ pub(super) fn panel_brightness(
         if !display::panel_shown() {
             return;
         }
+        report_backlight();
         // With `--panel-backlight`, prefer the GPU driver's own `BACKLIGHT_RAW`
         // device (e.g. `amdgpu_bl0` for eDP DPCD AUX OLED panels where ACPI
         // `_BCM` is a no-op). Without it nothing here reads or raises it.
