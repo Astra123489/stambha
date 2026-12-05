@@ -57,6 +57,9 @@ const IO_CAPABILITY_REQUEST: u8 = 0x31;
 const IO_CAPABILITY_RESPONSE: u8 = 0x32;
 const USER_CONFIRMATION_REQUEST: u8 = 0x33;
 const SIMPLE_PAIRING_COMPLETE: u8 = 0x36;
+const ROLE_CHANGE: u8 = 0x12;
+const MODE_CHANGE: u8 = 0x14;
+const SYNCHRONOUS_CONNECTION_COMPLETE: u8 = 0x2c;
 /// The link key Just Works gives in the tests, and its type (unauthenticated
 /// P-192).
 pub const LINK_KEY: [u8; 16] = [0x5a; 16];
@@ -330,6 +333,10 @@ pub struct Chip {
     pub hold_acl: bool,
     /// The random address the host set.
     pub random_address: Option<[u8; 6]>,
+    /// The peer's IO capability, OOB flag and authentication requirements,
+    /// which its IO Capability Response gives: a keyboard's NoInputNoOutput
+    /// by default, a phone's DisplayYesNo with MITM protection.
+    pub peer_io: [u8; 3],
 }
 
 impl Chip {
@@ -366,6 +373,7 @@ impl Chip {
             accept_list: 8,
             hold_acl: false,
             random_address: None,
+            peer_io: [0x03, 0x00, 0x00],
         }
     }
 
@@ -418,9 +426,15 @@ impl Chip {
 
     /// `peer` asks to connect: a Connection Request now.
     pub fn incoming(&mut self, peer: [u8; 6], class: [u8; 3]) {
+        self.incoming_link(peer, class, 0x01);
+    }
+
+    /// `peer` asks for a link of `link` type (0 SCO, 1 ACL, 2 eSCO): a
+    /// Connection Request now.
+    pub fn incoming_link(&mut self, peer: [u8; 6], class: [u8; 3], link: u8) {
         let mut p = peer.to_vec();
         p.extend_from_slice(&class);
-        p.push(0x01);
+        p.push(link);
         self.schedule(0, Tag::Connection, event(CONNECTION_REQUEST, &p));
     }
 
@@ -703,7 +717,7 @@ impl Chip {
             // the host confirms.
             0x042b => {
                 let mut response = p[..6].to_vec();
-                response.extend_from_slice(&[0x03, 0x00, 0x00]);
+                response.extend_from_slice(&self.peer_io);
                 self.schedule(
                     RESPONSE,
                     Tag::Connection,
@@ -756,6 +770,55 @@ impl Chip {
             0x080c | 0x0c36 => self.ok(opcode, &[p[0], p[1], 0, 0]),
             0x080d | 0x0c37 | 0x201a | 0x201b => self.ok(opcode, &[p[0], p[1]]),
             0x041b | 0x041d | 0x041f | 0x2013 | 0x2016 | 0x040f => {
+                vec![self.status(opcode, SUCCESS)]
+            }
+            // An audio link's settings and reads: its handle, then zeros.
+            0x0c28 | 0x0811 | 0x0c08 => self.ok(opcode, &[p[0], p[1]]),
+            0x0c27 | 0x1401 => self.ok(opcode, &[p[0], p[1], 0, 0]),
+            0x0c2d | 0x1403 => self.ok(opcode, &[p[0], p[1], 0]),
+            0x1406 => {
+                let mut r = vec![p[0], p[1], 1];
+                r.extend_from_slice(&[0xff; 10]);
+                self.ok(opcode, &r)
+            }
+            // Sniff Mode and Exit Sniff Mode: a Mode Change (sniff 2,
+            // active 0) with the interval.
+            0x0803 | 0x0804 => {
+                let handle = u16::from_le_bytes([p[0], p[1]]);
+                if self.by_handle(handle).is_none() {
+                    return vec![self.status(opcode, UNKNOWN_CONNECTION)];
+                }
+                let mode = if opcode == 0x0803 { 2 } else { 0 };
+                let mut change = vec![SUCCESS, p[0], p[1], mode];
+                change.extend_from_slice(if mode == 2 { &p[2..4] } else { &[0, 0] });
+                self.schedule(RESPONSE, Tag::Connection, event(MODE_CHANGE, &change));
+                vec![self.status(opcode, SUCCESS)]
+            }
+            // Switch Role: a Role Change to the role asked.
+            0x080b => {
+                let Some(connection) = self.by_peer(&p[..6]) else {
+                    return vec![self.status(opcode, UNKNOWN_CONNECTION)];
+                };
+                let mut change = vec![SUCCESS];
+                change.extend_from_slice(&connection.peer);
+                change.push(p[6]);
+                self.schedule(RESPONSE, Tag::Connection, event(ROLE_CHANGE, &change));
+                vec![self.status(opcode, SUCCESS)]
+            }
+            0x0807 | 0x0810 | 0x0415 | 0x0c53 => vec![self.status(opcode, SUCCESS)],
+            0x0433 | 0x0c60 => self.ok(opcode, &p[..6]),
+            // Reject Synchronous Connection Request: the voice link the
+            // peer asked for completes with the reason.
+            0x042a => {
+                let mut complete = vec![p[6], 0, 0];
+                complete.extend_from_slice(&p[..6]);
+                // eSCO, no intervals or lengths, transparent air mode.
+                complete.extend_from_slice(&[0x02, 0, 0, 0, 0, 0, 0, 0x03]);
+                self.schedule(
+                    RESPONSE,
+                    Tag::Connection,
+                    event(SYNCHRONOUS_CONNECTION_COMPLETE, &complete),
+                );
                 vec![self.status(opcode, SUCCESS)]
             }
             // LE Create Connection: an advertiser in range connects.

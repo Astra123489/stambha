@@ -439,3 +439,219 @@ fn a_bus_reset_forgets_the_connections_until_the_next_reset() {
     assert!(rig.chip.connections.is_empty());
     assert_eq!(rig.hci.fallback(), None);
 }
+
+/// The answer to `opcode` in `events` succeeded: a Command Status of 0, or
+/// a Command Complete of status 0.
+fn succeeded(events: &[Vec<u8>], opcode: u16) -> bool {
+    events.iter().any(|e| {
+        answers(e, opcode)
+            && match e[0] {
+                0x0f => e[2] == 0,
+                _ => e[5] == 0,
+            }
+    })
+}
+
+/// A phone, both ways, with numeric comparison as phones pair (both sides
+/// DisplayYesNo, MITM protection). macOS makes the Mac discoverable and
+/// connectable (its class, extended inquiry response and Write Scan Enable
+/// of inquiry and page scan reach the controller), the phone connects in:
+/// its Connection Request reaches macOS, which accepts; the link key
+/// request, IO capabilities both ways, the value to compare, the
+/// confirmation, the link key and the phone's encryption all cross. macOS
+/// keeps the link as it keeps a phone's: role discovery, sniff and back.
+/// Then macOS finds a second phone by inquiry, pages it and pairs the same
+/// way. No vendor command reaches the controller and the bridge never
+/// falls back; the log names each step and never the value compared.
+#[test]
+fn a_phone_finds_the_mac_and_pairs_with_numeric_comparison_both_ways() {
+    let other = Responder::new(9, "Phone", true);
+    let mut chip = Chip::new();
+    chip.air = vec![other.clone()];
+    chip.peer_io = [0x01, 0x00, 0x05];
+    let mut rig = Rig::started(chip);
+    rig.hci.take_notes();
+    // Discoverable and connectable: a computer's class, a name in the EIR.
+    let mut eir = vec![0u8; 241];
+    eir[..6].copy_from_slice(&[5, 0x09, b'M', b'a', b'c', b'!']);
+    for command in [
+        packet(0x0c24, &[0x0c, 0x01, 0x38]),
+        packet(0x0c52, &[[1].as_slice(), &eir[..240]].concat()),
+        packet(0x0c1a, &[0x03]),
+    ] {
+        let answer = rig.command(&command);
+        assert!(succeeded(&answer, opcode(&command)), "{answer:02x?}");
+        assert_eq!(rig.chip.received.last(), Some(&command));
+    }
+    // The phone connects in, and pairs.
+    let phone = [0x66, 0x55, 0x44, 0x33, 0x22, 0x02];
+    rig.chip.incoming(phone, [0x0c, 0x02, 0x5a]);
+    assert_eq!(codes(&rig.run(2)), [0x04]);
+    let mut events = rig.command(&address_command(0x0409, phone, &[0x01]));
+    events.extend(rig.run(30));
+    let handle = u16::from_le_bytes([find(&events, 0x03)[3], find(&events, 0x03)[4]]);
+    rig.chip.inject([[0x17, 6].as_slice(), &phone].concat());
+    assert_eq!(codes(&rig.run(2)), [0x17]);
+    let mut events = rig.command(&address_command(0x040c, phone, &[]));
+    events.extend(rig.run(30));
+    assert_eq!(codes(&events[1..]), [0x31], "IO Capability Request");
+    let mut events = rig.command(&address_command(0x042b, phone, &[0x01, 0x00, 0x05]));
+    events.extend(rig.run(30));
+    assert_eq!(codes(&events[1..]), [0x32, 0x33]);
+    assert_eq!(
+        find(&events, 0x32)[8..11],
+        [0x01, 0x00, 0x05],
+        "DisplayYesNo"
+    );
+    let compare = find(&events, 0x33);
+    assert_eq!(
+        compare[8..12],
+        chip::VALUE.to_le_bytes(),
+        "the value to compare"
+    );
+    let mut events = rig.command(&address_command(0x042c, phone, &[]));
+    events.extend(rig.run(30));
+    assert_eq!(codes(&events[1..]), [0x36, 0x18, 0x06]);
+    rig.chip.inject(vec![0x08, 4, 0, handle as u8, 0, 1]);
+    assert_eq!(rig.run(2), [vec![0x08, 4, 0, handle as u8, 0, 1]]);
+    // The phone's link: its role, then sniff and back to active.
+    let events = rig.command(&handle_command(0x0809, handle, &[]));
+    assert!(succeeded(&events, 0x0809));
+    let sniff = handle_command(0x0803, handle, &[0x20, 0x03, 0x10, 0x00, 0x04, 0, 0x01, 0]);
+    let mut events = rig.command(&sniff);
+    events.extend(rig.run(30));
+    assert!(succeeded(&events, 0x0803));
+    assert_eq!(find(&events, 0x14)[2..6], [0, handle as u8, 0, 2], "sniff");
+    let mut events = rig.command(&handle_command(0x0804, handle, &[]));
+    events.extend(rig.run(30));
+    assert_eq!(find(&events, 0x14)[2..6], [0, handle as u8, 0, 0], "active");
+    // macOS finds the other phone and pairs with it.
+    let mut events = rig.command(&INQUIRY);
+    events.extend(rig.run(30));
+    assert!(
+        events
+            .iter()
+            .any(|e| e[0] == 0x2f && e[3..9] == other.address),
+        "{events:02x?}"
+    );
+    let second = rig.connect(other.address);
+    let mut events = rig.command(&handle_command(0x0411, second, &[]));
+    events.extend(rig.run(30));
+    assert_eq!(codes(&events[1..]), [0x17]);
+    rig.command(&address_command(0x040c, other.address, &[]));
+    rig.run(30);
+    let mut events = rig.command(&address_command(0x042b, other.address, &[1, 0, 0x05]));
+    events.extend(rig.run(30));
+    assert_eq!(codes(&events[1..]), [0x32, 0x33]);
+    let mut events = rig.command(&address_command(0x042c, other.address, &[]));
+    events.extend(rig.run(30));
+    assert_eq!(codes(&events[1..]), [0x36, 0x18, 0x06]);
+    assert_eq!(rig.hci.fallback(), None);
+    assert!(rig.chip.opcodes().iter().all(|&op| !policy::vendor(op)));
+    let notes = rig.notes().join("\n");
+    for step in [
+        "pair: write scan enable value=3",
+        "pair: connection request peer=02:22:33:..:..:66",
+        "pair: io capability response peer=02:22:33:..:..:66 io=1",
+        "link: sniff mode handle=0x000b",
+        "link: mode change status=0x00 handle=0x000b mode=sniff",
+        "link: mode change status=0x00 handle=0x000b mode=active",
+    ] {
+        assert!(notes.contains(step), "{step} in\n{notes}");
+    }
+    assert!(!notes.contains("e240") && !notes.contains("123456"));
+}
+
+/// Headphones play music. macOS pages them and keeps the audio link as it
+/// keeps one (out of sniff, its role, its flush timeout, the link's
+/// quality, power and channel map), each command reaching the controller
+/// and answered in its shape. Then the A2DP media channel streams an SBC
+/// stream at 342 kbit/s, 64 packets of 676 bytes a second, for three
+/// seconds: as bluetoothd's flow control sends them, under the 6 buffers
+/// the guest read, every packet reaches the controller whole and in order,
+/// none waits more than a few service turns, and each one's buffer comes
+/// back. A voice link the headset asks for is refused on the controller
+/// and macOS never sees it, so the headset stays one for music.
+#[test]
+fn headphones_play_music_through_the_lent_controller() {
+    let headset = Responder::new(4, "Headphones", true);
+    let peer = headset.address;
+    let mut chip = Chip::new();
+    chip.air = vec![headset];
+    let mut rig = Rig::started(chip);
+    rig.hci.take_notes();
+    let handle = rig.connect(peer);
+    for command in [
+        handle_command(0x0804, handle, &[]),
+        address_command(0x080b, peer, &[0x00]),
+        handle_command(0x0c28, handle, &[0x20, 0x00]),
+        handle_command(0x0c27, handle, &[]),
+        handle_command(0x0811, handle, &[0, 0, 0, 0, 0, 0]),
+        handle_command(0x1403, handle, &[]),
+        handle_command(0x0c2d, handle, &[0]),
+        handle_command(0x1406, handle, &[]),
+        handle_command(0x1401, handle, &[]),
+        handle_command(0x0c08, handle, &[]),
+    ] {
+        let op = opcode(&command);
+        let mut events = rig.command(&command);
+        events.extend(rig.run(30));
+        assert!(succeeded(&events, op), "{op:#06x}: {events:02x?}");
+        assert!(rig.chip.received.contains(&command), "{op:#06x}");
+    }
+    let mut credits = 6usize;
+    let (mut produced, mut waiting) = (Vec::new(), alloc::collections::VecDeque::new());
+    let mut longest_wait = 0;
+    for turn in 0..3000usize {
+        if turn * 64 / 1000 >= produced.len() {
+            let sequence = produced.len() as u8;
+            let media = l2cap(handle, 0x0041, &[sequence; 668]);
+            produced.push(media.clone());
+            waiting.push_back((turn, media));
+        }
+        while credits > 0
+            && let Some((made, media)) = waiting.pop_front()
+        {
+            longest_wait = longest_wait.max(turn - made);
+            rig.acl_out(&media);
+            credits -= 1;
+        }
+        for event in rig.run(1) {
+            if let [0x13, _, count, ref pairs @ ..] = event[..] {
+                for pair in pairs.chunks(4).take(usize::from(count)) {
+                    assert_eq!(u16::from_le_bytes([pair[0], pair[1]]), handle);
+                    credits += usize::from(u16::from_le_bytes([pair[2], pair[3]]));
+                }
+            }
+        }
+    }
+    rig.run(50);
+    assert_eq!(produced.len(), 192);
+    assert_eq!(rig.chip.acl, produced, "whole and in order");
+    assert!(longest_wait <= 3, "waited {longest_wait} turns");
+    let bits: usize = produced.iter().map(|p| (p.len() - 8) * 8).sum();
+    assert!(bits / 3 >= 340_000, "{} kbit/s", bits / 3000);
+    let counters = rig.hci.bridge_counters().unwrap();
+    assert_eq!(
+        (counters.acl.dropped_out, counters.acl.packets_out),
+        (0, 192)
+    );
+    // The headset asks for a voice link: refused, unseen.
+    rig.chip.incoming_link(peer, [0x04, 0x04, 0x24], 0x02);
+    let events = rig.run(30);
+    assert!(
+        events.iter().all(|e| e[0] != 0x04 && e[0] != 0x2c),
+        "{events:02x?}"
+    );
+    let mut reject = peer.to_vec();
+    reject.push(0x0d);
+    assert_eq!(rig.chip.received.last(), Some(&packet(0x042a, &reject)));
+    assert_eq!(rig.hci.fallback(), None);
+    let notes = rig.notes().join("\n");
+    assert!(notes.contains("voice: "), "{notes}");
+    assert!(
+        notes.contains("link: exit sniff mode handle=0x000b"),
+        "{notes}"
+    );
+    assert!(notes.contains("data: "), "{notes}");
+}
