@@ -7868,7 +7868,8 @@ fn a_data_partition_out_of_reach_is_named_and_never_offered_a_repair() {
         "{shown}"
     );
     assert!(
-        shown.contains("STELA volume") && shown.contains("is not mounted"),
+        shown.contains("STAMBHA (STELA on older sticks) volume")
+            && shown.contains("is not mounted"),
         "{shown}"
     );
     // `stela status` and `stela repair` say the same and write nothing,

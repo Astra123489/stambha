@@ -297,13 +297,13 @@ pub(super) fn reach(host: &dyn Host, esp: &Path) -> Result<PathBuf> {
         Search::Found(volume, _) => Ok(volume),
         Search::Missing { usb, reasons } if reasons.is_empty() => bail!(
             "the stick's {} volume, which holds macOS and its boot files, is missing from {usb}",
-            super::create::USB_VOLUME
+            super::create::USB_VOLUME_NAMED
         ),
         Search::Missing { reasons, .. } => bail!(
             "the stick's {} volume, which holds macOS and its boot files, is not mounted, and \
              stambha could not mount it:\n{reasons}Mount it, or plug the stick in again, and run \
              stambha again",
-            super::create::USB_VOLUME
+            super::create::USB_VOLUME_NAMED
         ),
     }
 }
