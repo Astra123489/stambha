@@ -1206,7 +1206,7 @@ pub const DEVICE_START_US: u64 = 30_000_000;
 /// Said when an xHCI controller died as its devices started and was reset
 /// and attached a second time.
 const XHCI_RESTARTED: &str = "xHCI: the controller stopped answering while its devices started; \
-                              Stela reset it and looked for its devices again";
+                              Stambha reset it and looked for its devices again";
 
 /// Said when the second attachment of an xHCI controller died as well.
 const XHCI_DIED_AGAIN: &str = "xHCI: the controller stopped answering again after its reset; \
@@ -1218,7 +1218,7 @@ const NO_WIFI_NETWORK: &str =
 
 /// Said when an RTL8852CE's MAC was found powered on.
 const RTW89_WAS_ON: &str =
-    "RTL8852CE: its MAC was left powered on; Stela powered it off before taking the device over";
+    "RTL8852CE: its MAC was left powered on; Stambha powered it off before taking the device over";
 
 /// Said, with why, of an RTL8852CE whose Bus Master stayed set after its
 /// attach failed.
@@ -2562,7 +2562,7 @@ pub unsafe fn probe_observed(
                         address,
                         Warning::Message(
                             "e1000e: the PHY did not leave its low-power state when asked; \
-                             Stela went on to its PHY checks, as Linux does",
+                             Stambha went on to its PHY checks, as Linux does",
                         ),
                     ));
                 }
@@ -4989,7 +4989,7 @@ mod tests {
         assert_eq!(
             warnings,
             [
-                "HOST WARNING pci=0000:03:00.0: RTL8852CE: its MAC was left powered on; Stela \
+                "HOST WARNING pci=0000:03:00.0: RTL8852CE: its MAC was left powered on; Stambha \
                  powered it off before taking the device over",
                 "HOST WARNING pci=0000:03:00.0: RTL8852CE firmware running: cut 2, firmware \
                  0.27.56.14, MAC 00:e0:4c:..:..:c0, secure boot off, MAC init done, LTR on, \
@@ -5047,7 +5047,7 @@ mod tests {
         assert_eq!(
             warnings,
             [
-                "HOST WARNING pci=0000:03:00.0: RTL8852CE: its MAC was left powered on; Stela \
+                "HOST WARNING pci=0000:03:00.0: RTL8852CE: its MAC was left powered on; Stambha \
               powered it off before taking the device over"
             ]
         );
