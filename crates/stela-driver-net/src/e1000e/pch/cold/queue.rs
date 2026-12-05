@@ -61,6 +61,9 @@ const TADV: u32 = 0x382c;
 const TARC: u32 = 0x3840;
 const QUEUE_STRIDE: u32 = 0x100;
 const MANC: u32 = 0x5820;
+/// The PCI configuration word holding the cache line size (low byte, in
+/// dwords) and the latency timer.
+const PCI_CACHE_LINE: u16 = 0x0c;
 /// The MAC's statistics registers a state line gives (`e1000e_update_stats`
 /// names), each clearing when read: frames received good, broadcast and
 /// multicast, missed for lack of room, met with no free buffer, and with a
@@ -102,7 +105,6 @@ const NFS_DISABLE: u32 = (1 << 6) | (1 << 7);
 const EXTENDED_RX: u32 = 1 << 15;
 const VALID_ADDRESS: u32 = 1 << 31;
 const TX_POLICY: u32 = (1 << 24) | (1 << 22) | (1 << 16) | 31;
-const RX_POLICY: u32 = (1 << 16) | (4 << 8) | 8;
 const RECEIVE_POLICY: u32 = ENABLE | (1 << 4) | (1 << 15);
 const TRANSMIT_POLICY: u32 = ENABLE | super::PAD_SHORT | (15 << 4) | (63 << 12) | (1 << 24);
 const RX_DONE: u32 = 1;
@@ -382,8 +384,11 @@ impl<R: Registers + nvm::Registers, D: Delay + Clone + 'static> Ethernet<R, D> {
             self.controller.write(head, 0)?;
             self.controller.write(tail, 0)?;
         }
-        self.controller.write(RXDCTL, RX_POLICY)?;
-        self.controller.write(RXDCTL + QUEUE_STRIDE, RX_POLICY)?;
+        // RXDCTL keeps the thresholds the reset gave it, as Linux e1000e
+        // keeps them on every PCH MAC (no ICH8 profile sets
+        // FLAG2_DMA_BURST, the only path that writes it). Thresholds in
+        // cache lines left an I219-V7 (8086:15bc) taking frames into its
+        // buffer and writing none back.
         let tx_policy = self.controller.read(TXDCTL)?;
         self.controller.write(TXDCTL + QUEUE_STRIDE, tx_policy)?;
         for at in [RDTR, RADV, TIDV, TADV] {
@@ -721,8 +726,9 @@ impl<R: Registers + nvm::Registers, D: Delay + Clone + 'static> Ethernet<R, D> {
     }
     /// The rings as the driver and the MAC hold them, and the MAC's own
     /// frame counts since the last state line (its statistics registers
-    /// clear when read, and nothing else reads them), with RCTL, TCTL,
-    /// MANC and whether the station address is valid, never the address:
+    /// clear when read, and nothing else reads them), with RXDCTL and the
+    /// PCI cache line size, RCTL, TCTL, MANC and whether the station
+    /// address is valid, never the address:
     /// `good_tx` is what reached the wire, so a network that never answers
     /// is told from frames that never left. Nothing past the driver's own
     /// indices while a link change holds the controller or it is stopped.
@@ -749,6 +755,12 @@ impl<R: Registers + nvm::Registers, D: Delay + Clone + 'static> Ethernet<R, D> {
             ("rx_tail", RDT),
         ] {
             line += &format!(" {name}={}", shown(self.controller.read(at).ok()));
+        }
+        // The receive queue's thresholds, and the PCI cache line size
+        // that sizes them when their granularity is cache lines.
+        line += &format!(" rxdctl={}", words(self.controller.read(RXDCTL).ok()));
+        if let Some(word) = self.controller.config_word(PCI_CACHE_LINE) {
+            line += &format!(" pci_cache_line={:#04x}", word & 0xff);
         }
         line += " counted";
         for (name, at) in STATISTICS {
