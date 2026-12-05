@@ -148,6 +148,10 @@ const DUMPED_SWAPS: u32 = 2;
 /// the screen shows as it goes dark and lights again, which a glitch after
 /// a wake (dev64's Iris Xe, 2026-12-04) left the log without.
 pub const POWER_TRACED_SWAPS: u32 = 8;
+/// The method the AP calls as its last IOMFB client closes: WindowServer
+/// exiting, by a crash, a kill or a logout. Logged at every call
+/// ([`Log::Call`]).
+pub const CLIENT_CLOSE: &str = "last_client_close_dcp";
 /// How many new layer shapes are logged ([`Log::Placement`]).
 const PLACEMENTS: u32 = 64;
 /// How many distinct swap surface layouts are reported and remembered; one
@@ -2133,10 +2137,17 @@ impl Service for Methods {
         });
         self.pacing.calls = self.pacing.calls.saturating_add(1);
         let first = self.called.insert(tag);
+        // The first IOMFB client's open and the last one's close (WindowServer
+        // starting, and exiting however it exits) are logged every time:
+        // the session's line counts the closes, and italiano's WindowServer,
+        // stopped after a 31 s stall, left no other trace.
+        let lifecycle = row.is_some_and(|row| {
+            row.class == AP && matches!(row.name, "first_client_open" | CLIENT_CLOSE)
+        });
         let logged = if swap {
             self.trace_swap(self.started.back().map_or(self.next_swap, |&(id, _)| id))
         } else {
-            self.trace_swaps || first
+            self.trace_swaps || first || lifecycle
         };
         let entry = Log::Call {
             tag,
@@ -2495,7 +2506,7 @@ impl Service for Methods {
                 self.clients += 1;
                 Ok(Step::Return(Vec::new()))
             }
-            (AP, "last_client_close_dcp") => {
+            (AP, CLIENT_CLOSE) => {
                 self.clients = self.clients.saturating_sub(1);
                 let packed = Packed::new().u32(0).finish(output);
                 self.reply(tag, packed)
