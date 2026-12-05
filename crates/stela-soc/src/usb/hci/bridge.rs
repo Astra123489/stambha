@@ -52,8 +52,19 @@
 //!   its pairings are bound to. A Write BD_ADDR of the guest is the
 //!   module's alone (no vendor command reaches the controller); bluetoothd
 //!   26B123 was never seen to send one.
+//! - Headphones and phones ride on milestone 3's connections: music
+//!   (A2DP) and a phone's profiles are their ACL data. Their links' sniff,
+//!   role switch, flushing and reads are lent (`policy::LENT`). A voice
+//!   link (SCO, eSCO) a peer asks for is not carried: the function has no
+//!   synchronous pipe, so the bridge rejects the request on the controller
+//!   itself, at once, with Limited Resources, and the guest never sees the
+//!   request or the link's end. macOS keeps a headset for music, without
+//!   its microphone, and nothing waits for the Connection Accept Timeout.
+//!   The guest itself asks for none: no voice command or feature is shown.
 //! - Each pairing step that crosses the bridge is a line of its log
-//!   ([`notes`]), its peer's address masked and no secret named.
+//!   ([`notes`]), its peer's address masked and no secret named, as are a
+//!   link's sniff and role changes, each voice link refused, and the
+//!   connections' data at each fourfold.
 //! - The owner carries packets to and from the controller through a
 //!   [`Link`] and the [`HostController`] trait.
 use super::model::Model;
@@ -135,6 +146,14 @@ pub enum Cause {
 /// command between, bluetoothd's process restarting once all boot).
 pub const RESTARTS: u64 = 2;
 
+/// Refused voice links whose end the bridge waits for, to keep from the
+/// guest; an older one's end, should it come later, reaches the guest,
+/// which ignores a link it never knew.
+const REFUSED_VOICE: usize = 8;
+
+/// The guest's ACL packets sent at which the first data line is logged.
+pub const DATA_NOTED: u64 = 64;
+
 /// [`DEADLINE`] in milliseconds, as the log says it.
 pub const DEADLINE_MS: u64 = DEADLINE * 1000 / FREQUENCY_HZ;
 
@@ -214,6 +233,9 @@ pub struct Counters {
     pub connections: usize,
     /// Connections the fallback ended for the guest.
     pub connections_ended: u64,
+    /// Voice links (SCO, eSCO) peers asked for, which the bridge refused
+    /// on the controller: the function carries no synchronous data.
+    pub voice_refused: u64,
 }
 
 /// What the controller does for the command in flight.
@@ -223,6 +245,9 @@ enum Kind {
     Forward(policy::Forward),
     /// The guest's LE scan change, in the controller's steps.
     Scan(scan::Steps),
+    /// The bridge's own command (a voice link's refusal): the guest never
+    /// asked, so its answer, or a fallback, gives the guest nothing.
+    Own,
 }
 
 /// The forwarded command in flight.
@@ -291,6 +316,14 @@ pub struct Bridge {
     /// The pairing log until taken, and the lines it had this boot.
     notes: Vec<Note>,
     noted: usize,
+    /// The bridge's own commands waiting for their turn, which come before
+    /// the guest's: a refused peer waits on the Connection Accept Timeout.
+    own: VecDeque<ChipCommand>,
+    /// Peers whose voice link the bridge refused, until the link's end,
+    /// which the guest never sees, came.
+    refused_voice: VecDeque<[u8; 6]>,
+    /// The guest's packets sent at which the next data line is logged.
+    data_noted: u64,
     counters: Counters,
 }
 
@@ -315,6 +348,8 @@ const INQUIRY_COMPLETE: u8 = 0x01;
 const CONNECTION_COMPLETE: u8 = 0x03;
 const DISCONNECTION_COMPLETE: u8 = 0x05;
 const REMOTE_NAME_REQUEST_COMPLETE: u8 = 0x07;
+const CONNECTION_REQUEST: u8 = 0x04;
+const SYNCHRONOUS_CONNECTION_COMPLETE: u8 = 0x2c;
 const LE_META: u8 = 0x3e;
 const LE_CONNECTION_COMPLETE: u8 = 0x01;
 const LE_ENHANCED_CONNECTION_COMPLETE: u8 = 0x0a;
@@ -434,6 +469,9 @@ impl Bridge {
             acl: acl::Acl::default(),
             notes: Vec::new(),
             noted: 0,
+            own: VecDeque::new(),
+            refused_voice: VecDeque::new(),
+            data_noted: DATA_NOTED,
             counters: Counters::default(),
         }
     }
@@ -478,6 +516,7 @@ impl Bridge {
             self.scan.uncertain();
         }
         self.backlog.clear();
+        self.own.clear();
         self.running.clear();
         self.acl.forget();
         self.credits = 1;
@@ -493,6 +532,7 @@ impl Bridge {
             match self.acl.send(packet) {
                 acl::Taken::Queued(sent) => {
                     self.note(notes::smp(true, packet));
+                    self.note_data();
                     return (chip_acl(sent).collect(), false);
                 }
                 acl::Taken::Dropped => {
@@ -560,6 +600,18 @@ impl Bridge {
         if self.noted == notes::NOTES {
             self.notes.push(Note::ended());
         }
+    }
+
+    /// The connections' data line, once the guest's packets sent reach
+    /// [`DATA_NOTED`], then at each fourfold: music streaming to
+    /// headphones shows as these lines.
+    fn note_data(&mut self) {
+        let acl = self.acl.counters();
+        if acl.packets_out < self.data_noted {
+            return;
+        }
+        self.data_noted = acl.packets_out.saturating_mul(4);
+        self.note(Some(notes::data(&acl)));
     }
 
     /// Whether another command can wait for its turn.
@@ -688,15 +740,86 @@ impl Bridge {
         restarted
     }
 
-    /// The commands that waited, until one is in flight again.
+    /// The commands that waited, the bridge's own first, until one is in
+    /// flight again.
     fn next(&mut self, now: u64) -> Vec<Step> {
         let mut steps = Vec::new();
-        while self.pending.is_none()
-            && let Some(packet) = self.backlog.pop_front()
-        {
-            steps.extend(self.start(&packet, now));
+        while self.pending.is_none() {
+            if let Some(command) = self.own.pop_front() {
+                steps.extend(self.start_own(command, now));
+            } else if let Some(packet) = self.backlog.pop_front() {
+                steps.extend(self.start(&packet, now));
+            } else {
+                break;
+            }
         }
         steps
+    }
+
+    /// The bridge's own `command` goes in flight, under the controller's
+    /// credits and the deadline as the guest's do.
+    fn start_own(&mut self, command: ChipCommand, now: u64) -> Vec<Step> {
+        let opcode = command.opcode();
+        let mut pending = Pending {
+            opcode,
+            chip_opcode: opcode,
+            parameters: command.bytes()[3..].to_vec(),
+            kind: Kind::Own,
+            shadow: Vec::new(),
+            deadline: now.saturating_add(DEADLINE),
+            unsent: None,
+        };
+        self.counters.forwarded += 1;
+        let steps = if self.credits == 0 {
+            pending.unsent = Some(command);
+            Vec::new()
+        } else {
+            self.credits -= 1;
+            vec![Step::Chip(command)]
+        };
+        self.pending = Some(pending);
+        steps
+    }
+
+    /// A peer asked for a voice link (`event`, a Connection Request of an
+    /// SCO or eSCO link): the bridge refuses it on the controller, in its
+    /// turn, and the guest never sees it. `None` for any other event.
+    fn refuse_voice(&mut self, event: &[u8], now: u64) -> Option<Vec<Step>> {
+        let [CONNECTION_REQUEST, 10, ref p @ ..] = *event else {
+            return None;
+        };
+        let link = *p.get(9)?;
+        if link == ACL_LINK {
+            return None;
+        }
+        let peer = address_at(p, 0)?;
+        self.counters.voice_refused += 1;
+        self.note(Some(notes::voice_refused(&peer, link)));
+        if self.refused_voice.len() >= REFUSED_VOICE {
+            self.refused_voice.pop_front();
+        }
+        self.refused_voice.push_back(peer);
+        self.own.push_back(policy::reject_voice(peer));
+        Some(self.next(now))
+    }
+
+    /// Whether `event` ends a voice link the bridge refused (its Connection
+    /// Complete of an SCO link, or Synchronous Connection Complete), which
+    /// the guest, never told of the request, does not get.
+    fn ends_refused_voice(&mut self, event: &[u8]) -> bool {
+        let peer = match *event {
+            [CONNECTION_COMPLETE, 11, _, _, _, ref rest @ ..] if rest.get(6) != Some(&ACL_LINK) => {
+                address_at(rest, 0)
+            }
+            [SYNCHRONOUS_CONNECTION_COMPLETE, 17, _, _, _, ref rest @ ..] => address_at(rest, 0),
+            _ => None,
+        };
+        let Some(index) = peer.and_then(|peer| self.refused_voice.iter().position(|r| *r == peer))
+        else {
+            return false;
+        };
+        self.refused_voice.remove(index);
+        true
     }
 
     /// Falls back for good; the guest gets the shadow's answer to the
@@ -724,6 +847,7 @@ impl Bridge {
         now: u64,
     ) -> Vec<Step> {
         self.fallen.get_or_insert(Fallback { opcode, cause });
+        self.own.clear();
         let mut steps = guest(shadow);
         for running in core::mem::take(&mut self.running) {
             let end = match running {
@@ -812,6 +936,7 @@ impl Bridge {
                 Some(_) => self.counters.passed += 1,
                 None => self.counters.dropped += 1,
             }
+            self.note_data();
             return guest(completed.into_iter().collect())
                 .into_iter()
                 .chain(chip_acl(sent))
@@ -819,6 +944,14 @@ impl Bridge {
         }
         if let Some(reports) = scan::reports(event) {
             return self.reports(reports);
+        }
+        if let Some(steps) = self.refuse_voice(event, now) {
+            self.counters.dropped += 1;
+            return steps;
+        }
+        if self.ends_refused_voice(event) {
+            self.counters.dropped += 1;
+            return Vec::new();
         }
         let sent = self.follow(event, now);
         self.note(notes::event(event));
@@ -965,6 +1098,9 @@ impl Bridge {
         let kind = match pending.kind {
             Kind::Forward(kind) => kind,
             Kind::Scan(_) => return self.scan_step(pending, chip, now),
+            // The guest never asked: whatever the controller answered (a
+            // peer that gave up already is refused too), nothing for it.
+            Kind::Own => return self.next(now),
         };
         let shadow = pending.shadow.first().and_then(|e| Completion::of(e));
         match policy::answer(kind, shadow.as_ref(), chip) {

@@ -9,8 +9,15 @@
 //! capabilities and authentication requirements, which say what pairing
 //! the two sides chose and nothing of anyone.
 //!
+//! An audio or phone link's upkeep has its own lines (`link:`): sniff in
+//! and out, role switch, flush timeout, the mode and role changes; a voice
+//! link the bridge refused one (`voice:`); and the connections' data one
+//! (`data:`) at each fourfold of the guest's packets, so a boot log shows
+//! whether music reached the controller.
+//!
 //! Evidence: Bluetooth Core v5.4 Vol 4 Part E 7.1 and 7.8 (commands), 7.7
 //! (events), Vol 3 Part H 3.3-3.6 (SMP codes, IO capabilities, reasons).
+use super::acl;
 use alloc::{format, string::String};
 use core::fmt;
 use stela_contracts::masked::Mac;
@@ -72,6 +79,14 @@ fn command_name(opcode: u16) -> Option<&'static str> {
         0x042f => "user passkey negative reply",
         0x0434 => "io capability negative reply",
         0x0c1a => "write scan enable",
+        0x0803 => "sniff mode",
+        0x0804 => "exit sniff mode",
+        0x0807 => "qos setup",
+        0x080b => "switch role",
+        0x0810 => "flow specification",
+        0x0811 => "sniff subrating",
+        0x0c08 => "flush",
+        0x0c28 => "write automatic flush timeout",
         0x200d => "le create connection",
         0x200e => "le create connection cancel",
         0x2011 => "le accept list add",
@@ -90,6 +105,11 @@ pub fn command(packet: &[u8], status: u8) -> Option<Note> {
     let opcode = u16_at(packet, 0);
     let name = command_name(opcode)?;
     let p = &packet[3..];
+    // A link's upkeep, for audio and phones, is no pairing step.
+    let group = match opcode {
+        0x0803 | 0x0804 | 0x0807 | 0x080b | 0x0810 | 0x0811 | 0x0c08 | 0x0c28 => "link",
+        _ => "pair",
+    };
     let detail = match opcode {
         // An address first, and a plain byte after it for some.
         0x0405 | 0x0408 | 0x040b | 0x040c | 0x040d | 0x040e | 0x042c | 0x042d | 0x042e | 0x042f
@@ -116,6 +136,20 @@ pub fn command(packet: &[u8], status: u8) -> Option<Note> {
             format!(" handle={:#06x}", u16_at(p, 0))
         }
         0x0c1a if !p.is_empty() => format!(" value={}", p[0]),
+        // Sniff Mode: the interval's range, in slots.
+        0x0803 if p.len() >= 6 => format!(
+            " handle={:#06x} interval={}-{} slots",
+            u16_at(p, 0),
+            u16_at(p, 4),
+            u16_at(p, 2)
+        ),
+        0x080b if p.len() >= 7 => format!(" peer={} role={}", peer(&p[..6]), p[6]),
+        0x0c28 if p.len() >= 4 => {
+            format!(" handle={:#06x} timeout={}", u16_at(p, 0), u16_at(p, 2))
+        }
+        0x0804 | 0x0807 | 0x0810 | 0x0811 | 0x0c08 if p.len() >= 2 => {
+            format!(" handle={:#06x}", u16_at(p, 0))
+        }
         0x200d if p.len() >= 13 => format!(
             " filter={} peer_type={} peer={} own_type={}",
             p[4],
@@ -129,7 +163,7 @@ pub fn command(packet: &[u8], status: u8) -> Option<Note> {
         _ => String::new(),
     };
     Some(Note(format!(
-        "pair: {name}{detail}, answered status {status:#04x}"
+        "{group}: {name}{detail}, answered status {status:#04x}"
     )))
 }
 
@@ -204,9 +238,60 @@ pub fn event(event: &[u8]) -> Option<Note> {
             peer(&p[1..7])
         ),
         0x3e => le_event(p)?,
+        0x12 | 0x14 => return link_event(code, p),
         _ => return None,
     };
     Some(Note(format!("pair: {line}")))
+}
+
+/// A link's Role Change or Mode Change line, `p` its parameters.
+fn link_event(code: u8, p: &[u8]) -> Option<Note> {
+    let line = match code {
+        0x12 if p.len() >= 8 => format!(
+            "role change status={:#04x} peer={} role={}",
+            p[0],
+            peer(&p[1..7]),
+            match p[7] {
+                0 => "central",
+                _ => "peripheral",
+            }
+        ),
+        0x14 if p.len() >= 6 => format!(
+            "mode change status={:#04x} handle={:#06x} mode={} interval={} slots",
+            p[0],
+            u16_at(p, 1),
+            match p[3] {
+                0 => "active",
+                1 => "hold",
+                2 => "sniff",
+                _ => "other",
+            },
+            u16_at(p, 4)
+        ),
+        _ => return None,
+    };
+    Some(Note(format!("link: {line}")))
+}
+
+/// The line for a voice link of `link` type (0 SCO, 2 eSCO) that `address`
+/// asked for, which the bridge refused on the controller.
+pub fn voice_refused(address: &[u8], link: u8) -> Note {
+    let kind = match link {
+        0 => "SCO",
+        _ => "eSCO",
+    };
+    Note(format!(
+        "voice: peer={} asked for a voice link ({kind}), for calls or its microphone;          refused, as voice is not carried to macOS yet: it plays music (A2DP) and works          without its microphone",
+        peer(address)
+    ))
+}
+
+/// The line for the connections' data so far.
+pub fn data(acl: &acl::Counters) -> Note {
+    Note(format!(
+        "data: macOS sent {} packets to its connections through the controller ({} pieces),          got {}; dropped {} going out, {} coming in (music to headphones flows this way)",
+        acl.packets_out, acl.to_chip, acl.to_guest, acl.dropped_out, acl.dropped_in
+    ))
 }
 
 /// An LE Meta event's line, `p` from its subevent.

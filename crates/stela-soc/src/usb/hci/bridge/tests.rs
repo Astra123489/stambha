@@ -412,7 +412,18 @@ fn bluetoothds_start_up_through_the_bridge_answers_as_the_model_does() {
                     let expected: Vec<u8> = model.iter().zip(lent).map(|(m, l)| m | l).collect();
                     assert_eq!(g.returns, expected);
                 }
-                0x1003 => assert_eq!(g.returns[0], model[0] | 0x04),
+                // The model's features and those the bridge shows of the
+                // controller's: encryption, and an audio link's packets,
+                // sniff and role switch.
+                0x1003 => {
+                    let shown: Vec<u8> = model
+                        .iter()
+                        .zip(policy::LMP_FEATURES)
+                        .zip(chip::FEATURES)
+                        .map(|((m, a), c)| (m | a) & c)
+                        .collect();
+                    assert_eq!(g.returns, shown);
+                }
                 0x2003 => assert_eq!(g.returns, [1, 0, 0, 0, 0, 0, 0, 0]),
                 // The controller's accept list size.
                 0x200f => assert_eq!(g.returns, [8]),
@@ -1045,8 +1056,8 @@ fn the_lent_commands_are_standard_ones_the_model_lacks() {
 #[test]
 fn malformed_events_and_data_from_the_controller_never_panic() {
     let codes = [
-        0x03, 0x04, 0x05, 0x06, 0x08, 0x13, 0x16, 0x17, 0x18, 0x30, 0x31, 0x32, 0x33, 0x34, 0x36,
-        0x3b, 0x3e,
+        0x03, 0x04, 0x05, 0x06, 0x08, 0x12, 0x13, 0x14, 0x16, 0x17, 0x18, 0x2c, 0x30, 0x31, 0x32,
+        0x33, 0x34, 0x36, 0x3b, 0x3e,
     ];
     for code in codes {
         for length in 0..=24u8 {
@@ -1086,4 +1097,171 @@ fn malformed_events_and_data_from_the_controller_never_panic() {
         bridge.acl(data);
     }
     assert_eq!(bridge.fallen(), None);
+}
+
+/// Music to headphones needs the controller's multi-slot and EDR packets: a
+/// link of one-slot basic-rate packets carries about 170 kbit/s, below an
+/// SBC stream's 328, and bluetoothd asks only for the packet types it reads
+/// the controller has. It manages sniff and role switch on every audio
+/// link. So the guest is shown each of these the controller has, and still
+/// no voice feature (SCO, eSCO, their codecs): the function carries no
+/// synchronous data.
+#[test]
+fn the_guest_is_shown_the_controllers_audio_link_features_and_no_voice() {
+    for mut chip in [Chip::new(), Chip::intel()] {
+        let mut bridge = Bridge::new(ADDRESS);
+        let f = returns(&exchange(&mut bridge, &mut chip, &packet(0x1003, &[])));
+        // 3- and 5-slot packets, encryption, role switch, sniff; EDR ACL
+        // at 2 and 3 Mb/s: both controllers have them.
+        assert_eq!(f[0] & 0xa7, 0xa7, "{f:02x?}");
+        assert_eq!(f[3] & 0x06, 0x06, "{f:02x?}");
+        // And the 3- and 5-slot EDR packets, sniff subrating and pause
+        // encryption, as far as the controller has them.
+        for (octet, shown) in [(0, 0xa7), (3, 0x06), (4, 0x80), (5, 0x07)] {
+            assert_eq!(f[octet] & shown, chip.features[octet] & shown, "{f:02x?}");
+        }
+        // No voice: SCO, HV2, HV3, u-law, A-law (11-15), CVSD and
+        // transparent SCO (16, 19), EV3-EV5 (31-33), EDR eSCO (45-47).
+        assert_eq!(f[1] & 0xf8, 0, "{f:02x?}");
+        assert_eq!(f[2] & 0x09, 0, "{f:02x?}");
+        assert_eq!(f[3] & 0x80, 0, "{f:02x?}");
+        assert_eq!(f[4] & 0x03, 0, "{f:02x?}");
+        assert_eq!(f[5] & 0xe0, 0, "{f:02x?}");
+        // Page 0 of the extended features says the same.
+        let page = returns(&exchange(&mut bridge, &mut chip, &packet(0x1004, &[0])));
+        assert_eq!(page[2..], f[..]);
+    }
+    // A basic-rate controller without them shows none.
+    let mut bare = Chip::new();
+    bare.features[0] &= !0xa3;
+    bare.features[3] &= !0x06;
+    bare.features[4] &= !0x80;
+    bare.features[5] &= !0x07;
+    let mut bridge = Bridge::new(ADDRESS);
+    let f = returns(&exchange(&mut bridge, &mut bare, &packet(0x1003, &[])));
+    assert_eq!(
+        (f[0] & 0xa3, f[3] & 0x06, f[4] & 0x80, f[5] & 0x07),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(bridge.fallen(), None);
+}
+
+/// The commands macOS sends on an audio link and on a phone's are lent:
+/// sniff and its subrating, role switch, the link's flush timeout, flush,
+/// flow specification and QoS, its power, quality, failed contacts and
+/// channel map; a link key change, an encryption refresh, a refused OOB
+/// request and keypress notifications. Each goes to the controller with
+/// its specification's parameter length and comes back in its shape.
+#[test]
+fn audio_and_phone_link_commands_are_lent_in_their_shapes() {
+    use policy::Shape::{Complete, Status};
+    let lent = [
+        (0x0803, 10, Status),
+        (0x0804, 2, Status),
+        (0x0807, 20, Status),
+        (0x080b, 7, Status),
+        (0x0810, 21, Status),
+        (0x0811, 8, Complete { echo: 2, more: 0 }),
+        (0x0c08, 2, Complete { echo: 2, more: 0 }),
+        (0x0c27, 2, Complete { echo: 2, more: 2 }),
+        (0x0c28, 4, Complete { echo: 2, more: 0 }),
+        (0x0c2d, 3, Complete { echo: 2, more: 1 }),
+        (0x1401, 2, Complete { echo: 2, more: 2 }),
+        (0x1403, 2, Complete { echo: 2, more: 1 }),
+        (0x1406, 2, Complete { echo: 2, more: 11 }),
+        (0x0415, 2, Status),
+        (0x0c53, 2, Status),
+        (0x0433, 6, Complete { echo: 6, more: 0 }),
+        (0x0c60, 7, Complete { echo: 6, more: 0 }),
+    ];
+    for (opcode, length, shape) in lent {
+        let command = packet(opcode, &vec![0; length]);
+        let (to_chip, kind) = policy::forward(&command).unwrap_or_else(|| panic!("{opcode:#06x}"));
+        assert_eq!(to_chip.bytes(), command, "{opcode:#06x}");
+        assert_eq!(kind, policy::Forward::Lent(shape), "{opcode:#06x}");
+        assert!(policy::forward(&packet(opcode, &vec![0; length + 1])).is_none());
+    }
+}
+
+/// A peer's voice link, SCO or eSCO (a headset's call audio and
+/// microphone): the function carries no synchronous data, so the bridge
+/// rejects the request on the controller at once, Connection Rejected due
+/// to Limited Resources, and the guest sees neither the request nor the
+/// link's end. macOS keeps the device for music, and nothing waits for the
+/// Connection Accept Timeout. A request that arrives while a command of the
+/// guest's is in flight waits its turn; the guest's next command waits for
+/// the reject; an ACL request reaches the guest as before.
+#[test]
+fn a_peers_voice_link_is_refused_on_the_controller_and_never_reaches_the_guest() {
+    let peer = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+    let request = |link: u8| {
+        let mut event = vec![0x04, 10];
+        event.extend_from_slice(&peer);
+        event.extend_from_slice(&[0x04, 0x04, 0x24, link]);
+        event
+    };
+    let mut reason = peer.to_vec();
+    reason.push(0x0d);
+    let reject = packet(0x042a, &reason);
+    let mut bridge = Bridge::new(ADDRESS);
+    bridge.take_notes();
+    assert_eq!(chip(bridge.chip_event(&request(2), 0)), reject);
+    // The guest's command waits behind the bridge's own.
+    let read = packet(0x1009, &[]);
+    assert!(bridge.command(&read, 1).is_empty());
+    assert_eq!(chip(bridge.chip_event(&status(0x042a, 1, 0), 2)), read);
+    let mut ended = vec![0x2c, 17, 0x0d, 0, 0];
+    ended.extend_from_slice(&peer);
+    ended.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 3]);
+    assert!(events(bridge.chip_event(&ended, 3)).is_empty());
+    assert_eq!(
+        events(bridge.chip_event(&complete(0x1009, 1, 0, &CHIP_ADDRESS), 4)),
+        [complete(0x1009, 1, 0, &CHIP_ADDRESS)]
+    );
+    // An SCO request while a command is in flight: rejected after it.
+    let read = packet(0x1009, &[]);
+    assert_eq!(chip(bridge.command(&read, 5)), read);
+    assert!(bridge.chip_event(&request(0), 6).is_empty());
+    let steps = bridge.chip_event(&complete(0x1009, 1, 0, &CHIP_ADDRESS), 7);
+    assert!(
+        matches!(&steps[..], [Step::Guest(answer), Step::Chip(command)]
+            if *answer == complete(0x1009, 1, 0, &CHIP_ADDRESS) && command.bytes() == reject),
+        "{steps:02x?}"
+    );
+    assert!(events(bridge.chip_event(&status(0x042a, 1, 0), 8)).is_empty());
+    // Its end as a Connection Complete of an SCO link.
+    let mut ended = vec![0x03, 11, 0x0d, 0, 0];
+    ended.extend_from_slice(&peer);
+    ended.extend_from_slice(&[0, 0]);
+    assert!(events(bridge.chip_event(&ended, 9)).is_empty());
+    // An ACL request is the guest's.
+    assert_eq!(events(bridge.chip_event(&request(1), 10)), [request(1)]);
+    assert_eq!(bridge.counters().voice_refused, 2);
+    assert_eq!(bridge.fallen(), None);
+    let notes: Vec<_> = bridge
+        .take_notes()
+        .iter()
+        .map(alloc::string::ToString::to_string)
+        .collect();
+    let voice: Vec<_> = notes.iter().filter(|n| n.starts_with("voice: ")).collect();
+    assert_eq!(voice.len(), 2, "{notes:?}");
+    assert!(voice[0].contains("peer=60:50:40:..:..:10"), "{}", voice[0]);
+    assert!(
+        voice[0].contains("(eSCO)") && voice[1].contains("(SCO)"),
+        "{voice:?}"
+    );
+}
+
+/// A fallback while the bridge's own reject is in flight gives the guest
+/// nothing for it: the guest never asked.
+#[test]
+fn a_fallback_during_a_voice_reject_gives_the_guest_nothing_for_it() {
+    let mut bridge = Bridge::new(ADDRESS);
+    let mut request = vec![0x04, 10, 1, 2, 3, 4, 5, 6, 0x04, 0x04, 0x24, 2];
+    assert_eq!(opcode(&chip(bridge.chip_event(&request, 0))), 0x042a);
+    assert!(events(bridge.advance(DEADLINE)).is_empty());
+    assert_eq!(bridge.fallen().map(|f| f.cause), Some(Cause::Timeout));
+    // Afterwards nothing goes to the controller.
+    request[11] = 0;
+    assert!(bridge.chip_event(&request, DEADLINE + 1).is_empty());
 }
