@@ -1116,6 +1116,24 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         self.jobs.with(|jobs| jobs.active.is_some())
     }
 
+    /// How long the guest call that waited longest for a job still to run,
+    /// queued or running, has waited at `now`, in the platform's ticks: from
+    /// its first `Pending` answer. Zero while no call waits for one; a call
+    /// whose job ran waits for nothing, made again or not.
+    pub fn longest_parked_wait(&self, now: u64) -> u64 {
+        self.jobs.with(|jobs| {
+            jobs.parked
+                .iter()
+                .filter(|parked| {
+                    jobs.running == Some(parked.key)
+                        || jobs.queued.iter().any(|(job, _)| job.key == parked.key)
+                })
+                .map(|parked| now.saturating_sub(parked.at))
+                .max()
+                .unwrap_or(0)
+        })
+    }
+
     /// What jobs did since the last call.
     pub fn take_job_report(&self) -> JobReport {
         self.jobs.with(|jobs| core::mem::take(&mut jobs.report))
@@ -2392,6 +2410,40 @@ mod tests {
             assert_eq!(jobs.running, None);
             assert_eq!(jobs.done.len(), 2);
         });
+    }
+
+    /// italiano's stall: one call parked since tick 100 on a job queued
+    /// behind a long one that runs, another since tick 400 on the running
+    /// one, a third on a job that already ran. The longest wait is the
+    /// first's, then the second's once the queued job is gone, and none
+    /// once nothing it waits for remains.
+    #[test]
+    fn the_longest_parked_wait_counts_calls_whose_job_has_yet_to_run() {
+        let shared = shared();
+        let parked = |key: u8, at: u64| Parked {
+            connection: 1,
+            record: u64::from(key),
+            operation: 0x301,
+            request: 0,
+            key: [key; 32],
+            at,
+        };
+        assert_eq!(shared.longest_parked_wait(1_000), 0);
+        shared.jobs.with(|jobs| {
+            jobs.running = Some([1; 32]);
+            jobs.queued
+                .push_back((Job::new([2; 32], Owner::Backend, || Box::new(())), 100));
+            jobs.parked.push_back(parked(2, 100));
+            jobs.parked.push_back(parked(1, 400));
+            jobs.parked.push_back(parked(3, 50));
+        });
+        assert_eq!(shared.longest_parked_wait(1_000), 900);
+        // A clock read behind a call's park counts no wait.
+        assert_eq!(shared.longest_parked_wait(90), 0);
+        shared.jobs.with(|jobs| jobs.queued.clear());
+        assert_eq!(shared.longest_parked_wait(1_000), 600);
+        shared.jobs.with(|jobs| jobs.running = None);
+        assert_eq!(shared.longest_parked_wait(1_000), 0);
     }
 
     #[test]

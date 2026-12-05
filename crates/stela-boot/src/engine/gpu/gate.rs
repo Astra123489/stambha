@@ -252,10 +252,19 @@ pub(in crate::engine) fn run_job(taker: Taker) -> bool {
     }
     if taker == Taker::Busy {
         // After a slice, busy processors leave the next to a waiting one
-        // for as long as it took; with none due, they look again soon, so
-        // that the spacing never adds to a job's wait.
+        // for as long as it took, unless a guest call has waited a second
+        // for a job; with none due, they look again soon, so that the
+        // spacing never adds to a job's wait.
         let pause = match ran {
-            Some(step) => busy_pause_after_slice(step.ticks, millis),
+            Some(step) => {
+                let now = host::rdtsc();
+                let waited = shared()
+                    .iter()
+                    .map(|service| service.longest_parked_wait(now))
+                    .max()
+                    .unwrap_or(0);
+                busy_pause_after_slice(step.ticks, millis, waited)
+            }
             None => millis * busy_pause_millis(false),
         };
         NEXT_BUSY_JOB.store(host::rdtsc().wrapping_add(pause), Ordering::Relaxed);
@@ -1027,13 +1036,18 @@ pub(in crate::engine) fn report_calls(tsc_hz: u64) {
         if let Some(line) = service.compiler_report() {
             output::arguments(format_args!("{line}\n"));
         }
-        // The compilations calls deferred, which ran outside every turn.
+        // The compilations calls deferred, which ran outside every turn;
+        // while one waits, every beat, so a call stuck behind a long job
+        // shows how long it has waited (`parked_wait_ms`) as it waits.
         let jobs = service.take_job_report();
-        if jobs.ran != 0 || jobs.deferred != 0 {
+        let waiting = service.jobs_waiting();
+        if jobs.ran != 0 || jobs.deferred != 0 || waiting {
+            let parked_wait = service.longest_parked_wait(host::rdtsc());
             output::arguments(format_args!(
                 "GPU JOBS ran={} total_us={} longest_us={} slices={} longest_slice_us={} \
                  longest_queued_us={} deferred={} repeated={} waiting={} heap_rise={}M from={}M \
-                 queued_mean_us={} resumed={} resumed_mean_us={} resumed_longest_us={}\n",
+                 queued_mean_us={} resumed={} resumed_mean_us={} resumed_longest_us={} \
+                 parked_wait_ms={}\n",
                 jobs.ran,
                 micros(jobs.ticks),
                 micros(jobs.longest),
@@ -1042,13 +1056,14 @@ pub(in crate::engine) fn report_calls(tsc_hz: u64) {
                 micros(jobs.longest_queued),
                 jobs.deferred,
                 jobs.repeated,
-                service.jobs_waiting(),
+                waiting,
                 JOB_RISE.swap(0, Ordering::Relaxed) >> 20,
                 JOB_RISE_FROM.load(Ordering::Relaxed) >> 20,
                 micros(jobs.queued / jobs.ran.max(1)),
                 jobs.resumed,
                 micros(jobs.resumed_after / jobs.resumed.max(1)),
                 micros(jobs.longest_resumed_after),
+                micros(parked_wait) / 1000,
             ));
         }
     }

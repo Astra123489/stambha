@@ -875,6 +875,38 @@ fn power_and_parameters_follow_asahis_power_on() {
     assert_eq!(returned(methods.call(*b"A467", &[0; 4], 4)), [0; 4]);
 }
 
+/// italiano's WindowServer stalled, was stopped and started again in one
+/// boot: each open and close of the IOMFB's clients is in the display log
+/// every time, where only a method's first call was and a second
+/// WindowServer exit left nothing the session's line could count.
+#[test]
+fn every_first_open_and_last_close_of_the_clients_is_logged() {
+    let mut methods = methods();
+    methods.set_swap_tracing(false);
+    let close = |methods: &mut Methods| {
+        assert_eq!(returned(methods.call(*b"A467", &[0; 4], 4)), [0; 4]);
+    };
+    let logged = |methods: &mut Methods| {
+        let mut names = Vec::new();
+        while let Some(entry) = methods.take_log() {
+            if let Log::Call { name, .. } = entry {
+                names.push(name);
+            }
+        }
+        names
+    };
+    assert_eq!(row(b"A467").name, CLIENT_CLOSE);
+    for _ in 0..2 {
+        assert!(returned(methods.call(*b"A466", &[], 0)).is_empty());
+        close(&mut methods);
+        assert_eq!(logged(&mut methods), ["first_client_open", CLIENT_CLOSE]);
+    }
+    // Another method is still logged at its first call alone.
+    returned(methods.call(*b"A451", &[], 4));
+    returned(methods.call(*b"A451", &[], 4));
+    assert_eq!(logged(&mut methods), ["display_width"]);
+}
+
 #[test]
 fn the_controller_power_state_follows_power_and_the_link() {
     let mut methods = methods();
