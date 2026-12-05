@@ -109,6 +109,8 @@ struct State<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> {
     /// Receive frames refused and dropped, as mac80211 counts what
     /// `ieee80211_rx_handlers` drops.
     rejected_frames: u64,
+    /// Why receive frames were refused: up to eight reasons, each counted.
+    rejected_reasons: alloc::vec::Vec<(alloc::string::String, u64)>,
     /// The function raises a vector the caller has routed.
     vector: bool,
     /// The device may raise it now.
@@ -180,6 +182,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> ManagedLink<I, Q
                 released: None,
                 epoch: None,
                 rejected_frames: 0,
+                rejected_reasons: alloc::vec::Vec::new(),
                 vector: false,
                 armed: false,
             })),
@@ -299,9 +302,10 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> ManagedLink<I, Q
     /// The data queue and receive refusals, for a join that went unanswered.
     pub fn transmit_detail(&self) -> alloc::string::String {
         alloc::format!(
-            "{} rx_rejected={}",
+            "{} rx_rejected={} why={:?}",
             self.state().client.transmit_detail(),
-            self.state().rejected_frames
+            self.state().rejected_frames,
+            self.state().rejected_reasons
         )
     }
     pub fn country(&self) -> [u8; 2] {
@@ -475,7 +479,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> ManagedLink<I, Q
                 // another key or BSS, a malformed or unexpected frame) and
                 // the link goes on; the frames before it were kept.
                 Err(PolicyError::Client(
-                    Error::WrongProfile
+                    error @ (Error::WrongProfile
                     | Error::Rx(_)
                     | Error::Frame(_)
                     | Error::Data(_)
@@ -493,8 +497,17 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> ManagedLink<I, Q
                         | scan::Error::WrongChannel
                         | scan::Error::Integrity,
                     )
-                    | Error::Key(key::Error::Bip(key::bip::Error::Authentication(_))),
-                )) => s.rejected_frames = s.rejected_frames.saturating_add(1),
+                    | Error::Key(key::Error::Bip(key::bip::Error::Authentication(_)))),
+                )) => {
+                    s.rejected_frames = s.rejected_frames.saturating_add(1);
+                    let mut reason = format!("{error:?}");
+                    reason.truncate(80);
+                    if let Some(entry) = s.rejected_reasons.iter_mut().find(|(r, _)| *r == reason) {
+                        entry.1 = entry.1.saturating_add(1);
+                    } else if s.rejected_reasons.len() < 8 {
+                        s.rejected_reasons.push((reason, 1));
+                    }
+                }
                 Err(error) => failure = Some(error),
             }
         }
