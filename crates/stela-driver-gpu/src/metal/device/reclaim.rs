@@ -514,4 +514,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     pub fn take_memory_note(&mut self) -> Option<String> {
         self.shortage.notes.pop_front()
     }
+
+    /// Queues a note of what the device found in a surface's memory, which
+    /// a later call reports as it reports the memory's notes.
+    pub(super) fn note_memory(&mut self, note: String) {
+        self.shortage.notes.push_back(note);
+    }
 }
