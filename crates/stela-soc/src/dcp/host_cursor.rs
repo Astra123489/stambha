@@ -406,9 +406,11 @@ impl Touch {
     /// tablet.
     fn take(&mut self, frame: &Frame) -> (Option<(i32, i32)>, Frame, bool) {
         let fingers = frame.fingers();
-        // A contact that left the pad takes its travel with it.
+        // A contact that left the pad, or lifted its tip, takes its travel
+        // with it: a pad that sends one tip-up frame and then nothing (no
+        // empty frame) reuses the id for the next touch.
         self.taken
-            .retain(|(id, ..)| fingers.iter().any(|finger| finger.id == *id));
+            .retain(|(id, ..)| fingers.iter().any(|finger| finger.id == *id && finger.tip));
         let mut confident = fingers
             .iter()
             .filter(|finger| finger.tip && finger.confident);

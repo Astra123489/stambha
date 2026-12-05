@@ -912,3 +912,47 @@ fn a_stray_placement_moves_nothing() {
         (true, arrow, 1, 0)
     );
 }
+
+/// A pad that sends one tip-up frame when a finger lifts, and no empty frame
+/// after it (pull request 96), reuses the contact id for the next touch:
+/// the travel the host took from the old touch is gone with the tip.
+#[test]
+fn a_lifted_tip_takes_its_travel_with_it_without_an_empty_frame() {
+    let shared = shared();
+    let mut pointer = Pointer::default();
+    touch(
+        &mut pointer,
+        shared,
+        1_000_000,
+        0,
+        &[finger(1, 50_000, 40_000)],
+    );
+    touch(
+        &mut pointer,
+        shared,
+        1_050_000,
+        0,
+        &[finger(1, 51_000, 40_000)],
+    );
+    let lifted = Finger {
+        tip: false,
+        ..finger(1, 51_000, 40_000)
+    };
+    touch(&mut pointer, shared, 1_060_000, 0, &[lifted]);
+    // The same id lands again with a second finger: the guest sees both
+    // where they are, the first no longer 1 mm short.
+    assert_eq!(
+        touch(
+            &mut pointer,
+            shared,
+            1_200_000,
+            0,
+            &[finger(1, 20_000, 30_000), finger(2, 40_000, 30_000)]
+        ),
+        [frame(
+            1_200_000,
+            0,
+            &[finger(1, 20_000, 30_000), finger(2, 40_000, 30_000)]
+        )]
+    );
+}
