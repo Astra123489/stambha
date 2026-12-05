@@ -316,3 +316,58 @@ fn a_tree_without_the_controller_is_left_unchanged() {
     assert!(error.contains("names DART 0x42"), "{error}");
     assert_eq!(tree, before);
 }
+
+/// Whether `tree` presents `dart-apcie0` to macOS.
+fn presents_the_dart(tree: &DeviceTree) -> bool {
+    compatible(tree, "/arm-io/dart-apcie0").is_some()
+}
+
+/// A path the boot's board refuses, where it took the tree as admitted,
+/// leaves the tree and the ledger exactly as `--no-wifi-native` has them,
+/// and says why, instead of stopping the boot (test 4: `dart-apcie0`'s
+/// mappers refused at "Setting up the Mac's hardware").
+#[test]
+fn a_path_the_board_refuses_falls_back_to_the_tree_as_admitted() {
+    for stage in [NativeWifi::Chip, NativeWifi::Port] {
+        let mut tree = j473();
+        let mut hidden = hide_unmodeled(&mut tree);
+        let before = tree.clone();
+        let ledger = hidden.clone();
+        let refuses_the_dart = |tree: &DeviceTree, _: &[String]| match presents_the_dart(tree) {
+            true => Err(String::from("dart-apcie0 mapper requires a SID word")),
+            false => Ok(()),
+        };
+        let error =
+            admit_native_wifi_checked(&mut tree, stage, &mut hidden, refuses_the_dart).unwrap_err();
+        assert!(error.contains("requires a SID word"), "{error}");
+        assert_eq!(tree, before, "{stage:?}");
+        assert_eq!(hidden, ledger, "{stage:?}");
+    }
+}
+
+/// A board that takes the path presents it as the unchecked admission does;
+/// one that refuses the tree as admitted too leaves the refusal to the
+/// boot, not to the Wi-Fi path, and the path stays.
+#[test]
+fn a_checked_path_stays_where_the_refusal_is_not_its_own() {
+    let accepted = |_: &DeviceTree, _: &[String]| Ok(());
+    let refused = |_: &DeviceTree, _: &[String]| Err(String::from("no CPUs"));
+    for accepts in [
+        &accepted as &dyn Fn(&DeviceTree, &[String]) -> core::result::Result<(), String>,
+        &refused,
+    ] {
+        let mut tree = j473();
+        let mut hidden = hide_unmodeled(&mut tree);
+        let mut expected = tree.clone();
+        let mut expected_hidden = hidden.clone();
+        let notes =
+            admit_native_wifi(&mut expected, NativeWifi::Chip, &mut expected_hidden).unwrap();
+        assert_eq!(
+            admit_native_wifi_checked(&mut tree, NativeWifi::Chip, &mut hidden, accepts).unwrap(),
+            notes
+        );
+        assert!(presents_the_dart(&tree));
+        assert_eq!(tree, expected);
+        assert_eq!(hidden, expected_hidden);
+    }
+}

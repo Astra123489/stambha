@@ -82,6 +82,45 @@ pub fn admit_native_wifi(
     Ok(notes)
 }
 
+/// As [`admit_native_wifi`], then the boot's own check of the tree
+/// (`accepts`, [`board_accepts`] on a boot) must pass on the result. A
+/// result it refuses, where it passed the tree as admitted, leaves the tree
+/// and `hidden` as they were, as `--no-wifi-native` would, and returns the
+/// reason: macOS's own Wi-Fi hardware never stops a boot. A refusal the
+/// admitted tree shares is not the Wi-Fi path's, and the path stays.
+pub fn admit_native_wifi_checked(
+    tree: &mut DeviceTree,
+    stage: NativeWifi,
+    hidden: &mut Vec<String>,
+    accepts: impl Fn(&DeviceTree, &[String]) -> core::result::Result<(), String>,
+) -> core::result::Result<Vec<String>, String> {
+    let mut edited = tree.clone();
+    let mut edited_hidden = hidden.clone();
+    let notes = admit_native_wifi(&mut edited, stage, &mut edited_hidden)?;
+    if let Err(reason) = accepts(&edited, &edited_hidden)
+        && accepts(tree, hidden).is_ok()
+    {
+        return Err(format!("the Mac's hardware refuses it ({reason})"));
+    }
+    *tree = edited;
+    *hidden = edited_hidden;
+    Ok(notes)
+}
+
+/// Whether the board the boot builds from `tree` accepts it: the board
+/// parses, and its PMGR's admission evidence agrees with `hidden`, as
+/// "Setting up the Mac's hardware" requires.
+pub fn board_accepts(tree: &DeviceTree, hidden: &[String]) -> core::result::Result<(), String> {
+    let bytes = tree.serialize();
+    let mut board = stela_soc_data::board::board(&bytes).map_err(|error| format!("{error}"))?;
+    if let Some(states) = board.power_states.as_mut() {
+        states
+            .apply_admission(&bytes, hidden)
+            .map_err(|error| format!("{error}"))?;
+    }
+    Ok(())
+}
+
 fn admit(tree: &mut DeviceTree, stage: NativeWifi) -> core::result::Result<Vec<String>, String> {
     let mut notes = Vec::new();
     let apcie = tree
