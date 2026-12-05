@@ -766,6 +766,25 @@ fn sound_and_bluetooth_lend_are_on_for_an_input_boot_unless_turned_off() {
     );
 }
 
+/// ACPI hardware mode's off switch round-trips, is off unless given, and
+/// wins over a hand-written `--acpi-hardware`; a laptop takes the mode by
+/// its FADT's profile (`acpi_hardware::decide`), not from the line.
+#[test]
+fn no_acpi_hardware_round_trips_and_wins_over_acpi_hardware() {
+    assert!(!System::default().no_acpi_hardware);
+    assert!(!System::default().to_string().contains(NO_ACPI_HARDWARE));
+    let off = round_trip(&format!("--system --input {NO_ACPI_HARDWARE}"));
+    assert!(off.no_acpi_hardware && !off.acpi_hardware);
+    let mut both = round_trip("--system --acpi-hardware --no-acpi-hardware");
+    assert!(both.acpi_hardware && both.no_acpi_hardware);
+    both.apply_feature_defaults();
+    assert!(!both.acpi_hardware, "--no-acpi-hardware wins");
+    // The line alone never turns it on: the boot's reading of the PC does.
+    let mut plain = round_trip("--system --input");
+    plain.apply_feature_defaults();
+    assert!(!plain.acpi_hardware);
+}
+
 #[test]
 fn audio_round_trips_and_is_off_by_default() {
     assert!(!System::default().audio);

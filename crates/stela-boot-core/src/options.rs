@@ -431,10 +431,15 @@ impl GpuAspm {
 
 /// Runs the host's ACPI in hardware mode (`--acpi-hardware`): the SCI,
 /// fixed events and GPEs, the embedded controller's queries and the
-/// notifications they send ([`crate::acpi_hardware`]). A hand-written
-/// opt-in setup never writes, so the options revision stays 13, and a
-/// laptop does not take it unasked until it is proven on hardware.
+/// notifications they send ([`crate::acpi_hardware`]). Setup never writes
+/// it, so the options revision stays 13; a laptop by its FADT's profile
+/// runs the mode without it ([`crate::acpi_hardware::decide`]), and this
+/// asks for it on any other PC.
 pub const ACPI_HARDWARE: &str = "--acpi-hardware";
+/// Keeps ACPI hardware mode off (`--no-acpi-hardware`), where a laptop runs
+/// it by default; it wins over `--acpi-hardware`. Hand-written, so the
+/// options revision stays 13.
+pub const NO_ACPI_HARDWARE: &str = "--no-acpi-hardware";
 
 /// One host processor beyond the guest's PEs for the host's own work
 /// (`--host-core on|off`, [`crate::host_core`]): the service turns and the
@@ -882,8 +887,11 @@ pub struct System {
     /// tell. A laptop takes it unasked, as it takes `--battery` and
     /// `--lid method` ([`crate::laptop`]).
     pub brightness_keys: bool,
-    /// Run the host's ACPI in hardware mode ([`ACPI_HARDWARE`]).
+    /// Run the host's ACPI in hardware mode ([`ACPI_HARDWARE`]). The boot
+    /// sets it for a laptop too ([`crate::acpi_hardware::decide`]).
     pub acpi_hardware: bool,
+    /// Keep hardware mode off ([`NO_ACPI_HARDWARE`]).
+    pub no_acpi_hardware: bool,
     /// [`HOST_CORE`]'s value, unset where the line has none
     /// ([`Self::host_core`]).
     pub host_core: Option<bool>,
@@ -1089,6 +1097,7 @@ impl Default for System {
             lid_sleep: false,
             brightness_keys: false,
             acpi_hardware: false,
+            no_acpi_hardware: false,
             host_core: None,
             keep_running_on_panic: false,
             tlbi_keep: None,
@@ -1377,6 +1386,11 @@ impl System {
         }
         if self.no_bluetooth_lend {
             self.bluetooth_lend = false;
+        }
+        // A laptop's hardware mode follows the FADT, which the boot reads
+        // later (`acpi_hardware::decide`); the off switch wins here already.
+        if self.no_acpi_hardware {
+            self.acpi_hardware = false;
         }
     }
 
@@ -1774,6 +1788,7 @@ impl fmt::Display for System {
         line.flag("--lid-sleep", self.lid_sleep)?;
         line.flag("--brightness-keys", self.brightness_keys)?;
         line.flag(ACPI_HARDWARE, self.acpi_hardware)?;
+        line.flag(NO_ACPI_HARDWARE, self.no_acpi_hardware)?;
         line.value(
             HOST_CORE,
             self.host_core.map(|on| if on { "on" } else { "off" }),

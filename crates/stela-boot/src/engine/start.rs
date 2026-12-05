@@ -2943,7 +2943,7 @@ fn report_power_limits(
 fn start_platform(
     handoff: &'static Handoff,
     host_owner: &mut host::HostOwner,
-    options: &Options,
+    options: &mut Options,
     native_processors: Option<&'static crate::native_smp::firmware::Capture>,
 ) -> Platform {
     // The owned MMIO permission the host devices' services map through. A
@@ -3090,6 +3090,15 @@ fn start_platform(
     // The step watchdog's stop names this step: its AML calls are bounded
     // (`aml::bounded`), but an access that never completes is not.
     takeover_part("ACPI tables", &ACPI_TABLES);
+    // ACPI hardware mode: a laptop by its FADT's profile runs it unless
+    // --no-acpi-hardware; another PC only with --acpi-hardware. The laptop
+    // features read whether it runs (`take_laptop_features`).
+    let hardware = stela_boot_core::acpi_hardware::decide(
+        options,
+        native_mmio.and_then(|mmio| stela_boot_core::laptop::pm_profile(mmio.fadt())),
+    );
+    options.acpi_hardware = hardware.on();
+    output::arguments(format_args!("{}", hardware.line()));
     // Loaded before the PCI census, so PCI ports whose slot power firmware
     // left off are powered on before it (`pci_power`) and the census sees
     // what lies below them; hardware mode follows the census.
@@ -3123,13 +3132,15 @@ fn start_platform(
         let vendor = core::arch::x86_64::__cpuid(0);
         (vendor.ebx, vendor.edx, vendor.ecx) == (0x6874_7541, 0x6974_6e65, 0x444d_4163)
     };
-    let asus_pre_census = amd_cpu && !options.acpi_hardware;
+    // On AMD, with hardware mode or without, before the census: the path
+    // proven on the FA608PP without it, whose policy needs no EC handler,
+    // and the only one where AML's PCI configuration writes are admitted, so
+    // AMD firmware (`\_SB.ALIB`) can write the Root Complex SMN mailbox. A
+    // laptop now runs hardware mode by default, which must not move it.
+    let asus_pre_census = amd_cpu;
     if let Some(acpi) = host_acpi
         && asus_pre_census
     {
-        // On AMD laptops without hardware mode no EC handler is installed after
-        // the census; run before the census with PCI config writes admitted so
-        // AMD firmware (`\_SB.ALIB`) can write the Root Complex SMN mailbox.
         acpi.set_asus_thermal_policy(options.asus_mode(), true);
     }
     report_power_limits(host_acpi, native_mmio, handoff.root);
@@ -3268,9 +3279,11 @@ fn start_platform(
         _ => None,
     };
     if let Some(acpi) = host_acpi {
-        acpi.activate(prepared_sci);
-        // With hardware mode (or on non-AMD laptops), run after `activate` so
-        // an EC whose RAM is reached through its operation region is installed.
+        // A start that fails or does not finish falls back, said in one
+        // line, and the laptop features read that it does not run.
+        acpi.activate(prepared_sci, hardware);
+        // On Intel laptops, after `activate` so an EC whose RAM is reached
+        // through its operation region is installed where hardware mode runs.
         if !asus_pre_census {
             acpi.set_asus_thermal_policy(options.asus_mode(), false);
         }
@@ -3512,6 +3525,13 @@ fn take_laptop_features(
                 // drops it when the hub is full.
                 false,
             ),
+        hardware: laptop::hardware(
+            match host_acpi {
+                Some(acpi) => acpi.hardware_active(),
+                None => false,
+            },
+            options,
+        ),
     };
     let plan = laptop::plan(options, facts);
     plan.apply(options);

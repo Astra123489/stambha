@@ -48,14 +48,16 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// emulated Magic Trackpad 2, is a hand-written opt-in setup never writes:
 /// no line setup writes changes meaning, so it keeps revision 13. So does
 /// the fork's `--laptop auto|off`, as hand-written: a laptop's boot takes
-/// `--trackpad mt2`, and with `--acpi-hardware` also `--battery`, `--lid
-/// method` and `--brightness-keys`, unasked from what it reads of the PC,
-/// which the line does not hold.
+/// `--trackpad mt2`, and with ACPI hardware mode, which a laptop runs by
+/// its FADT's profile, also `--battery`, `--lid method` and
+/// `--brightness-keys`, unasked from what it reads of the PC, which the
+/// line does not hold.
 /// So does the fork's `--hybrid-scanout on|off`, a hand-written opt-in that
 /// composes an integrated GPU's panel on the discrete GPU: no line setup
 /// writes holds it.
-/// So does the fork's `--acpi-hardware`, a hand-written opt-in that turns
-/// on the host's ACPI hardware mode: no line setup writes holds it.
+/// So do the fork's `--acpi-hardware` and `--no-acpi-hardware`,
+/// hand-written options that turn the host's ACPI hardware mode on or off
+/// where a laptop runs it by default: no line setup writes holds them.
 /// So does the fork's `--asus-mode performance|turbo|silent|off`, as
 /// hand-written: an ASUS laptop's firmware thermal policy is set to
 /// performance unasked, and no line setup writes holds the option. So
