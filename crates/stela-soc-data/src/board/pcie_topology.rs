@@ -228,7 +228,10 @@ fn endpoint(
     let mut owners = darts
         .iter()
         .enumerate()
-        .filter(|(_, dart)| dart.mappers.iter().any(|&(phandle, _)| phandle == parent))
+        .filter(|(_, dart)| {
+            dart.runtime_mappers.contains(&parent)
+                || dart.mappers.iter().any(|&(phandle, _)| phandle == parent)
+        })
         .map(|(index, _)| index);
     let iommu = owners
         .next()

@@ -621,6 +621,10 @@ pub struct Iommu {
     pub streams: u16,
     pub irq: u32,
     pub mappers: Vec<(u32, u32)>,
+    /// The phandles of its mappers that name no stream (no `reg`): a PCIe
+    /// DART's, whose function takes the stream its root port's RID2SID table
+    /// gives its requester ID. None of them is a static DMA route.
+    pub runtime_mappers: Vec<u32>,
     pub apf: Option<(u64, usize)>,
     /// Separate original die-checked PMGR clock and power requirements.
     pub clock_gates: Vec<DomainId>,
