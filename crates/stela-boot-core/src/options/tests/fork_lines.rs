@@ -99,11 +99,17 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 23] {
+fn forks() -> [Fork; 24] {
     [
         Fork {
             valid: &["--acpi-hardware"],
             set: |o, _| o.acpi_hardware = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--no-acpi-hardware"],
+            set: |o, _| o.no_acpi_hardware = true,
             bad: &[],
             duplicate: None,
         },
@@ -338,6 +344,7 @@ fn setup_lines_and_the_stick_s_choices_mean_what_they_meant() {
         // None of the fork's options is set by a line that does not hold it.
         let held = |option: &str| groups.iter().any(|g| g.starts_with(option));
         assert_eq!(options.acpi_hardware, held("--acpi-hardware"));
+        assert!(!options.no_acpi_hardware);
         assert_eq!(options.asus_mode, None);
         assert!(!options.keep_running_on_panic);
         assert_eq!(options.tlbi_keep(), (false, false));
@@ -417,13 +424,15 @@ fn a_bad_value_anywhere_is_its_option_s_own_error() {
     }
 }
 
-/// A laptop's facts as the FA608 reads them.
+/// A laptop's facts as the FA608 reads them, with ACPI hardware mode
+/// running.
 const LAPTOP: Facts = Facts {
     pm_profile: Some(2),
     battery: true,
     lid: true,
     precision_touchpad: true,
     trackpad_port: true,
+    hardware: laptop::Hardware::Running,
 };
 
 #[test]

@@ -12,8 +12,11 @@
 //! Copyright 1997 -- 2000 Martin Mares <mj@ucw.cz>
 //!
 //! Platform ACPI power resources, firmware/AML/SMM arbitration and coherent DMA
-//! mappings remain prerequisites. DSP/GPU controllers require additional owners
-//! and are absent from this attachment table.
+//! mappings remain prerequisites. GPU controllers require additional owners
+//! and are absent from this attachment table. Intel's Skylake-and-later
+//! controllers are admitted in their DSP classes too, as plain HD Audio, as
+//! Linux's sound/hda/core/intel-dsp-config.c `snd_intel_dsp_driver_probe`
+//! selects the legacy driver for them ([`DSP_CLASSES`]).
 use super::{
     Config, CorbReset, MmioRegisters, PositionPolicy, ProbePolicy, Registers, ResetPolicy,
     StreamTagPolicy,
@@ -28,6 +31,17 @@ pub use power::PowerError;
 pub use registers::{BindingFailure, OwnedBindingResult, PciRegisters};
 
 pub const CLASS: [u8; 3] = [0x04, 0x03, 0x00];
+/// The classes an Intel controller with its DSP enabled shows
+/// (`snd_intel_dsp_driver_probe`): 04/01/00, "DSP is present", and
+/// 04/03/80, "use DSP or legacy mode". Linux runs the listed Skylake-and-later
+/// IDs in either one as plain HD Audio unless a SoundWire link or a digital
+/// microphone in NHLT asks for the DSP (`FLAG_SOF_ONLY_IF_DMIC_OR_SOUNDWIRE`,
+/// `FLAG_SST_ONLY_IF_DMIC`, or no entry at all), and always with
+/// `snd_intel_dspcfg.dsp_driver=1`. The codec on the HD Audio link then plays
+/// the speakers and the headphone jack; what only the DSP reaches is lost:
+/// the digital microphones, and speakers on SoundWire or I2S, where the link
+/// has no analog codec and the controller finds no output.
+pub const DSP_CLASSES: [[u8; 3]; 2] = [[0x04, 0x01, 0x00], [0x04, 0x03, 0x80]];
 const INTEL: u16 = 0x8086;
 // Exact AZX_DRIVER_SKL | AZX_DCAPS_INTEL_SKYLAKE conventional subset in
 // pinned intel.c/pci_ids.h. This is not a range or a DSP/graphics admission.
@@ -272,6 +286,8 @@ pub struct Identity {
     pub dma_address_bits: u8,
     pub position_policy: PositionPolicy,
     pub probe_policy: ProbePolicy,
+    /// The class it was found in: [`CLASS`], or one of [`DSP_CLASSES`].
+    pub class: [u8; 3],
     setup: Setup,
 }
 
@@ -417,7 +433,11 @@ pub fn identify_identity(function: &crate::bus::pci::Identity) -> Result<Identit
 }
 
 fn identity(vendor: u16, device: u16, class: [u8; 3]) -> Result<Identity, AttachError> {
-    if class != CLASS {
+    // A DSP class only for the Intel IDs whose conventional profile is the
+    // clock-gated Skylake one, which Linux's DSP selection runs as legacy.
+    let dsp_admitted =
+        vendor == INTEL && INTEL_CLOCK_GATE_IDS.contains(&device) && DSP_CLASSES.contains(&class);
+    if class != CLASS && !dsp_admitted {
         return Err(AttachError::UnsupportedController);
     }
     let (setup, dma_address_bits) = match (vendor, device) {
@@ -484,6 +504,7 @@ fn identity(vendor: u16, device: u16, class: [u8; 3]) -> Result<Identity, Attach
         dma_address_bits,
         position_policy,
         probe_policy,
+        class,
         setup,
     })
 }
@@ -548,6 +569,12 @@ pub struct Prepared {
 }
 
 impl Identity {
+    /// Whether it was found in a DSP class ([`DSP_CLASSES`]) and runs as
+    /// plain HD Audio, without what only the DSP reaches.
+    pub fn dsp_class(&self) -> bool {
+        self.class != CLASS
+    }
+
     fn requires_mapped_preflight(self) -> bool {
         self.reset_policy == ResetPolicy::IntelClockGate
             || self.stream_tag_policy == StreamTagPolicy::PerDirection

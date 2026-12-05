@@ -949,6 +949,9 @@ fn unsupported(class: [u8; 3]) -> Option<&'static str> {
         [0x02, ..] => Some("network controller whose ID no driver here takes"),
         // Admitted identities attach through the mount's native services.
         [0x04, 0x03, _] => Some("HD Audio controller outside the supported identities"),
+        // Intel's listed HD Audio controllers in a DSP class run as plain HD
+        // Audio (`hda::pci::DSP_CLASSES`); any other DSP has no driver here.
+        [0x04, 0x01, _] => Some("audio DSP outside the HD Audio identities run without their DSP"),
         // EHCI attaches through the mount's native services.
         [0x0c, 0x03, 0x20] => None,
         [0x0c, 0x03, _] => {
@@ -4601,6 +4604,39 @@ mod tests {
             ..audio(0x1002, at(0x0d, 0, 1))
         };
         assert_eq!(unclaimed(&xhci, &displays), unsupported([0x0c, 0x03, 0x10]));
+    }
+
+    /// Intel audio in a DSP class (dev64's 8086:51ca in 04/01/00, Rob's
+    /// 8086:02c8 in 04/03/80) is claimed and goes to the HD Audio driver, as
+    /// plain HD Audio; a DSP no profile here runs says why it is not driven.
+    #[test]
+    fn intel_audio_in_a_dsp_class_is_driven_as_hd_audio() {
+        let audio = |device, class| crate::bus::pci::Identity {
+            address: Address {
+                segment: 0,
+                bus: 0,
+                device: 0x1f,
+                function: 3,
+            },
+            vendor: 0x8086,
+            device,
+            class,
+        };
+        for (device, class) in [(0x51ca, [0x04, 0x01, 0x00]), (0x02c8, [0x04, 0x03, 0x80])] {
+            let function = audio(device, class);
+            assert!(claims_identity(&function), "{device:04x}");
+            assert_eq!(
+                native::Kind::of_identity(&function),
+                Some(native::Kind::Hda)
+            );
+        }
+        // Lunar Lake's audio has no conventional profile here.
+        let lunar = audio(0xa828, [0x04, 0x01, 0x00]);
+        assert!(!claims_identity(&lunar));
+        assert_eq!(
+            unclaimed(&lunar, &[]),
+            Some("audio DSP outside the HD Audio identities run without their DSP")
+        );
     }
 
     #[test]

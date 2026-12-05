@@ -1910,6 +1910,12 @@ pub unsafe fn open(
     Vec::leak(core::mem::take(&mut devices.ehci_hosts));
     for host in &devices.hda_hosts {
         let location = &host.location;
+        if let Some(class) = host.dsp_class {
+            output::arguments(format_args!(
+                "{}",
+                stela_drivers::probe::native::hda::dsp_mode_line(location, class)
+            ));
+        }
         for readback in host.control_readbacks.iter() {
             output::arguments(format_args!(
                 "HOST HD AUDIO {location}: {readback:?}, gone on past as Linux's azx_init_pci \

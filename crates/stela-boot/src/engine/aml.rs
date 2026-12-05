@@ -25,9 +25,11 @@
 //! The namespace loads before the PCI census, so ports can be powered on
 //! before it, and its devices' `_INI` runs there too, with or without
 //! hardware mode; hardware mode, with its SCI route, follows the census
-//! ([`HostAcpi::activate`]), and only with `--acpi-hardware`
-//! ([`stela_boot_core::acpi_hardware`]): the SCI's storm guard and the EC's
-//! query budget and failure breaker are that module's.
+//! ([`HostAcpi::activate`]), on a laptop by default and elsewhere with
+//! `--acpi-hardware` ([`stela_boot_core::acpi_hardware::decide`]): the
+//! SCI's storm guard, the EC's query budget and failure breaker and the
+//! deferred work's overrun breaker are that module's. An activation that
+//! fails or does not finish falls back to the boot without it.
 pub(super) mod sci;
 use super::{
     host,
@@ -1201,6 +1203,9 @@ pub struct HostAcpi {
     hardware: AtomicBool,
     ec_failed: AtomicBool,
     deferred_failed: AtomicBool,
+    /// The deferred work's overruns while hardware mode runs
+    /// ([`hardware_mode::Overruns`]).
+    deferred_overruns: Cell<hardware_mode::Overruns>,
 }
 static EC_EVENT: AtomicBool = AtomicBool::new(false);
 static POWER_CHANGED: AtomicBool = AtomicBool::new(false);
@@ -1301,9 +1306,9 @@ impl HostAcpi {
             output::arguments(format_args!("ACPI firmware AML unavailable: no RSDP\n"));
             return None;
         }
-        // An SCI route alone does not check ACPICA hardware mode, which is
-        // off unless `--acpi-hardware` asks for it until a laptop has proven
-        // it. With it, the provider attests its services: the SCI through
+        // An SCI route alone does not check ACPICA hardware mode, which runs
+        // on a laptop by default and elsewhere only when `--acpi-hardware`
+        // asks (`acpi_hardware::decide`). With it, the provider attests its services: the SCI through
         // the owned IOAPIC route (`sci`), deferred work on this continuation
         // (`execute`, `drain_work`), the EC's region handler installed before
         // hardware activation runs `_REG`, and allocations from the heap,
@@ -1423,6 +1428,7 @@ impl HostAcpi {
             hardware: AtomicBool::new(false),
             ec_failed: AtomicBool::new(false),
             deferred_failed: AtomicBool::new(false),
+            deferred_overruns: Cell::new(Default::default()),
         })))
     }
 
@@ -1459,17 +1465,21 @@ impl HostAcpi {
     /// Hardware mode, once the PCI census and containment have taken the
     /// SCI's route: `prepared_sci`, which an interpreter-only namespace
     /// drops. Reported either way.
-    pub(super) fn activate(&'static self, prepared_sci: Option<sci::Prepared>) {
-        if self.capabilities == 0 {
+    pub(super) fn activate(
+        &'static self,
+        prepared_sci: Option<sci::Prepared>,
+        decision: hardware_mode::Decision,
+    ) {
+        if self.capabilities == 0 || !decision.on() {
             // No hardware callback may take the route in namespace mode: it
-            // is dropped here. The line names the option that turns it on.
-            output::arguments(format_args!("{}", hardware_mode::off_line()));
+            // is dropped here. The line names why, and the option to change it.
+            output::arguments(format_args!("{}", hardware_mode::off_line(decision)));
             return;
         }
         let Some(prepared) = prepared_sci else {
             output::arguments(format_args!(
                 "{}",
-                hardware_mode::refused_line(
+                hardware_mode::fallback_line(
                     "the SCI's route was not captured (no contained PCI fabric, no FADT power \
                      registers, or the HOST ACPI SCI unavailable line's cause)"
                 )
@@ -1487,7 +1497,7 @@ impl HostAcpi {
             let control = registers.control_port().map(|port| unsafe { in16(port) });
             output::arguments(format_args!(
                 "{}",
-                hardware_mode::starting_line(&registers, &prepared.route(), control)
+                hardware_mode::starting_line(decision, &registers, &prepared.route(), control)
             ));
         }
         // Bounded as every firmware call is, and given that bound's time:
@@ -1495,21 +1505,33 @@ impl HostAcpi {
         // firmware's to make slow, and a continuation past its deadline
         // closes the work owner's entry for every later firmware call.
         let timeout = u64::from(AML_BOUND_MS) * 1000 + 1_000_000;
-        if let Err(error) = provider.executor.call_owned(timeout, move || {
+        let fell_back = match provider.executor.call_owned(timeout, move || {
             bounded(
                 "hardware activation",
-                "ACPI hardware mode is left as far as it got",
+                "ACPI hardware mode falls back",
                 || self.activate_entered(Some(prepared)),
             )
         }) {
-            output::arguments(format_args!(
-                "UNSUPPORTED ACPI hardware activation: continuation unavailable: {error}\n"
-            ));
+            Ok(((), true)) if self.hardware_active() => None,
+            // The activation's own line said why.
+            Ok(((), true)) => Some(String::from("its activation failed")),
+            Ok(((), false)) => Some(alloc::format!(
+                "its activation did not finish within {} s",
+                AML_BOUND_MS / 1000
+            )),
+            Err(error) => Some(alloc::format!(
+                "its activation's continuation was unavailable ({error})"
+            )),
+        };
+        if let Some(reason) = fell_back {
+            // As without hardware mode: nothing polls the SCI, which its
+            // handler leaves masked, the battery is read once, and the power
+            // button is the fixed one.
+            self.hardware.store(false, Ordering::Release);
+            output::arguments(format_args!("{}", hardware_mode::fallback_line(&reason)));
             return;
         }
-        if self.hardware_active() {
-            self.attach_laptop_controls();
-        }
+        self.attach_laptop_controls();
     }
 
     /// Once the ACPI events are on, the brightness keys' outputs and the
@@ -1846,17 +1868,35 @@ impl HostAcpi {
         }
     }
     fn poll_entered(&self) {
-        bounded(
+        let ((), finished) = bounded(
             "deferred work",
             "the work it left waits for the next poll",
             || self.poll_bounded(),
         );
+        // A method that hangs (a battery's `_BST`, an EC query) holds the
+        // boot processor for the whole bound each poll: the second overrun
+        // stops hardware mode for the rest of the boot.
+        if !finished && self.hardware_active() {
+            let mut overruns = self.deferred_overruns.get();
+            if overruns.overran() {
+                self.hardware.store(false, Ordering::Release);
+                output::arguments(format_args!(
+                    "{}",
+                    hardware_mode::stopped_line(AML_BOUND_MS / 1000)
+                ));
+            }
+            self.deferred_overruns.set(overruns);
+        }
     }
     fn poll_bounded(&self) {
         // SAFETY: the work dispatcher owns the loader root and driver
         // exclusion across this continuation; the Session keeps the provider.
         let provider = unsafe { &*self.provider };
-        provider.dispatch_sci(true);
+        // Only while hardware mode runs: one that fell back or stopped
+        // leaves the SCI masked, as its handler left it.
+        if self.hardware_active() {
+            provider.dispatch_sci(true);
+        }
         if EC_EVENT.swap(false, Ordering::AcqRel) || self.ec_pending.get() {
             let bindings = self.ec.borrow();
             if let Some(binding) = bindings.as_ref() {

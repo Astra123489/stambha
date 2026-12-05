@@ -213,3 +213,24 @@ fn without_an_observer_asking_no_hd_audio_controller_is_bound() {
     // (`OriginalUsersUnavailable`) after stopping the inherited engines.
     assert!(!crate::probe::Unobserved.host_audio());
 }
+
+/// An Intel controller found in a DSP class runs as plain HD Audio, and the
+/// log says so once, naming the class and what only the DSP reaches; one
+/// whose link holds no analog codec says its speakers need the DSP.
+#[test]
+fn a_dsp_class_controller_says_what_it_runs_as_and_what_it_loses() {
+    assert_eq!(
+        dsp_mode_line("0000:00:1f.3", [0x04, 0x01, 0x00]),
+        "HOST HD AUDIO 0000:00:1f.3: Intel audio in DSP mode (class 040100), run as plain HD \
+         Audio as Linux runs it without SoundWire: the codec on the HD Audio link plays the \
+         speakers and the headphone jack; the digital microphones, if the PC has them, need the \
+         DSP and are not available\n"
+    );
+    assert!(dsp_mode_line("0000:00:1f.3", [0x04, 0x03, 0x80]).contains("(class 040380)"));
+    assert_eq!(
+        dsp_no_output_line("0000:00:1f.3"),
+        "HOST HD AUDIO 0000:00:1f.3: no analog codec answers on this DSP-mode controller's HD \
+         Audio link, so its speakers are on SoundWire or I2S, which need the DSP: no sound from \
+         it\n"
+    );
+}

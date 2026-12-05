@@ -22,7 +22,7 @@ use core::{
 use stela_boot_core::guest_audio::{self, HIGH_FRAMES, HostOutput, Router, Stream};
 use stela_drivers::{
     audio::PcmFormat,
-    probe::native::hda::{Host, Output, OutputRole},
+    probe::native::hda::{Host, Output, OutputError, OutputRole},
 };
 use stela_soc::usb::audio::{CHANNELS, Counters as GuestCounters, RING_FRAMES};
 
@@ -79,6 +79,14 @@ pub(super) fn start_hda_output(hosts: &mut Vec<Host>, root: u64) {
                     "HOST HD AUDIO {} output: none: {error:?}\n",
                     host.location
                 ));
+                // A DSP-mode controller without an analog codec: its
+                // speakers need the DSP.
+                if host.dsp_class.is_some() && matches!(error, OutputError::NoAnalogOutput) {
+                    output::arguments(format_args!(
+                        "{}",
+                        stela_drivers::probe::native::hda::dsp_no_output_line(&host.location)
+                    ));
+                }
                 why = format!("{} has no output for the guest: {error:?}", host.location);
             }
         }

@@ -39,6 +39,7 @@ impl ParseState<'_> {
             "--lid-sleep" => options.lid_sleep = true,
             "--brightness-keys" => options.brightness_keys = true,
             ACPI_HARDWARE => options.acpi_hardware = true,
+            NO_ACPI_HARDWARE => options.no_acpi_hardware = true,
             HOST_CORE => {
                 let on = match value() {
                     Some("on") => true,
