@@ -81,6 +81,11 @@ fn from_disk(
     defaults
         .boot_args
         .push_str(&lock_timeout_arguments(tsc_hz, options.profile));
+    // A slower host's first boot after an install outlasts the registry
+    // quiesce wait that panics by default (`guest_timeouts::IOKIT_DEBUG`).
+    defaults
+        .boot_args
+        .push_str(&stela_boot_core::guest_timeouts::iokit_debug_argument());
     // The automatic Metal plugin repair NVRAM asked for is the manual
     // remedy's boot: single-user, filesystem protection off.
     let maintenance_write = options.maintenance_write || options.bundle_repair;
