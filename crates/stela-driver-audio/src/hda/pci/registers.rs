@@ -5,8 +5,8 @@
 //! Copyright (c) 2004 Takashi Iwai <tiwai@suse.de>
 //!                     PeiSen Hou <pshou@realtek.com.tw>
 use super::{
-    AttachError, CGCTL, CGCTL_MISCBDCGE, CLASS, Config, Identity, MmioRegisters, Prepared,
-    Registers, Rejection, ResetPolicy, Site, bar_matches,
+    AttachError, CGCTL, CGCTL_MISCBDCGE, Config, Identity, MmioRegisters, Prepared, Registers,
+    Rejection, ResetPolicy, Site, bar_matches,
 };
 use crate::bus::pci::regs;
 use crate::{
@@ -44,7 +44,7 @@ pub(super) fn associated<C: ConfigSpace>(
     let class = config.read32(regs::CLASS_REVISION)?;
     Ok(
         id == u32::from(identity.vendor) | (u32::from(identity.device) << 16)
-            && [(class >> 24) as u8, (class >> 16) as u8, (class >> 8) as u8] == CLASS
+            && [(class >> 24) as u8, (class >> 16) as u8, (class >> 8) as u8] == identity.class
             && bar_matches(config, base, config.read32(regs::BASE_ADDRESS_0)? & 4 != 0)?,
     )
 }

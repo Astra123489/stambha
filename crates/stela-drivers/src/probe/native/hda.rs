@@ -61,7 +61,37 @@ pub struct Host {
     /// The identity controls (TCSEL, snoop) that read back other than
     /// written, which Linux's `azx_init_pci` goes on past as this does.
     pub control_readbacks: hda::pci::ControlReadbacks,
+    /// The DSP class an Intel controller was found in, which runs as plain
+    /// HD Audio ([`hda::pci::DSP_CLASSES`]); `None` in the HD Audio class.
+    pub dsp_class: Option<[u8; 3]>,
 }
+
+/// The line of a controller found in a DSP class: it runs as plain HD
+/// Audio, as Linux's `snd_intel_dsp_driver_probe` selects without SoundWire,
+/// and the digital microphones only the DSP reaches are lost.
+pub fn dsp_mode_line(location: &str, class: [u8; 3]) -> String {
+    alloc::format!(
+        "HOST HD AUDIO {location}: Intel audio in DSP mode (class {:02x}{:02x}{:02x}), run as \
+         plain HD Audio as Linux runs it without SoundWire: the codec on the HD Audio link plays \
+         the speakers and the headphone jack; the digital microphones, if the PC has them, need \
+         the DSP and are not available\n",
+        class[0],
+        class[1],
+        class[2]
+    )
+}
+
+/// The line of a DSP-class controller that started no output: no analog
+/// codec answered on its link (none there, or the DSP holding the link), so
+/// the speakers are on SoundWire or I2S, which only the DSP drives.
+pub fn dsp_no_output_line(location: &str) -> String {
+    alloc::format!(
+        "HOST HD AUDIO {location}: no analog codec answers on this DSP-mode controller's HD \
+         Audio link, so its speakers are on SoundWire or I2S, which need the DSP: no sound from \
+         it\n"
+    )
+}
+
 /// What an output pin is to its codec, as Linux's parser assigns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputRole {
@@ -292,9 +322,14 @@ pub(in crate::probe) unsafe fn attach(
     clock
         .check_duration(1_000_000)
         .map_err(|error| (Error::HdaNative(RetirementError::Clock(error)), None))?;
-    let requester = services
+    let mut requester = services
         .prepare_requester(address)
         .map_err(|e| (Error::Native(e), None))?;
+    // The class it was found in: a DSP one runs as plain HD Audio.
+    let dsp_class = hda::pci::identify(requester.function_mut())
+        .ok()
+        .filter(|identity| identity.dsp_class())
+        .map(|identity| identity.class);
     let mut cold = ColdOwner {
         requester: Some(requester),
         mapping: None,
@@ -391,6 +426,7 @@ pub(in crate::probe) unsafe fn attach(
         codec_failures: discovery.codec_failures,
         discovery_error: discovery.discovery_error,
         control_readbacks: discovery.control_readbacks,
+        dsp_class,
     })
 }
 
