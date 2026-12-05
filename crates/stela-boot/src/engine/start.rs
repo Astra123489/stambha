@@ -1153,10 +1153,13 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
     if let Some(assigned) = &mut assigned
         && let Some(stage) = native_wifi_stage(wifi_native)
     {
-        match stela_loader::devices::admit_native_wifi(
+        // Checked against the board built below: a path the Mac's hardware
+        // refuses falls back to the USB Ethernet bridge instead of stopping.
+        match stela_loader::devices::admit_native_wifi_checked(
             &mut assigned.tree,
             stage,
             &mut hidden_devices,
+            stela_loader::devices::board_accepts,
         ) {
             Ok(notes) => {
                 output::arguments(format_args!(
@@ -1169,7 +1172,8 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
                 }
             }
             Err(reason) => output::arguments(format_args!(
-                "WIFI NATIVE off: {reason}; the DeviceTree stays as admitted\n"
+                "WIFI NATIVE off: {reason}; macOS's network is the USB Ethernet bridge, as with \
+                 --no-wifi-native\n"
             )),
         }
     }

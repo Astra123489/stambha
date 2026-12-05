@@ -1605,6 +1605,56 @@ fn original_mac_mini_m2_admission_is_unchanged_by_the_t602x_rows() {
     assert!(parsed.memory_cache.is_some() && parsed.t6020_memory.is_none());
 }
 
+/// The Mac mini M2's tree with macOS's own Wi-Fi hardware presented, as a
+/// boot whose guest network rides a Wi-Fi chip has it by default, parses as
+/// the engine's board with port 0's function behind `dart-apcie0`, whose
+/// mappers carry no `reg` (their streams are the port's RID2SID entries),
+/// and its PMGR admission evidence agrees with the tree.
+#[test]
+#[ignore = "oracle: STELA_TEST_M2_DT_DIR"]
+fn original_mac_mini_m2_parses_with_its_own_wifi_hardware_presented() {
+    let directory = std::env::var("STELA_TEST_M2_DT_DIR").unwrap();
+    let input = std::fs::read(format!("{directory}/j473ap.adt")).unwrap();
+    for (stage, kind) in [
+        (NativeWifi::Chip, board::EndpointKind::Bcm4387),
+        (NativeWifi::Port, board::EndpointKind::Placeholder),
+    ] {
+        let mut tree = DeviceTree::parse(&input).unwrap();
+        let mut hidden = admitted(&mut tree, 0x8112, 0x24, 0x8_0000_0000);
+        admit_native_wifi_checked(&mut tree, stage, &mut hidden, board_accepts).unwrap();
+        let bytes = tree.serialize();
+        let mut parsed = board::board(&bytes).unwrap_or_else(|e| panic!("{stage:?}: {e}"));
+        let pcie = parsed.pcie.as_ref().expect("the root complex is placed");
+        let endpoint = pcie.ports[0].endpoint.expect("port 0 has its function");
+        assert_eq!(endpoint.kind, kind);
+        // `mapper-apcie0-wlan`, which the function's `iommu-parent` names.
+        assert_eq!(parsed.darts[endpoint.iommu].runtime_mappers, [0x43]);
+        parsed
+            .power_states
+            .as_mut()
+            .expect("PMGR")
+            .apply_admission(&bytes, &hidden)
+            .unwrap_or_else(|e| panic!("{stage:?}: {e}"));
+    }
+    // A mapper the board refuses (here a two-word `reg`) turns the path off
+    // and the boot goes on with the tree as admitted, root complex hidden.
+    let mut tree = DeviceTree::parse(&input).unwrap();
+    let mut hidden = admitted(&mut tree, 0x8112, 0x24, 0x8_0000_0000);
+    tree.set_property(
+        "/arm-io/dart-apcie0/mapper-apcie0-wlan",
+        "reg",
+        vec![1, 0, 0, 0, 0, 0, 0, 0],
+    )
+    .unwrap();
+    let (before, ledger) = (tree.clone(), hidden.clone());
+    let error = admit_native_wifi_checked(&mut tree, NativeWifi::Chip, &mut hidden, board_accepts)
+        .unwrap_err();
+    assert!(error.contains("dart-apcie0 mapper"), "{error}");
+    assert_eq!((tree.clone(), hidden.clone()), (before, ledger));
+    board_accepts(&tree, &hidden).unwrap();
+    assert!(board::board(&tree.serialize()).unwrap().pcie.is_none());
+}
+
 /// Every 26B123 M2 Pro, Max and Ultra board keeps its first external
 /// display graph and its MCC, and parses as the engine's board with every
 /// CPU its tree lists.
