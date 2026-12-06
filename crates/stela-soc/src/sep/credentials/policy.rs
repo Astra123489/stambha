@@ -108,9 +108,16 @@ impl<'a> Request<'a> {
 /// How many parameters `bytes` holds (`deserializeParameters`
 /// 0xfffffe00092d6824): nothing, or a u32 count below 11 and per parameter
 /// a u32 type, a u32 length and its bytes; what follows them is not read.
-pub(super) fn parameters(mut bytes: &[u8]) -> Result<u32, i32> {
+pub(super) fn parameters(bytes: &[u8]) -> Result<u32, i32> {
+    Ok(parameter_list(bytes)?.len() as u32)
+}
+
+/// The parameters `bytes` holds, each its type and its bytes, as
+/// [`parameters`] reads them.
+pub(super) fn parameter_list(mut bytes: &[u8]) -> Result<Vec<(u32, &[u8])>, i32> {
+    let mut list = Vec::new();
     if bytes.is_empty() {
-        return Ok(0);
+        return Ok(list);
     }
     let word = |bytes: &[u8]| -> Result<u32, i32> {
         Ok(u32::from_le_bytes(
@@ -130,10 +137,13 @@ pub(super) fn parameters(mut bytes: &[u8]) -> Result<u32, i32> {
         if bytes.len() < 8 {
             return Err(BAD_PARAMETER);
         }
+        let kind = word(bytes)?;
         let length = word(&bytes[4..])? as usize;
-        bytes = bytes.get(8 + length..).ok_or(BAD_PARAMETER)?;
+        let value = bytes.get(8..8 + length).ok_or(BAD_PARAMETER)?;
+        list.push((kind, value));
+        bytes = &bytes[8 + length..];
     }
-    Ok(count)
+    Ok(list)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
