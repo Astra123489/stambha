@@ -1659,6 +1659,40 @@ fn original_mac_mini_m2_leaves_the_wifi_port_to_its_clients() {
         .value
         .clone();
     assert_eq!(&power[4..12], b"4WKpd0Pg", "pKW4 gP0d");
+    // The device wake's pin is one of the GPIO controller's, and nothing
+    // else in the tree names it, as a function or as an interrupt.
+    let wake = tree
+        .property(PORT0, "function-device_wake")
+        .expect("the port's device wake")
+        .value
+        .clone();
+    let gpio = u32::from_le_bytes(wake[..4].try_into().unwrap());
+    let path = path_of(&tree.root, "", gpio).expect("its controller");
+    let pins = tree.property(&path, "#gpio-pins").unwrap();
+    assert!(wake[8..12] < pins.value[..4] && wake[9..12] == [0; 3]);
+    fn users(node: &Node, gpio: &[u8], wake: &[u8], found: &mut Vec<String>) {
+        let interrupts = node
+            .property("interrupt-parent")
+            .is_some_and(|parent| parent.value == gpio);
+        for property in &node.properties {
+            if property.value.windows(12).any(|cells| cells == &wake[..12])
+                || interrupts
+                    && property.name() == "interrupts"
+                    && property
+                        .value
+                        .chunks(8)
+                        .any(|cells| cells[..4] == wake[8..12])
+            {
+                found.push(format!("{:?} {}", node.name(), property.name()));
+            }
+        }
+        for child in &node.children {
+            users(child, gpio, wake, found);
+        }
+    }
+    let mut found = Vec::new();
+    users(&tree.root, &wake[..4], &wake, &mut found);
+    assert_eq!(found, ["Some(\"pci-bridge0\") function-device_wake"]);
     let control = tree
         .property("/arm-io/wlan", "function-pcie_port_control")
         .expect("the port control")

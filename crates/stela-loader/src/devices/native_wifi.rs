@@ -59,7 +59,13 @@
 //!   panics `AppleMultiFunctionManager`. An unmanaged port logs "leaving
 //!   WiFi down" (0x...9b5bc44) and macOS goes on, on the USB Ethernet
 //!   bridge. `ignore-missing-endpoint` rules out `start`'s own panic for a
-//!   port that does not train (0x...9b57c24). No M2 Mac's tree has its
+//!   port that does not train (0x...9b57c24). The driver asserts device
+//!   wake before its firmware says it needs none (`deferredStart`,
+//!   0x...8f3b698); the managed interface ignores the call, the unmanaged
+//!   one passes it to the port, which panics without `function-device_wake`
+//!   (`AppleEmbeddedPCIEPort::setDeviceWake`, 0x...9463fa8; test 6b). No M2
+//!   Mac has one, so port 0 gets one, beside its `function-perst` on the
+//!   same GPIO controller, on a pin nothing uses. No M2 Mac's tree has its
 //!   WLAN unmanaged. [Inference: the DriverKit driver takes both modes, as
 //!   the kernelcache's build of it does; the hardware boot settles it.]
 use super::{COMPATIBLE, IGNORE, PHANDLE};
@@ -69,6 +75,10 @@ use stela_soc_data::board;
 
 const APCIE: &str = "/arm-io/apcie";
 const PORT0: &str = "/arm-io/apcie/pci-bridge0";
+/// Port 0's device wake function, and the GPIO pin it drives, which nothing
+/// in J473AP's tree uses.
+const DEVICE_WAKE: &str = "function-device_wake";
+const DEVICE_WAKE_PIN: u32 = 0xa5;
 const FUNCTION: &str = "wlan";
 const AMFM: &str = "/amfm";
 const SAC: &str = "function-sac";
@@ -219,6 +229,17 @@ fn admit(tree: &mut DeviceTree, stage: NativeWifi) -> core::result::Result<Vec<S
                 notes.push(format!("{PORT0} -{name}"));
             }
         }
+    } else {
+        let mut wake = port
+            .property("function-perst")
+            .map(|p| p.value.clone())
+            .filter(|value| value.len() == 16 && value[4..8] == *b"OIPG")
+            .ok_or_else(|| format!("{PORT0} has no PERST# on a GPIO"))?;
+        wake[8..12].copy_from_slice(&DEVICE_WAKE_PIN.to_le_bytes());
+        wake[12..].fill(0);
+        port.set_property(DEVICE_WAKE, wake)
+            .map_err(|error| format!("{PORT0}: {error:?}"))?;
+        notes.push(format!("{PORT0} +{DEVICE_WAKE} pin {DEVICE_WAKE_PIN:#x}"));
     }
     let dart = port
         .property("function-dart_self")

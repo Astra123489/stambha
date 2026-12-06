@@ -342,6 +342,26 @@ fn the_chip_stage_has_olyhal_power_the_chip_so_a_failed_start_is_no_panic() {
     assert!(tree.property(WLAN, "ignore-missing-endpoint").is_some());
 }
 
+/// An unmanaged port passes the driver's device wake to
+/// `AppleEmbeddedPCIEPort::setDeviceWake`, which panics without
+/// `function-device_wake` (test 6b): the chip stage gives port 0 one, on its
+/// PERST#'s GPIO controller; the port stage, which no driver wakes, has none.
+#[test]
+fn the_chip_stage_gives_port_0_a_device_wake_so_the_drivers_is_no_panic() {
+    let mut tree = j473();
+    let mut hidden = hide_unmodeled(&mut tree);
+    let admitted = (tree.clone(), hidden.clone());
+    admit_native_wifi(&mut tree, NativeWifi::Chip, &mut hidden).unwrap();
+    assert_eq!(
+        tree.property(PORT0, "function-device_wake")
+            .map(|p| p.value.clone()),
+        Some(cells(&[GPIO, u32::from_be_bytes(*b"GPIO"), 0xa5, 0]))
+    );
+    let (mut tree, mut hidden) = admitted;
+    admit_native_wifi(&mut tree, NativeWifi::Port, &mut hidden).unwrap();
+    assert!(tree.property(PORT0, "function-device_wake").is_none());
+}
+
 #[test]
 fn the_chip_stage_also_presents_the_function_and_its_platform_clients() {
     let mut tree = j473();
