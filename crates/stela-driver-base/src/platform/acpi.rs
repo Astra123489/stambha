@@ -219,6 +219,7 @@ unsafe extern "C" {
     fn stela_acpi_enable_hardware() -> Status;
     fn stela_acpi_initialize_devices() -> Status;
     fn stela_acpi_status_name(status: Status) -> *const c_char;
+    fn stela_acpi_osi_windows() -> u8;
     fn stela_acpi_guard_enter(out: *mut *mut c_void, epoch: *mut u64) -> Status;
     fn stela_acpi_guard_leave(guard: *mut c_void);
     fn stela_acpi_namespace_valid() -> u8;
@@ -697,6 +698,16 @@ impl Session {
     pub fn namespace_available(&self) -> bool {
         // SAFETY: this live session owns the global native interpreter.
         unsafe { stela_acpi_namespace_valid() != 0 }
+    }
+    /// The latest Windows the firmware asked `_OSI` about, as ACPICA keeps
+    /// it for Linux's `acpi_osi_is_win8` (`acpi_gbl_osi_data`, an
+    /// `ACPI_OSI_WIN_*` value, `0x0C` for "Windows 2012"); 0 where it asked
+    /// of none. Firmware asks mostly in `_INI`, so it is known once
+    /// [`Self::initialize_devices`] or the hardware activation ran it.
+    pub fn osi_windows(&self) -> u8 {
+        // SAFETY: a byte of this live session's interpreter, which its start
+        // clears and its `_OSI` raises under ACPICA's _OSI mutex.
+        unsafe { stela_acpi_osi_windows() }
     }
     fn guard(&self) -> Result<NamespaceGuard<'_>, Error> {
         let mut raw = ptr::null_mut();

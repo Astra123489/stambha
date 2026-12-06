@@ -1554,6 +1554,13 @@ impl HostAcpi {
             move |_| self.attach_asus_wmi(),
         );
     }
+    /// The latest Windows the firmware asked `_OSI` about, as ACPICA keeps
+    /// it for Linux's backlight choice
+    /// (`stela_drivers::platform::acpi::Session::osi_windows`).
+    #[cfg(feature = "nvk")]
+    pub(super) fn osi_windows(&self) -> u8 {
+        self.session.osi_windows()
+    }
     /// The brightness keys' outputs, for `--brightness-keys` a laptop took
     /// after hardware mode started (`stela_boot_core::laptop`): attached
     /// as [`Self::attach_laptop_controls`] attaches them with the option,
@@ -2295,9 +2302,10 @@ impl HostAcpi {
     /// ([`stela_drivers::probe::backlight::controls`]): its level set as at
     /// registration, the level a press without `_BQC` starts from, and its
     /// brightness notifications, which a laptop's brightness keys send,
-    /// stepping it ([`Self::service_brightness`]). Linux does this only
-    /// where ACPI video owns the backlight, which Stela cannot tell, so it
-    /// is asked for. One line for each device, or one saying none was found.
+    /// stepping it ([`Self::service_brightness`]), unless the GPU driver's
+    /// own backlight takes them once the display is taken, as Linux picks
+    /// (`super::gpu::panel_brightness`). One line for each device, or one
+    /// saying none was found.
     fn attach_backlights(&'static self) {
         use stela_drivers::probe::backlight;
         if !BRIGHTNESS_KEYS.load(Ordering::Acquire) {
@@ -2364,7 +2372,8 @@ impl HostAcpi {
                 Ok(notification) => {
                     output::arguments(format_args!(
                         "HOST ACPI backlight {path}: _BCL lists {} levels up to {}, {set}, and \
-                         the brightness keys step it through _BCM\n",
+                         its brightness notifications are followed (the BACKLIGHT keys line \
+                         says whether they step its _BCM or the GPU's own backlight)\n",
                         control.levels.count(),
                         control.levels.max()
                     ));

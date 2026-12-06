@@ -953,7 +953,8 @@ pub struct System {
     pub cpu_balanced: bool,
     /// Let the brightness keys drive the GPU's own Linux backlight
     /// (`BACKLIGHT_RAW`, such as amdgpu's for an OLED panel) instead of
-    /// ACPI's `_BCM`, raising a dark one at the display's start
+    /// ACPI's `_BCM` wherever it has one, nouveau's too, where without it
+    /// Linux's choice decides ([`crate::panel_backlight::choose`])
     /// (`--panel-backlight`, [`crate::panel_backlight::NATIVE`]).
     pub panel_backlight: bool,
     /// Take PR #48's Intel Wi-Fi bring-up (the AX211 at 8086:51f1's) on

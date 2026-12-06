@@ -1,15 +1,152 @@
 //! Perceptual 16-stop stepping for native Linux DRM panel backlights
 //! (`BACKLIGHT_RAW`, such as `amdgpu_bl0` on eDP OLED panels or
-//! `intel_backlight`), driven by ACPI brightness key notifications.
+//! `intel_backlight`), driven by ACPI brightness key notifications, and the
+//! choice between such a backlight and ACPI video's `_BCM` ([`choose`]).
 
 use alloc::{format, string::String};
 use core::sync::atomic::AtomicBool;
 
-/// Whether the brightness keys drive the GPU's own Linux backlight
-/// (`--panel-backlight`). Off unless given: a panel then keeps ACPI's
-/// `_BCM` as before, and no GPU's Linux backlight (nouveau's among them) is
-/// read, raised or stepped.
+/// Whether the brightness keys drive the GPU's own Linux backlight whenever
+/// it has one (`--panel-backlight`), nouveau's among them. Without it
+/// [`choose`] picks as Linux does.
 pub static NATIVE: AtomicBool = AtomicBool::new(false);
+
+/// ACPICA's `ACPI_OSI_WIN_8`, the value `_OSI ("Windows 2012")` keeps
+/// (`stela_drivers::platform::acpi::Session::osi_windows`).
+pub const OSI_WINDOWS_2012: u8 = 0x0c;
+
+/// The `_OSI` string of ACPICA's `ACPI_OSI_WIN_*` `value`, as its
+/// `acpi_default_supported_interfaces` lists them.
+pub fn osi_name(value: u8) -> Option<&'static str> {
+    const NAMES: [&str; 23] = [
+        "Windows 2000",
+        "Windows 2001",
+        "Windows 2001 SP1",
+        "Windows 2001.1",
+        "Windows 2001 SP2",
+        "Windows 2001.1 SP1",
+        "Windows 2006",
+        "Windows 2006.1",
+        "Windows 2006 SP1",
+        "Windows 2006 SP2",
+        "Windows 2009",
+        "Windows 2012",
+        "Windows 2013",
+        "Windows 2015",
+        "Windows 2016",
+        "Windows 2017",
+        "Windows 2017.2",
+        "Windows 2018",
+        "Windows 2018.2",
+        "Windows 2019",
+        "Windows 2020",
+        "Windows 2021",
+        "Windows 2022",
+    ];
+    NAMES.get(usize::from(value).checked_sub(1)?).copied()
+}
+
+/// What steps a built-in panel's brightness on the brightness keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    /// The GPU driver's own `BACKLIGHT_RAW` device.
+    Native,
+    /// ACPI video's `_BCM` on the display output devices with `_BCL`.
+    AcpiVideo,
+}
+
+/// [`choose`]'s pick and the boot log's line saying why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub control: Control,
+    pub line: String,
+}
+
+/// What steps the panel's brightness, as Linux's
+/// `__acpi_video_get_backlight_type` picks between ACPI video and the GPU
+/// driver's own backlight (`raw`): the GPU's own where the firmware asked
+/// `_OSI` for Windows 2012 or later (`osi_windows`, Linux's
+/// `acpi_osi_is_win8` in `prefer_native_over_acpi_video`), as such firmware
+/// leaves the panel to the GPU's driver and its `_BCM` may reach nothing,
+/// or where ACPI has no display output with `_BCL` and `_BCM`
+/// (`acpi_video`); else ACPI video. With `--panel-backlight` (`asked`) the
+/// GPU's own whenever it has one. nouveau's own is taken only when asked,
+/// as GSP-RM may refuse its brightness controls, where an NVIDIA-driven
+/// panel's `_BCM` is the firmware's own way.
+pub fn choose(raw: Option<Raw<'_>>, osi_windows: u8, acpi_video: bool, asked: bool) -> Choice {
+    let video = |line: String| Choice {
+        control: Control::AcpiVideo,
+        line,
+    };
+    let native = |line: String| Choice {
+        control: Control::Native,
+        line,
+    };
+    let Some(raw) = raw else {
+        return video(String::from(
+            "BACKLIGHT keys: no GPU driver registered a backlight of its own, so the brightness \
+             keys step ACPI video's _BCM",
+        ));
+    };
+    let device = format!("{} of {}", raw.name, raw.owner);
+    if raw.max == 0 {
+        return video(format!(
+            "BACKLIGHT keys: {device} has no levels (max 0), so the brightness keys step ACPI \
+             video's _BCM"
+        ));
+    }
+    if asked {
+        return native(format!(
+            "BACKLIGHT keys: {device} takes the brightness keys (--panel-backlight); ACPI video's \
+             _BCM is left alone"
+        ));
+    }
+    if raw.owner.starts_with("nouveau ") {
+        return video(format!(
+            "BACKLIGHT keys: {device} takes the brightness keys only with --panel-backlight, so \
+             they step ACPI video's _BCM"
+        ));
+    }
+    let asked_of = match osi_name(osi_windows) {
+        Some(name) => format!("asked _OSI (\"{name}\")"),
+        None => String::from("asked _OSI of no Windows version"),
+    };
+    if osi_windows >= OSI_WINDOWS_2012 {
+        return native(format!(
+            "BACKLIGHT keys: {device} takes the brightness keys: the firmware {asked_of}, \
+             Windows 2012 or later, so as Linux the GPU's own backlight is used and ACPI video's \
+             _BCM is left alone"
+        ));
+    }
+    if !acpi_video {
+        return native(format!(
+            "BACKLIGHT keys: {device} takes the brightness keys: ACPI has no display output with \
+             _BCL and _BCM"
+        ));
+    }
+    video(format!(
+        "BACKLIGHT keys: ACPI video's _BCM takes the brightness keys: the firmware {asked_of} \
+         and of nothing from Windows 2012 on, so as Linux {device} is left to it \
+         (--panel-backlight takes it)"
+    ))
+}
+
+/// The level the GPU's own backlight is raised to once the display is
+/// taken, where it is `now`: under 5% of `max` the panel is dark or near
+/// it, as Fennec's laptops were as the GPU started, so the level it held
+/// before the display was taken (`started`) where that was 5% or more, else
+/// the maximum, as ACPI video's registration sets its highest. `None`
+/// leaves it as it is.
+pub fn raised(started: Option<u32>, now: u32, max: u32) -> Option<u32> {
+    let dim = |level: u32| u64::from(level) * 100 < u64::from(max) * 5;
+    if max == 0 || !dim(now.min(max)) {
+        return None;
+    }
+    Some(match started {
+        Some(level) if !dim(level.min(max)) => level.min(max),
+        _ => max,
+    })
+}
 
 /// `ACPI_VIDEO_NOTIFY_*` codes (matching `stela_drivers::probe::backlight`).
 pub const NOTIFY_CYCLE: u32 = 0x85;
@@ -128,6 +265,123 @@ mod tests {
              (100%), after 96000 (100%), max 96000"
         );
         assert!(report(None, None, 0).starts_with("BACKLIGHT none: "));
+    }
+
+    const INTEL: Raw<'static> = Raw {
+        name: "intel_backlight",
+        owner: "i915 0000:00:02.0",
+        max: 96000,
+    };
+
+    /// dev64's Dell: firmware that asks for Windows 2012 or later and an
+    /// i915 backlight of its own, where the keys stepped ACPI's `_BCM` from
+    /// 100 while the panel's own PWM stayed at 25%. As Linux, the GPU's own
+    /// backlight takes them.
+    #[test]
+    fn windows_2012_firmware_with_a_gpu_backlight_gives_the_keys_to_it() {
+        let choice = choose(Some(INTEL), 0x17, true, false);
+        assert_eq!(choice.control, Control::Native);
+        assert_eq!(
+            choice.line,
+            "BACKLIGHT keys: intel_backlight of i915 0000:00:02.0 takes the brightness keys: the \
+             firmware asked _OSI (\"Windows 2022\"), Windows 2012 or later, so as Linux the \
+             GPU's own backlight is used and ACPI video's _BCM is left alone"
+        );
+        assert_eq!(
+            choose(Some(INTEL), OSI_WINDOWS_2012, true, false).control,
+            Control::Native
+        );
+        let amd = Raw {
+            name: "amdgpu_bl1",
+            owner: "amdgpu 0000:c4:00.0",
+            max: 255,
+        };
+        assert_eq!(
+            choose(Some(amd), 0x0e, true, false).control,
+            Control::Native
+        );
+    }
+
+    /// Older firmware keeps ACPI video where it has a `_BCM`, as Linux;
+    /// without one, or with `--panel-backlight`, the GPU's own takes them.
+    #[test]
+    fn older_firmware_keeps_acpi_video_where_it_has_one() {
+        let choice = choose(Some(INTEL), 0x0b, true, false);
+        assert_eq!(choice.control, Control::AcpiVideo);
+        assert_eq!(
+            choice.line,
+            "BACKLIGHT keys: ACPI video's _BCM takes the brightness keys: the firmware asked _OSI \
+             (\"Windows 2009\") and of nothing from Windows 2012 on, so as Linux intel_backlight \
+             of i915 0000:00:02.0 is left to it (--panel-backlight takes it)"
+        );
+        assert!(
+            choose(Some(INTEL), 0, true, false)
+                .line
+                .contains("asked _OSI of no Windows version")
+        );
+        assert_eq!(
+            choose(Some(INTEL), 0x0b, false, false).control,
+            Control::Native
+        );
+        assert_eq!(
+            choose(Some(INTEL), 0x0b, true, true).control,
+            Control::Native
+        );
+    }
+
+    /// No backlight of the GPU's own, one without levels, or nouveau's
+    /// unasked: ACPI video's `_BCM` keeps the keys.
+    #[test]
+    fn without_a_usable_gpu_backlight_acpi_video_keeps_the_keys() {
+        assert_eq!(choose(None, 0x17, true, true).control, Control::AcpiVideo);
+        let none = Raw { max: 0, ..INTEL };
+        assert_eq!(
+            choose(Some(none), 0x17, true, true).control,
+            Control::AcpiVideo
+        );
+        let nouveau = Raw {
+            name: "nv_backlight",
+            owner: "nouveau 0000:01:00.0",
+            max: 100,
+        };
+        assert_eq!(
+            choose(Some(nouveau), 0x17, true, false).control,
+            Control::AcpiVideo
+        );
+        assert_eq!(
+            choose(Some(nouveau), 0x17, false, false).control,
+            Control::AcpiVideo
+        );
+        assert_eq!(
+            choose(Some(nouveau), 0x17, true, true).control,
+            Control::Native
+        );
+    }
+
+    #[test]
+    fn osi_names_follow_acpicas_values() {
+        assert_eq!(osi_name(0), None);
+        assert_eq!(osi_name(0x01), Some("Windows 2000"));
+        assert_eq!(osi_name(0x0b), Some("Windows 2009"));
+        assert_eq!(osi_name(OSI_WINDOWS_2012), Some("Windows 2012"));
+        assert_eq!(osi_name(0x0e), Some("Windows 2015"));
+        assert_eq!(osi_name(0x17), Some("Windows 2022"));
+        assert_eq!(osi_name(0x18), None);
+    }
+
+    /// A panel dark or near it once the display is taken goes back to the
+    /// level it held before, or to the maximum where that was dim too; one
+    /// lit is left as the firmware or the user had it.
+    #[test]
+    fn a_dim_panel_is_raised_to_the_level_it_had() {
+        assert_eq!(raised(Some(24800), 24800, 96000), None);
+        assert_eq!(raised(Some(4800), 4800, 96000), None);
+        assert_eq!(raised(Some(48000), 960, 96000), Some(48000));
+        assert_eq!(raised(Some(48000), 0, 96000), Some(48000));
+        assert_eq!(raised(Some(960), 0, 96000), Some(96000));
+        assert_eq!(raised(None, 0, 255), Some(255));
+        assert_eq!(raised(Some(500), 0, 255), Some(255));
+        assert_eq!(raised(None, 0, 0), None);
     }
 
     #[test]
