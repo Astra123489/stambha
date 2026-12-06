@@ -3311,7 +3311,7 @@ fn a_first_poll_long_after_attach_still_waits_for_alive() {
     device.inject(wifi.radio().rom().unwrap(), &alive);
     for _ in 0..600 {
         wifi.carrier();
-        if wifi.radio().stage() == Standing::Idle {
+        if wifi.radio().phase() == Phase::AuthenticationRequired {
             assert_eq!(wifi.radio().address(), Mac(LOCAL));
             assert!(!native.state.lock().unwrap().ops.iter().any(stopped));
             return;
