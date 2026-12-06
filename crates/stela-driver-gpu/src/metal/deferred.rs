@@ -12,8 +12,24 @@
 //! runs a job in slices ([`Sliced`]): the job gives its processor back at
 //! points the platform chooses and any processor resumes it later. It
 //! computes the same; it holds the compile lock from its first slice to its
-//! end.
-use super::compiler::CompileLock;
+//! end, unless it is set aside.
+//!
+//! Jobs ran one at a time, oldest first, so one long job held every other:
+//! on italiano's i7-8565U (UHD 620) the anv compile of WindowServer's
+//! `glass_background_sdf_cr_lph` took 45 s of slices, and the compiles of
+//! the pipelines WindowServer asked for next queued 83 s behind it. A
+//! pipeline creation that has run [`ASIDE_AFTER_MILLIS`] while another job
+//! waits is set aside ([`sets_aside`]): it keeps its compile stack and gives
+//! up the compile lock, and the queue runs on a second stack, the job set
+//! aside taking one slice in [`ASIDE_EVERY`] while others run and every
+//! slice while none does ([`pick`]).
+//!
+//! A guest call that waited [`BACKGROUND_AFTER_MILLIS`] for a render
+//! pipeline's creation goes on without it ([`COMPILING`]): the pipeline is
+//! answered and its draws draw nothing until the job made it, where
+//! WindowServer's `newRenderPipelineState` waited for the whole compile,
+//! drew no frame meanwhile, and was ended 55 s later, the session with it.
+use super::{compiler::CompileLock, error::Error};
 use alloc::{boxed::Box, sync::Arc};
 use core::{
     any::Any,
@@ -236,11 +252,159 @@ pub const fn busy_wait_millis() -> u64 {
     Taker::Busy.after_millis() + busy_pause_millis(false)
 }
 
+/// What a draw meets whose render pipeline, or the variant it binds, a job
+/// still makes in the background: it draws nothing, and the call goes on.
+pub const COMPILING: Error =
+    Error::Unsupported("a render pipeline still compiles in the background");
+
+/// How long a guest call waits for a render pipeline's job before it goes on
+/// without it ([`COMPILING`]), in milliseconds: a fraction of a second of
+/// frames, after which the pipeline's draws draw nothing until it is made.
+pub const BACKGROUND_AFTER_MILLIS: u64 = 250;
+
+/// How long a pipeline creation runs, in its slices' time, before it is set
+/// aside while another job waits ([`sets_aside`]), in milliseconds.
+pub const ASIDE_AFTER_MILLIS: u64 = 250;
+
+/// While other jobs run, the job set aside takes one slice after this many
+/// of theirs ([`pick`]): it still ends, and a lock of the driver's it holds
+/// between its slices, which they may wait for, is let go.
+pub const ASIDE_EVERY: u32 = 4;
+
+/// The jobs a processor that offers to run one may take ([`pick`]).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Lanes {
+    /// A job runs in slices and waits between them: whether it is due.
+    pub foreground: Option<bool>,
+    /// The oldest queued job waited long enough for this processor.
+    pub queued: bool,
+    /// A job set aside waits between its slices: whether it is due.
+    pub aside: Option<bool>,
+    /// Slices of other jobs since the job set aside last ran.
+    pub since_aside: u32,
+}
+
+/// What a processor runs of [`Lanes`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Pick {
+    /// The next slice of the job in slices.
+    Foreground,
+    /// The oldest queued job, on the stack the job set aside leaves free.
+    Start,
+    /// The next slice of the job set aside.
+    Aside,
+    Nothing,
+}
+
+/// The job set aside runs one slice in [`ASIDE_EVERY`] while others are
+/// due, and whenever nothing else is; otherwise the job in slices runs on,
+/// and with none, the oldest queued job starts.
+pub const fn pick(lanes: Lanes) -> Pick {
+    let aside = matches!(lanes.aside, Some(true));
+    if aside && lanes.since_aside >= ASIDE_EVERY {
+        return Pick::Aside;
+    }
+    match lanes.foreground {
+        Some(true) => Pick::Foreground,
+        None if lanes.queued => Pick::Start,
+        _ if aside => Pick::Aside,
+        _ => Pick::Nothing,
+    }
+}
+
+/// Whether a job of `owner` that ran `ran` ticks in its slices is set aside
+/// for the queue: a pipeline creation (the driver's compile, which takes no
+/// lock of the AIR compiler's), past `after` ticks (zero sets none aside),
+/// while another job waits and no other job is set aside.
+pub const fn sets_aside(
+    owner: Owner,
+    ran: u64,
+    after: u64,
+    queued: bool,
+    aside_free: bool,
+) -> bool {
+    matches!(owner, Owner::Backend) && after != 0 && ran >= after && queued && aside_free
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Taker, URGENT_WAIT_MILLIS, busy_pause_after_slice, busy_pause_millis, busy_wait_millis,
+        ASIDE_EVERY, Lanes, Owner, Pick, Taker, URGENT_WAIT_MILLIS, busy_pause_after_slice,
+        busy_pause_millis, busy_wait_millis, pick, sets_aside,
     };
+
+    /// One processor's offers, each running what [`pick`] picks, of a job
+    /// in slices that ends after `foreground` slices, a queue of `queued`
+    /// one-slice jobs and a job set aside that ends after `aside` slices:
+    /// the order slices ran in, `F`, `S` (a queued job) and `A`.
+    fn schedule(mut foreground: u32, mut queued: u32, mut aside: u32) -> alloc::string::String {
+        let mut ran = alloc::string::String::new();
+        let mut since_aside = 0;
+        loop {
+            let lanes = Lanes {
+                foreground: (foreground != 0).then_some(true),
+                queued: queued != 0,
+                aside: (aside != 0).then_some(true),
+                since_aside,
+            };
+            match pick(lanes) {
+                Pick::Foreground => {
+                    foreground -= 1;
+                    since_aside += 1;
+                    ran.push('F');
+                }
+                Pick::Start => {
+                    queued -= 1;
+                    since_aside += 1;
+                    ran.push('S');
+                }
+                Pick::Aside => {
+                    aside -= 1;
+                    since_aside = 0;
+                    ran.push('A');
+                }
+                Pick::Nothing => return ran,
+            }
+        }
+    }
+
+    /// italiano's login: the 45 s compile is set aside, and the jobs queued
+    /// behind it run at once, the compile taking one slice in five, then
+    /// every slice once they are done. Before, the queue waited for its end.
+    #[test]
+    fn a_job_set_aside_leaves_the_queue_to_run_and_still_ends() {
+        assert_eq!(ASIDE_EVERY, 4);
+        assert_eq!(schedule(0, 6, 3), "SSSSASSAA");
+        assert_eq!(schedule(0, 0, 3), "AAA");
+        // A job in slices runs before the queue, and the aside one still
+        // has its share.
+        assert_eq!(schedule(5, 2, 2), "FFFFAFSSA");
+        // Not due, it waits; nothing else due, a due one set aside runs.
+        let lanes = Lanes {
+            foreground: Some(false),
+            queued: true,
+            aside: Some(true),
+            since_aside: 0,
+        };
+        assert_eq!(pick(lanes), Pick::Aside);
+        let none_due = Lanes {
+            aside: Some(false),
+            ..lanes
+        };
+        assert_eq!(pick(none_due), Pick::Nothing);
+    }
+
+    #[test]
+    fn only_a_long_pipeline_creation_with_others_waiting_is_set_aside() {
+        let after = 250;
+        assert!(sets_aside(Owner::Backend, after, after, true, true));
+        assert!(!sets_aside(Owner::Backend, after - 1, after, true, true));
+        // The AIR compiler's jobs hold its lock: never set aside.
+        assert!(!sets_aside(Owner::Compiler, 10 * after, after, true, true));
+        assert!(!sets_aside(Owner::Backend, 10 * after, after, false, true));
+        assert!(!sets_aside(Owner::Backend, 10 * after, after, true, false));
+        assert!(!sets_aside(Owner::Backend, u64::MAX, 0, true, true));
+    }
 
     #[test]
     fn a_job_waits_about_a_frame_with_every_processor_busy() {

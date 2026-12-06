@@ -58,8 +58,13 @@
 //! The platform runs the jobs ([`SharedService::run_job`]) where it allows
 //! long host work, one at a time on a stack of their own
 //! ([`SharedService::set_compile_stack`]) under the compile lock, which AIR
-//! compilations in a turn also take. What a job made is adopted at the next
-//! call's turn, which its call's next run then finds. Only owned inputs
+//! compilations in a turn also take. A long pipeline creation is set aside
+//! on its stack, without the lock, while the queue runs on a second one
+//! ([`SharedService::set_aside_stack`]), their slices taking turns. What a
+//! job made is adopted at the next call's turn, which its call's next run
+//! then finds. A render pipeline creation or commit that waited long enough
+//! for its job runs again in the background ([`deferred::COMPILING`]): it
+//! goes on, and draws nothing with what the job still makes. Only owned inputs
 //! cross: the libraries' bytes, the driver's NIR options, copies of NIR and
 //! pipeline caches, which are internally synchronized; the device's queue
 //! and command pools stay the turn's.
@@ -69,7 +74,7 @@ use super::{
 };
 use crate::metal::{
     compiler::{self, AirCompiler, CompileLock, SharedHold},
-    deferred::{self, Done, Job, JobLock, Made, Owner, Sliced, Slicer},
+    deferred::{self, Done, Job, JobLock, Lanes, Made, Owner, Pick, Sliced, Slicer},
     shader::Compiler,
     timing::CallPhases,
     vulkan::{
@@ -132,6 +137,20 @@ pub struct SharedService<B: Backend, C: Compiler> {
     /// The stack jobs run on, zero while the platform runs none, and the
     /// lock they run under.
     compile_stack: AtomicU64,
+    /// A second stack, zero for none: while a job set aside keeps one of
+    /// the two, the queue's jobs run on the other
+    /// ([`SharedService::set_aside_stack`]).
+    aside_stack: AtomicU64,
+    /// The ticks of slices after which a pipeline creation is set aside
+    /// while another job waits, zero for never ([`deferred::sets_aside`]).
+    aside_after: AtomicU64,
+    /// The ticks a parked render pipeline creation or commit waits for its
+    /// job before it runs again in the background, zero for never
+    /// ([`deferred::COMPILING`]).
+    background_after: AtomicU64,
+    /// Set while a processor runs a job's slice: slices of the job set
+    /// aside and of the queue's run in turns, never together.
+    slicing: AtomicBool,
     /// The platform's [`Slicer`], as an address, zero while jobs run whole.
     slicer: AtomicUsize,
     /// Calls made again after a withdrawn host call, which name their jobs.
@@ -185,11 +204,45 @@ struct Jobs {
     /// The job that ran a slice and gave its processor back, while no
     /// processor resumes it.
     active: Option<Active>,
+    /// A long pipeline creation set aside for the queue
+    /// ([`deferred::sets_aside`]), between its slices, and its key, kept
+    /// until it ended.
+    aside: Option<Active>,
+    aside_key: Option<[u8; 32]>,
+    /// Slices of other jobs since the one set aside last ran.
+    since_aside: u32,
     /// Jobs that ran, for the next turn to adopt.
     done: Vec<Done>,
     /// Calls answered `Pending`, by the key they wait for.
     parked: VecDeque<Parked>,
     report: JobReport,
+}
+
+impl Jobs {
+    /// Whether the job of `key` runs: in slices or set aside.
+    fn runs(&self, key: [u8; 32]) -> bool {
+        self.running == Some(key) || self.aside_key == Some(key)
+    }
+
+    /// Whether the job of `key` is still to run or runs.
+    fn waits(&self, key: [u8; 32]) -> bool {
+        self.runs(key) || self.queued.iter().any(|(job, _)| job.key == key)
+    }
+
+    /// Queues each of `new` at `now` unless one of its key is queued,
+    /// running or done: those are answered, for the caller to drop outside
+    /// the lock, as a job frees what it holds.
+    fn enqueue(&mut self, new: Vec<Job>, now: u64) -> Vec<Job> {
+        let mut unwanted = Vec::new();
+        for job in new {
+            if self.waits(job.key) || self.done.iter().any(|done| done.key == job.key) {
+                unwanted.push(job);
+            } else {
+                self.queued.push_back((job, now));
+            }
+        }
+        unwanted
+    }
 }
 
 /// A job run in slices ([`SharedService::set_job_slicer`]), between them.
@@ -198,8 +251,12 @@ struct Active {
     /// What it made, once it ended.
     made: Arc<Spin<Option<Done>>>,
     /// The compile lock, from its first slice until what it made is
-    /// published.
-    _held: SharedHold,
+    /// published; none once it is set aside.
+    _held: Option<SharedHold>,
+    /// Who adopts what it makes.
+    owner: Owner,
+    /// The compile stack it runs on.
+    stack: u64,
     /// From queueing to its first slice.
     waited: u64,
     /// When its last slice ended.
@@ -207,6 +264,13 @@ struct Active {
     /// Its slices' ticks, and how many it ran.
     ticks: u64,
     slices: u64,
+}
+
+/// Which job a slice ran.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Foreground,
+    Aside,
 }
 
 /// What one [`SharedService::run_job`] ran.
@@ -218,6 +282,10 @@ pub struct JobSlice {
     pub finished: bool,
     /// Its ticks: one slice, or the whole job when it ran whole.
     pub ticks: u64,
+    /// It ran a slice of the job set aside.
+    pub aside: bool,
+    /// The job it ran was set aside after it.
+    pub set_aside: bool,
 }
 
 /// A call answered `Pending`: the same call made again is answered so
@@ -231,6 +299,30 @@ struct Parked {
     key: [u8; 32],
     /// When it was first answered `Pending`, in the platform's ticks.
     at: u64,
+    /// When it parked on `key`: a render pipeline creation or commit that
+    /// waited [`SharedService::set_background_after`] since runs again in
+    /// the background.
+    since: u64,
+}
+
+/// What a call made again while it is parked is answered
+/// ([`SharedService::still_pending`]).
+enum Again {
+    /// `Pending`, without a turn: its job still runs.
+    Pending,
+    /// A turn in the background ([`deferred::COMPILING`]): it waited long
+    /// enough. When it first was answered `Pending`.
+    Background(u64),
+    /// A turn, as any call.
+    Run,
+}
+
+/// Whether a call of `operation` that waits for a job goes on in the
+/// background: a render pipeline creation, answered while its job runs, and
+/// a commit, whose draws of render pipelines and variants that jobs still
+/// make draw nothing.
+fn backgrounds(operation: u32) -> bool {
+    operation == Operation::NewRenderPipeline.raw() || operation == Operation::Commit.raw()
 }
 
 /// More calls than wait at once; the oldest is forgotten, and asks again.
@@ -259,6 +351,13 @@ pub struct JobReport {
     pub resumed: u64,
     pub resumed_after: u64,
     pub longest_resumed_after: u64,
+    /// Jobs set aside for the queue, and slices run of one set aside.
+    pub set_aside: u64,
+    pub aside_slices: u64,
+    /// Parked calls that ran again in the background, and the jobs calls
+    /// left there, which no call waits for.
+    pub backgrounded: u64,
+    pub background_jobs: u64,
 }
 
 /// The operation [`Served`] names for the kext's import of wired memory,
@@ -765,6 +864,10 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             publishable: AtomicBool::new(publishable),
             early: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; PENDING],
             compile_stack: AtomicU64::new(0),
+            aside_stack: AtomicU64::new(0),
+            aside_after: AtomicU64::new(0),
+            background_after: AtomicU64::new(0),
+            slicing: AtomicBool::new(false),
             slicer: AtomicUsize::new(0),
             waited_calls: AtomicU64::new(0),
             wait_bound: AtomicU64::new(0),
@@ -795,6 +898,22 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// [`Self::run_job`].
     pub fn set_compile_stack(&self, stack: u64) {
         self.compile_stack.store(stack, Ordering::Release);
+    }
+
+    /// Sets a pipeline creation that ran `after` ticks in its slices aside
+    /// while another job waits, keeping `stack`, a second compile stack, for
+    /// the queue's jobs ([`deferred::sets_aside`]). Before it, jobs ran one
+    /// at a time to their end, the queue waiting behind a compile of 45 s.
+    pub fn set_aside_stack(&self, stack: u64, after: u64) {
+        self.aside_after.store(after, Ordering::Release);
+        self.aside_stack.store(stack, Ordering::Release);
+    }
+
+    /// Runs a parked render pipeline creation or commit again once it has
+    /// waited `ticks` for its job, letting it go on without what the job
+    /// makes ([`deferred::COMPILING`]); zero waits for the job.
+    pub fn set_background_after(&self, ticks: u64) {
+        self.background_after.store(ticks, Ordering::Release);
     }
 
     /// The top of the stack this service's turns run on.
@@ -991,10 +1110,14 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
 
     /// Publishes what a job made, which ran `ticks` in `slices` steps after
     /// waiting `waited`: only then may another processor take the next job,
-    /// which the caller's hold of the compile lock keeps from it.
-    fn publish_done(&self, done: Option<Done>, ticks: u64, slices: u64, waited: u64) {
+    /// which the caller's hold of the compile lock keeps from it. One of
+    /// `lane` [`Lane::Aside`] was set aside, holding no lock.
+    fn publish_done(&self, done: Option<Done>, ticks: u64, slices: u64, waited: u64, lane: Lane) {
         self.jobs.with(|jobs| {
-            jobs.running = None;
+            match lane {
+                Lane::Foreground => jobs.running = None,
+                Lane::Aside => jobs.aside_key = None,
+            }
             jobs.done.extend(done);
             let report = &mut jobs.report;
             report.ran += 1;
@@ -1019,12 +1142,14 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         self.jobs.with(|jobs| {
             jobs.report.longest_slice = jobs.report.longest_slice.max(ran);
         });
-        self.publish_done(done, ran, 1, now.wrapping_sub(queued));
+        self.publish_done(done, ran, 1, now.wrapping_sub(queued), Lane::Foreground);
         drop(held);
         Some(JobSlice {
             started: true,
             finished: true,
             ticks: ran,
+            aside: false,
+            set_aside: false,
         })
     }
 
@@ -1035,45 +1160,65 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         older_than: u64,
         resume_after: u64,
     ) -> Option<JobSlice> {
-        let now = (self.host.ticks)();
-        // One processor at a time takes the job between its slices; while
-        // one does, the job's hold of the compile lock keeps others from
-        // starting another.
-        let (resumed, between) = self.jobs.with(|jobs| match &jobs.active {
-            Some(active) if now.wrapping_sub(active.last) >= resume_after => {
-                (jobs.active.take(), false)
-            }
-            Some(_) => (None, true),
-            None => (None, false),
-        });
-        if between {
+        // One slice at a time, of whichever job: the queue's jobs and the
+        // one set aside take turns, never run together.
+        if self.slicing.swap(true, Ordering::Acquire) {
             return None;
         }
-        let (mut active, started) = match resumed {
-            Some(active) => (active, false),
-            None => {
-                let held = self.job_lock.lock.try_hold_shared()?;
-                let (job, queued) = self.take_job(now, older_than)?;
-                let made = Arc::new(Spin::new(None));
-                let into = made.clone();
-                let sliced = slicer(
-                    stack,
-                    Box::new(move || {
-                        let done = job.run_sliced();
-                        into.with(|made| *made = Some(done));
-                    }),
-                );
-                let active = Active {
-                    sliced,
-                    made,
-                    _held: held,
-                    waited: now.wrapping_sub(queued),
-                    last: now,
-                    ticks: 0,
-                    slices: 0,
-                };
-                (active, true)
+        let slice = self.run_lanes(stack, slicer, older_than, resume_after);
+        self.slicing.store(false, Ordering::Release);
+        slice
+    }
+
+    /// [`Self::run_slice`]'s slice, which [`deferred::pick`] picks.
+    fn run_lanes(
+        &self,
+        stack: u64,
+        slicer: Slicer,
+        older_than: u64,
+        resume_after: u64,
+    ) -> Option<JobSlice> {
+        let now = (self.host.ticks)();
+        let (resumed, aside_due, aside_stack) = self.jobs.with(|jobs| {
+            let due = |active: &Active| now.wrapping_sub(active.last) >= resume_after;
+            let lanes = Lanes {
+                foreground: jobs.active.as_ref().map(due),
+                queued: jobs
+                    .queued
+                    .front()
+                    .is_some_and(|&(_, queued)| now.wrapping_sub(queued) >= older_than),
+                aside: jobs.aside.as_ref().map(due),
+                since_aside: jobs.since_aside,
+            };
+            let aside_stack = jobs.aside.as_ref().map(|aside| aside.stack);
+            match deferred::pick(lanes) {
+                Pick::Foreground => Some((
+                    jobs.active.take().map(|active| (active, Lane::Foreground)),
+                    false,
+                    aside_stack,
+                )),
+                Pick::Aside => Some((
+                    jobs.aside.take().map(|aside| (aside, Lane::Aside)),
+                    true,
+                    aside_stack,
+                )),
+                Pick::Start => Some((None, lanes.aside == Some(true), aside_stack)),
+                Pick::Nothing => None,
             }
+        })?;
+        let (mut active, lane, started) = match resumed {
+            Some((active, lane)) => (active, lane, false),
+            None => match self.start_job(stack, aside_stack, slicer, now, older_than) {
+                Some(active) => (active, Lane::Foreground, true),
+                // The compile lock is another's, as one destroying what jobs
+                // use holds it while it waits for the job set aside.
+                None if aside_due => (
+                    self.jobs.with(|jobs| jobs.aside.take())?,
+                    Lane::Aside,
+                    false,
+                ),
+                None => return None,
+            },
         };
         let began = (self.host.ticks)();
         let finished = active.sliced.resume();
@@ -1084,26 +1229,101 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         active.last = ended;
         self.jobs.with(|jobs| {
             jobs.report.longest_slice = jobs.report.longest_slice.max(ran);
+            match lane {
+                Lane::Aside => {
+                    jobs.report.aside_slices += 1;
+                    jobs.since_aside = 0;
+                }
+                Lane::Foreground => jobs.since_aside = jobs.since_aside.saturating_add(1),
+            }
         });
+        let mut set_aside = false;
         if finished {
             let done = active.made.with(Option::take);
-            self.publish_done(done, active.ticks, active.slices, active.waited);
+            self.publish_done(done, active.ticks, active.slices, active.waited, lane);
             // The compile lock goes with it, after the publication.
             drop(active);
+            if lane == Lane::Aside {
+                self.job_lock.lock.leave_aside();
+            }
         } else {
-            self.jobs.with(|jobs| jobs.active = Some(active));
+            let after = self.aside_after.load(Ordering::Acquire);
+            let second = self.aside_stack.load(Ordering::Acquire) != 0;
+            self.jobs.with(|jobs| {
+                if lane == Lane::Aside {
+                    jobs.aside = Some(active);
+                    return;
+                }
+                let free = second && jobs.aside.is_none() && jobs.aside_key.is_none();
+                let queued = !jobs.queued.is_empty();
+                if !deferred::sets_aside(active.owner, active.ticks, after, queued, free) {
+                    jobs.active = Some(active);
+                    return;
+                }
+                // Counted before the lock goes: one who takes the lock to
+                // destroy what jobs use then waits for this job too.
+                self.job_lock.lock.enter_aside();
+                active._held = None;
+                jobs.aside_key = jobs.running.take();
+                jobs.aside = Some(active);
+                jobs.since_aside = 0;
+                jobs.report.set_aside += 1;
+                set_aside = true;
+            });
         }
         Some(JobSlice {
             started,
             finished,
             ticks: ran,
+            aside: lane == Lane::Aside,
+            set_aside,
+        })
+    }
+
+    /// Starts the oldest job that waited `older_than` ticks at `now`, for
+    /// its first slice, under the compile lock: on `stack`, or on the second
+    /// stack while the job set aside keeps `stack`.
+    fn start_job(
+        &self,
+        stack: u64,
+        aside_stack: Option<u64>,
+        slicer: Slicer,
+        now: u64,
+        older_than: u64,
+    ) -> Option<Active> {
+        let stack = match aside_stack {
+            Some(kept) if kept == stack => self.aside_stack.load(Ordering::Acquire),
+            _ => stack,
+        };
+        let held = self.job_lock.lock.try_hold_shared()?;
+        let (job, queued) = self.take_job(now, older_than)?;
+        let owner = job.owner;
+        let made = Arc::new(Spin::new(None));
+        let into = made.clone();
+        let sliced = slicer(
+            stack,
+            Box::new(move || {
+                let done = job.run_sliced();
+                into.with(|made| *made = Some(done));
+            }),
+        );
+        Some(Active {
+            sliced,
+            made,
+            _held: Some(held),
+            owner,
+            stack,
+            waited: now.wrapping_sub(queued),
+            last: now,
+            ticks: 0,
+            slices: 0,
         })
     }
 
     /// Whether a deferred job waits to run.
     pub fn jobs_waiting(&self) -> bool {
         self.jobs
-            .with(|jobs| !jobs.queued.is_empty() || jobs.active.is_some())
+            .with(|jobs| !jobs.queued.is_empty() || jobs.active.is_some() || jobs.aside.is_some())
     }
 
     /// Whether a job waits in the queue for a processor to start it.
@@ -1111,8 +1331,16 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         self.jobs.with(|jobs| !jobs.queued.is_empty())
     }
 
-    /// Whether a job ran a slice and waits to be resumed.
+    /// Whether a job ran a slice and waits to be resumed: the queue's, or
+    /// the one set aside.
     pub fn job_between_slices(&self) -> bool {
+        self.jobs
+            .with(|jobs| jobs.active.is_some() || jobs.aside.is_some())
+    }
+
+    /// Whether a job of the queue's, not the one set aside, ran a slice and
+    /// waits to be resumed: no other starts meanwhile.
+    pub fn queued_job_between_slices(&self) -> bool {
         self.jobs.with(|jobs| jobs.active.is_some())
     }
 
@@ -1124,10 +1352,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         self.jobs.with(|jobs| {
             jobs.parked
                 .iter()
-                .filter(|parked| {
-                    jobs.running == Some(parked.key)
-                        || jobs.queued.iter().any(|(job, _)| job.key == parked.key)
-                })
+                .filter(|parked| jobs.waits(parked.key))
                 .map(|parked| now.saturating_sub(parked.at))
                 .max()
                 .unwrap_or(0)
@@ -1142,27 +1367,60 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// Hands what jobs made to their owners, in a turn.
     fn adopt_jobs(&self, turn: &mut Turn<'_, B, C>) {
         let done = self.jobs.with(|jobs| core::mem::take(&mut jobs.done));
+        let adopted = done.len() as u64;
         for done in done {
             match done.owner {
                 Owner::Compiler => turn.device().compiler_mut().adopt_job(done),
                 Owner::Backend => turn.device().backend().adopt_job(done),
             }
         }
+        if adopted != 0 {
+            turn.device().note_adopted(adopted);
+        }
+    }
+
+    /// Queues jobs no call waits for: those of creations that went on in
+    /// the background ([`deferred::COMPILING`]), unless one of their key is
+    /// queued, running or done.
+    fn queue_background(&self, new: Vec<Job>) {
+        let now = (self.host.ticks)();
+        let count = new.len() as u64;
+        let (unwanted, unstarted) = self.jobs.with(|jobs| {
+            let unwanted = jobs.enqueue(new, now);
+            jobs.report.background_jobs += count;
+            (unwanted, !jobs.queued.is_empty())
+        });
+        // Dropped outside the lock: a job frees what it holds.
+        drop(unwanted);
+        if unstarted {
+            (self.host.job_waiting)();
+        }
+    }
+
+    /// Render pipelines made in the background since the last call, unless
+    /// a call holds the service now.
+    pub fn background_report(&self) -> Option<alloc::string::String> {
+        let mut turn = self.try_turn()?;
+        let report = turn.device().take_background_report()?;
+        Some(alloc::format!("{report}"))
     }
 
     /// Answers the call at `record` `Pending` without a turn when it was
     /// answered so before and its job has not run. The job never runs here:
     /// a guest's call stays short however long its job waits, and the job
-    /// runs where [`Self::run_job`] is called.
+    /// runs where [`Self::run_job`] is called. A render pipeline creation or
+    /// commit that waited [`Self::set_background_after`] for its job runs
+    /// again in the background instead ([`Again::Background`]).
     fn still_pending(
         &self,
         connection: NonZeroU64,
         record: u64,
         caller: &mut dyn CallerMemory,
-    ) -> bool {
+    ) -> Again {
         let Some(call) = read_call(record, caller) else {
-            return false;
+            return Again::Run;
         };
+        let background_after = self.background_after.load(Ordering::Acquire);
         let mut unstarted = false;
         let pending = self.jobs.with(|jobs| {
             let at = jobs.parked.iter().position(|parked| {
@@ -1178,31 +1436,44 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                     call.request.address,
                 )
             })?;
-            let Parked { key, at: since, .. } = jobs.parked[at];
-            let waits =
-                jobs.running == Some(key) || jobs.queued.iter().any(|(job, _)| job.key == key);
-            if waits {
+            let Parked {
+                key,
+                at: first,
+                since,
+                ..
+            } = jobs.parked[at];
+            if jobs.waits(key) {
+                // Read only for a call that may go on: one that parked
+                // nothing reads the clock as it rings, enters and leaves.
+                if background_after != 0
+                    && backgrounds(call.operation)
+                    && (self.host.ticks)().wrapping_sub(since) >= background_after
+                {
+                    jobs.parked.remove(at);
+                    jobs.report.backgrounded += 1;
+                    return Some(Again::Background(first));
+                }
                 jobs.report.repeated += 1;
                 unstarted = !jobs.queued.is_empty();
+                Some(Again::Pending)
             } else {
                 jobs.parked.remove(at);
                 let report = &mut jobs.report;
-                // Read only here: a call that parked nothing reads the
-                // clock as it rings, enters and leaves, no more.
-                let after = (self.host.ticks)().wrapping_sub(since);
+                let after = (self.host.ticks)().wrapping_sub(first);
                 report.resumed += 1;
                 report.resumed_after += after;
                 report.longest_resumed_after = report.longest_resumed_after.max(after);
+                Some(Again::Run)
             }
-            Some(waits)
         });
         if unstarted {
             (self.host.job_waiting)();
         }
-        if pending != Some(true) {
-            return false;
+        match pending {
+            Some(Again::Pending) if answer_pending(record, call, caller).is_ok() => Again::Pending,
+            Some(Again::Background(first)) => Again::Background(first),
+            _ => Again::Run,
         }
-        answer_pending(record, call, caller).is_ok()
     }
 
     /// Bounds how long a `NewLibrary` call reads and digests its library at
@@ -1358,8 +1629,16 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
 
     /// Queues each of `jobs` unless one of its key is queued, running or
     /// done, and parks the call at `record` on the one that runs last: jobs
-    /// run one at a time, oldest first.
-    fn park(&self, connection: NonZeroU64, record: u64, call: GateCall, jobs: Vec<Job>) {
+    /// run one at a time, oldest first. A call that ran again in the
+    /// background keeps `first`, when it was first answered `Pending`.
+    fn park(
+        &self,
+        connection: NonZeroU64,
+        record: u64,
+        call: GateCall,
+        jobs: Vec<Job>,
+        first: Option<u64>,
+    ) {
         let keys: Vec<[u8; 32]> = jobs.iter().map(|job| job.key).collect();
         let now = (self.host.ticks)();
         let mut parked = Parked {
@@ -1368,7 +1647,8 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             operation: call.operation,
             request: call.request.address,
             key: keys[0],
-            at: now,
+            at: first.unwrap_or(now),
+            since: now,
         };
         let new = jobs;
         let (unwanted, unstarted) = self.jobs.with(|jobs| {
@@ -1379,17 +1659,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             if jobs.parked.len() == PARKED {
                 jobs.parked.pop_front();
             }
-            let mut unwanted = Vec::new();
-            for job in new {
-                let known = jobs.running == Some(job.key)
-                    || jobs.queued.iter().any(|(queued, _)| queued.key == job.key)
-                    || jobs.done.iter().any(|done| done.key == job.key);
-                if known {
-                    unwanted.push(job);
-                } else {
-                    jobs.queued.push_back((job, now));
-                }
-            }
+            let unwanted = jobs.enqueue(new, now);
             if let Some((last, _)) = jobs
                 .queued
                 .iter()
@@ -1397,7 +1667,11 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                 .find(|(queued, _)| keys.contains(&queued.key))
             {
                 parked.key = last.key;
-            } else if let Some(running) = jobs.running.filter(|running| keys.contains(running)) {
+            } else if let Some(running) = [jobs.running, jobs.aside_key]
+                .into_iter()
+                .flatten()
+                .find(|running| keys.contains(running))
+            {
                 parked.key = running;
             }
             jobs.parked.push_back(parked);
@@ -1855,11 +2129,17 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
                 gave_up: false,
             });
         };
-        if self.still_pending(connection, record, caller) {
-            let operation = read_call(record, caller).map_or(0, |call| call.operation);
-            served_at_once(operation, Status::Pending);
-            return Ok(());
-        }
+        // A call that waited long enough for a render pipeline's job runs
+        // again in the background: it goes on without what the job makes.
+        let background = match self.still_pending(connection, record, caller) {
+            Again::Pending => {
+                let operation = read_call(record, caller).map_or(0, |call| call.operation);
+                served_at_once(operation, Status::Pending);
+                return Ok(());
+            }
+            Again::Background(first) => Some(first),
+            Again::Run => None,
+        };
         // A texture read's band whose GPU copy completed is copied to the
         // caller here, holding no turn.
         let read_back_from = match self.read_back_step(connection, record, caller)? {
@@ -1934,6 +2214,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             self.adopt_jobs(&mut turn);
             turn.device().compiler_mut().defer_compiles(deferring);
             turn.device().backend().defer_pipelines(job_lock);
+            turn.device().set_background(background.is_some());
             let mut deferrable = Deferrable {
                 caller: &mut *caller,
                 lock: job_lock.map(|jobs| &*jobs.lock),
@@ -1960,16 +2241,30 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             jobs.extend(core::iter::from_fn(|| device.backend().take_job()));
             device.compiler_mut().defer_compiles(false);
             device.backend().defer_pipelines(None);
+            device.set_background(false);
+            // Any call's draws may leave them, of a pipeline answered while
+            // its job ran.
+            let background_jobs = device.take_background_jobs();
             answer = Some((
                 served,
                 core::mem::take(&mut turn.refused),
                 turn.noted.take(),
                 turn.served,
                 jobs,
+                background_jobs,
             ));
         });
-        let (mut served, mut refused, mut noted, (mut operation, mut status), mut jobs) =
-            answer.expect("the platform runs what it is given");
+        let (
+            mut served,
+            mut refused,
+            mut noted,
+            (mut operation, mut status),
+            mut jobs,
+            background_jobs,
+        ) = answer.expect("the platform runs what it is given");
+        if !background_jobs.is_empty() {
+            self.queue_background(background_jobs);
+        }
         self.job_lock.lock.set_may_defer(false);
         // A call that failed only because a host call it made was withdrawn,
         // no task having taken it in time, waited and did not fail: it is
@@ -2001,7 +2296,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
                 .and_then(|call| answer_pending(record, call, caller).map(|()| call));
             match answered {
                 Ok(call) => {
-                    self.park(connection, record, call, jobs);
+                    self.park(connection, record, call, jobs, background);
                     (operation, status, served) = (call.operation, Status::Pending, Ok(()));
                 }
                 Err(fault) => {
@@ -2427,6 +2722,7 @@ mod tests {
             request: 0,
             key: [key; 32],
             at,
+            since: at,
         };
         assert_eq!(shared.longest_parked_wait(1_000), 0);
         shared.jobs.with(|jobs| {
