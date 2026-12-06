@@ -323,7 +323,7 @@ fn diagnostic_line<R: Registers>(
     format!(
         "phystatus={:#04x} chipcmd={:#04x} isr={status:#x} imr={mask:#x} rxconfig={:#010x} \
          txconfig={:#010x} cpcmd={:#06x} rxmax={} station={} rx buffers={} next={} own={own} \
-         taken={} dropped={} misplaced={} resyncs={} skipped={} late={} device_owned={} tx next={} \
+         taken={} dropped={} misplaced={} resyncs={} skipped={} device_owned={} tx next={} \
          device_owned={} events \
          descriptors_empty={} fifo_overflow={} receive_error={} link_change={} signalled={signalled}",
         r.read8(PHY_STATUS),
@@ -340,7 +340,6 @@ fn diagnostic_line<R: Registers>(
         receive.misplaced,
         receive.resyncs,
         receive.skipped,
-        receive.late,
         receive.device_owned(),
         transmit.next(),
         transmit.device_owned(),
@@ -653,37 +652,26 @@ fn prepare_pcie_link<C: ConfigSpace>(
         // either MMIO decoding or bus mastering is enabled by this constructor.
         disable_aspm(function)?;
         clock_request(function.config(), offset, false)?;
-        device_control(function.config(), offset - 8)?;
+        read_request_4096(function.config(), offset - 8)?;
     }
     Ok(control)
 }
 
-/// Device Control's Enable Relaxed Ordering (bit 4) and Enable No Snoop
-/// (bit 11).
-const RELAXED_ORDERING: u16 = 1 << 4;
-const NO_SNOOP: u16 = 1 << 11;
-
-/// Device Control as this driver's DMA needs it. Linux `rtl_jumbo_config`'s
-/// `pcie_set_readrq(pdev, 4096)` for a PCIe gigabit chip without jumbo
-/// frames: Max_Read_Request_Size (bits 14:12) asks for 4096 bytes, where
-/// the firmware's value, often 512, stayed. And Relaxed Ordering and No
-/// Snoop off, which firmware leaves on and the chip may then use: this
-/// driver polls the receive ring and reads a frame as soon as its status
-/// is written back, and marks each buffer it offers from the processor
-/// (`Ring::offer`), so it needs the frame's data written before the status and
-/// every write seen through the processor's caches. Three RTL8168H boards
-/// (XID 541) had completed, error-free descriptors whose buffers still
-/// held the mark (`misplaced=13..78` with no DHCP answer taken), which a
-/// status write passing its data gives; Linux reads the ring later, from
-/// its interrupt's poll, and never marks a buffer.
-fn device_control<C: ConfigSpace>(config: &mut C, device_control: u16) -> Result<(), BlockError> {
+/// Linux `rtl_jumbo_config`'s `pcie_set_readrq(pdev, 4096)` for a PCIe
+/// gigabit chip without jumbo frames: Device Control's Max_Read_Request_Size
+/// (bits 14:12) asks for 4096 bytes, where the firmware's value, often 512,
+/// stayed.
+fn read_request_4096<C: ConfigSpace>(
+    config: &mut C,
+    device_control: u16,
+) -> Result<(), BlockError> {
     let value = config.read16(device_control)?;
     if value == u16::MAX {
         return Err(BlockError::Device {
             status: u32::from(value),
         });
     }
-    let wanted = (value & !(7 << 12) & !(RELAXED_ORDERING | NO_SNOOP)) | (5 << 12);
+    let wanted = (value & !(7 << 12)) | (5 << 12);
     if wanted != value {
         config.write16(device_control, wanted)?;
     }
@@ -1162,8 +1150,7 @@ impl Realtek {
         mut take: impl FnMut(&[u8]) -> T,
     ) -> Result<Option<T>, LinkError> {
         self.update_link()?;
-        let now = Some(self.clock.now_us());
-        let frame = self.receive.receive_with(now, &mut take);
+        let frame = self.receive.receive_with(&mut take);
         self.leave_multiple_fetch();
         if frame.is_some() {
             return Ok(frame);
@@ -1181,12 +1168,12 @@ impl Realtek {
             self.link.last_phy_poll = None;
             self.update_link()?;
         }
-        let mut frame = self.receive.receive_with(now, &mut take);
+        let mut frame = self.receive.receive_with(&mut take);
         self.leave_multiple_fetch();
         // Nothing at the driver's slot: the chip may have passed it and be
         // writing the slots after it (`Ring::follow_the_chip`).
         if frame.is_none() && self.receive.follow_the_chip() {
-            frame = self.receive.receive_with(now, take);
+            frame = self.receive.receive_with(take);
             self.leave_multiple_fetch();
         }
         Ok(frame)

@@ -18,15 +18,6 @@ const UNWRITTEN: [u8; 12] = [
     0x02, 0x53, 0x74, 0x65, 0x6c, 0x61, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 ];
 
-/// How long a completed receive descriptor whose buffer still starts as
-/// offered is looked at again before its frame counts as lost: its data
-/// can land after the descriptor's status. A device that may order its
-/// writes loosely (PCIe Relaxed Ordering) can have the status write pass
-/// the data writes, which Linux, reading the ring from its interrupt's
-/// NAPI poll, does not race; this driver polls the ring and sees the
-/// status first. Data a write behind takes nanoseconds to microseconds.
-const UNWRITTEN_WAIT_US: u64 = 2_000;
-
 pub(super) struct Ring {
     pub descriptors: DmaBuffer,
     buffers: DmaBuffer,
@@ -40,12 +31,6 @@ pub(super) struct Ring {
     /// Dropped receive descriptors that came back complete and error-free
     /// while their own buffer was left as offered ([`UNWRITTEN`]).
     pub misplaced: u64,
-    /// Receive descriptors whose buffer was written after their status was
-    /// first seen complete ([`UNWRITTEN_WAIT_US`]), and taken then.
-    pub late: u64,
-    /// The driver's slot, complete with its buffer as offered, and when
-    /// that was first seen.
-    unwritten_since: Option<(usize, u64)>,
     /// Times the receive ring followed the chip past slots it skipped
     /// ([`Self::follow_the_chip`]), and the slots passed over.
     pub resyncs: u64,
@@ -96,8 +81,6 @@ impl Ring {
             taken: 0,
             dropped: 0,
             misplaced: 0,
-            late: 0,
-            unwritten_since: None,
             resyncs: 0,
             skipped: 0,
             ahead: None,
@@ -191,11 +174,9 @@ impl Ring {
         self.next = (self.next + 1) % DESCRIPTORS;
         Ok(())
     }
-    /// The next good frame; one whose buffer was not written is dropped
-    /// at once.
     #[cfg(test)]
     pub fn receive(&mut self) -> Option<Vec<u8>> {
-        self.receive_with(None, <[u8]>::to_vec)
+        self.receive_with(<[u8]>::to_vec)
     }
     /// Completes the next receive slot with `frame` and a four-byte FCS,
     /// as the controller would.
@@ -216,16 +197,8 @@ impl Ring {
         );
     }
     /// The next good frame, passed to `take` while its buffer is still
-    /// held, before the slot goes back to the controller. At `now_us`, a
-    /// completed slot whose buffer still starts as offered is left in
-    /// place and looked at again until [`UNWRITTEN_WAIT_US`] has passed
-    /// since it was first seen, then dropped as misplaced; without a time
-    /// it is dropped at once.
-    pub fn receive_with<T>(
-        &mut self,
-        now_us: Option<u64>,
-        mut take: impl FnMut(&[u8]) -> T,
-    ) -> Option<T> {
+    /// held, before the slot goes back to the controller.
+    pub fn receive_with<T>(&mut self, mut take: impl FnMut(&[u8]) -> T) -> Option<T> {
         for _ in 0..DESCRIPTORS {
             let status = self.descriptors.read::<u32>(self.next * DESCRIPTOR);
             if status & OWN != 0 {
@@ -238,34 +211,10 @@ impl Ring {
                     let bytes = &self.buffers.bytes()[start..start + length];
                     match bytes.starts_with(&UNWRITTEN) {
                         true => {
-                            let next = self.next;
-                            if let Some(now) = now_us {
-                                match self.unwritten_since {
-                                    Some((slot, since)) if slot == next => {
-                                        if now.saturating_sub(since) < UNWRITTEN_WAIT_US {
-                                            return None;
-                                        }
-                                    }
-                                    _ => {
-                                        self.unwritten_since = Some((next, now));
-                                        return None;
-                                    }
-                                }
-                            }
-                            self.unwritten_since = None;
                             self.misplaced += 1;
                             None
                         }
-                        false => {
-                            if self
-                                .unwritten_since
-                                .take()
-                                .is_some_and(|(slot, _)| slot == self.next)
-                            {
-                                self.late += 1;
-                            }
-                            Some(take(bytes))
-                        }
+                        false => Some(take(bytes)),
                     }
                 }
                 None => None,
