@@ -2435,15 +2435,15 @@ impl HostAcpi {
 
     /// Each followed output's brightness notification since the last poll:
     /// its next level set through its `_BCM`, with a line. A brightness
-    /// notification no followed output took is named too.
+    /// notification no followed output took is named too. Only up, down and
+    /// cycle arrive here ([`stela_drivers::probe::backlight::switches`]):
+    /// ZERO and OFF leave the panel as it is, never at 0 or off.
     fn service_brightness(&self) {
         use stela_drivers::probe::backlight;
         let what = |event| match event {
             backlight::NOTIFY_INC => "up",
             backlight::NOTIFY_DEC => "down",
-            backlight::NOTIFY_CYCLE => "cycled",
-            backlight::NOTIFY_ZERO => "to zero",
-            _ => "off",
+            _ => "cycled",
         };
         let seen = BRIGHTNESS_SEEN.swap(0, Ordering::AcqRel);
         if !BRIGHTNESS_KEYS.load(Ordering::Acquire) {
