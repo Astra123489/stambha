@@ -34,8 +34,9 @@
 //! cites it per command. [`acm::Credentials`] serves context create and
 //! delete, handle queries, externalization, PassphraseEntered credentials,
 //! credential queries and removal, DeviceOwner policy verification
-//! ([`policy`]), the logging level and the environment variables
-//! ([`environment`]).
+//! ([`policy`]), the logging level, the environment variables
+//! ([`environment`]) and context data with its transport seed
+//! ([`transport`]).
 //! Every other command is refused with [`UNSUPPORTED`] and named once in the
 //! diagnostics.
 //!
@@ -43,14 +44,17 @@
 //! 0xfffffe0009290c80 stores it, and `verifyPolicyDeviceOwnerAuthenticationImpl`
 //! 0xfffffe000929eeb0 looks only for a PasscodeValidated credential. The
 //! password is checked by the keystore's verify ([`super::keystore`]), which
-//! reads the PassphraseEntered credential of the context its secret names
-//! through [`Link`] and, when the passphrase opens the user's keybag, grants
-//! PasscodeValidated to the request's context.
+//! reads the PassphraseEntered credential, or the passphrase context data
+//! the password sheet sets under transport encryption ([`transport`]), of
+//! the context its secret names through [`Link`] and, when the passphrase
+//! opens the user's keybag, grants PasscodeValidated to the request's
+//! context.
 mod acm;
 mod environment;
 mod policy;
 #[cfg(test)]
 pub(crate) mod tests;
+mod transport;
 
 pub use acm::{Credentials, HANDLE_BYTES, Handle, Link, Unlinked};
 
