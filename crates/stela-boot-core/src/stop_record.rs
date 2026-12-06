@@ -457,6 +457,35 @@ mod tests {
     }
 
     #[test]
+    fn a_linux_task_checks_stop_shows_its_reason_at_the_next_start() {
+        // The engine's line for a task check's `ud2` (`engine::interrupts`):
+        // where it stopped inside the host drivers, the PC's firmware keeps
+        // it, and the next start names the check, not the exception.
+        let text = "[ 1080.660] GUEST NETWORK frames link=up\n\
+                    [ 1081.252] STAMBHA FATAL Linux task check failed: a new child's task \
+                    record was refused (errno -12) at \
+                    crates/stela-linux/src/task/native/registry.rs:186; ud2 at \
+                    rip=0xffff80000165dce1 (image+0x165dce1) rax=0x0 cr3=0x513ff001 \
+                    drivers=here stack=0x32994e\n";
+        let reason = stop_reason(text).unwrap();
+        assert!(
+            reason.starts_with(
+                "Linux task check failed: a new child's task record was refused (errno -12) at \
+                 crates/stela-linux/src/task/native/registry.rs:186;"
+            ),
+            "{reason}"
+        );
+        let notice = carried_notice(Some(reason), false);
+        assert!(
+            notice.contains(
+                "stopped: Linux task check failed: a new child's task record was refused"
+            ),
+            "{notice}"
+        );
+        assert!(notice.contains("registry.rs:186"), "{notice}");
+    }
+
+    #[test]
     fn the_carried_notice_says_why_and_where_the_lines_are() {
         let logged = carried_notice(Some("GPU startup exceeded its deadline"), true);
         assert!(logged.starts_with(
