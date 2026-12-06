@@ -254,7 +254,7 @@ mod tests {
         assert!(line.contains("--wifi-native tries"), "{line}");
         assert_eq!(
             off.record_line().as_deref(),
-            Some("WIFI NATIVE RECORD kept-off driver=AppleOLYHAL build=test7\n")
+            Some("WIFI NATIVE RECORD kept-off driver=AppleOLYHAL build=test6-c\n")
         );
         assert!(turned_off(default, record));
         assert!(!scan_only(turned_off(default, record), true, false, false));
