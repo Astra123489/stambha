@@ -449,6 +449,15 @@ fn the_otp_names_the_module_macos_has_nvram_for() {
         })
         .collect();
     assert_eq!(halves, bytes);
+    // The log has where the run started and its length, not each read.
+    let _ = host.r0(0x13c);
+    let log = host.chip.take_trace().concat();
+    assert_eq!(
+        log.matches("reads from 0x0013c bp=0x1801113c").count(),
+        1,
+        "{log}"
+    );
+    assert!(log.contains("WLAN bar0 32 narrow reads"), "{log}");
 }
 
 /// Each core and wrapper base the driver maps (`kBCOM4387ChipCores`,

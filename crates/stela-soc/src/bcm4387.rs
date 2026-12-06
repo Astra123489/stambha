@@ -185,6 +185,8 @@ pub struct Bcm4387 {
     /// reset, brought the interface up, and how many resets it made since
     /// the interface last stayed up ([`host::STEADY_MS`]).
     touched: bool,
+    /// Reads narrower than a word since the last traced access.
+    narrow: u32,
     up_seen: bool,
     resets: u32,
     watch: host::Watch,
@@ -217,6 +219,7 @@ impl Bcm4387 {
             host_mac: None,
             guest: host::Guest::default(),
             touched: false,
+            narrow: 0,
             up_seen: false,
             resets: 0,
             watch: host::Watch::default(),
@@ -642,6 +645,10 @@ impl Bcm4387 {
         value: u64,
     ) {
         self.touched = true;
+        match core::mem::take(&mut self.narrow) {
+            0 => {}
+            reads => self.note(format!("WLAN bar0 {reads} narrow reads so far in a row\n")),
+        }
         if self.traced >= TRACE_ACCESSES {
             return;
         }
@@ -682,13 +689,20 @@ impl Function for Bcm4387 {
                 }
                 // `readOTP` copies the OTP 16 bits at a time
                 // (`AppleBCMWLANChipBackplane::copyRegisters16`,
-                // 0xfffffe0008f32550): part of the word there, not traced,
-                // as its 880 reads would fill the log.
+                // 0xfffffe0008f32550): part of the word there. Its 880 reads
+                // would fill the log, so only where a run of them starts
+                // and how long it was are traced.
                 if width != Width::Word {
                     self.touched = true;
-                    let word = self
-                        .window(offset & !3)
-                        .map_or(u32::MAX, |address| self.backplane_read(address));
+                    let address = self.window(offset & !3);
+                    if self.narrow == 0 {
+                        self.note(format!(
+                            "WLAN bar0 {width:?} reads from {offset:#07x} bp={:#010x}\n",
+                            address.unwrap_or(u32::MAX)
+                        ));
+                    }
+                    self.narrow += 1;
+                    let word = address.map_or(u32::MAX, |address| self.backplane_read(address));
                     return Ok(u64::from(word >> (8 * (offset & 3))) & width.mask());
                 }
                 let address = self.window(offset);
