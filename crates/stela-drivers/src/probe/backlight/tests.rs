@@ -205,9 +205,9 @@ fn brightness_keys_step_as_linux_steps_them() {
         // Cycling wraps after the highest.
         (98, NOTIFY_CYCLE, 100),
         (100, NOTIFY_CYCLE, 2),
-        (60, NOTIFY_ZERO, 0),
-        (60, NOTIFY_OFF, 0),
-        // Another event leaves the closest level.
+        // ZERO and OFF, as any other event, leave the closest level.
+        (60, NOTIFY_ZERO, 60),
+        (60, NOTIFY_OFF, 60),
         (61, 0x80, 60),
     ] {
         assert_eq!(
@@ -216,8 +216,54 @@ fn brightness_keys_step_as_linux_steps_them() {
             "{current} {event:#x}"
         );
     }
-    assert!((NOTIFY_CYCLE..=NOTIFY_OFF).all(switches));
+    assert!((NOTIFY_CYCLE..=NOTIFY_DEC).all(switches));
     assert!(!switches(0x80) && !switches(0x8a) && !switches(0x84));
+}
+
+/// dev64's Dell (0.6.5 test 6): the firmware's 0x88 as macOS started set
+/// the panel's backlight to 0 and the screen went black. ZERO and OFF are
+/// no brightness steps: no `_BCM` is called for them.
+#[test]
+fn zero_and_off_leave_the_panel_as_it_is() {
+    assert!(!switches(NOTIFY_ZERO) && !switches(NOTIFY_OFF));
+    let levels = every_second();
+    for event in [NOTIFY_ZERO, NOTIFY_OFF] {
+        let mut panel = Fake::new(40);
+        let switched = switch(&levels, &mut panel, Some(70), event).unwrap();
+        assert_eq!((switched.from, switched.to, switched.read), (40, 40, true));
+        assert_eq!(panel.sets, [], "{event:#x}");
+    }
+}
+
+/// A `_BCL` that lists 0 among its levels: DEC and CYCLE stop at the
+/// lowest level above it, where Linux would step onto 0 and the panel go
+/// dark; DEC from 0 lights it at that level.
+#[test]
+fn no_brightness_key_steps_onto_a_listed_zero() {
+    let levels = parsed(&[100, 40, 0, 10, 40, 70, 100]);
+    for (current, event, next) in [
+        (40, NOTIFY_DEC, 10),
+        (10, NOTIFY_DEC, 10),
+        (0, NOTIFY_DEC, 10),
+        (100, NOTIFY_CYCLE, 10),
+        (0, NOTIFY_INC, 10),
+        (70, NOTIFY_INC, 100),
+    ] {
+        assert_eq!(
+            next_level(&levels, current, event),
+            next,
+            "{current} {event:#x}"
+        );
+    }
+    // Ten presses down from the highest end at the lowest lit level.
+    let mut panel = Fake::new(100);
+    let mut last = None;
+    for _ in 0..10 {
+        let switched = switch(&levels, &mut panel, last, NOTIFY_DEC).unwrap();
+        assert_ne!(switched.to, 0);
+        last = Some(switched.to);
+    }
+    assert_eq!(panel.level, 10);
 }
 
 #[test]

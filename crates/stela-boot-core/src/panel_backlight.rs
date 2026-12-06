@@ -170,10 +170,18 @@ fn stop_level(max: u32, per_mille: u32) -> u32 {
     scaled.clamp(1, max)
 }
 
-/// The next raw backlight level for `event` given `current` and `max`.
-pub fn step(current: u32, max: u32, event: u32) -> u32 {
+/// The next raw backlight level for `event` given `current` and `max`, on
+/// [`STOPS_PER_MILLE`]'s stops: INC the next stop above, DEC the next
+/// below, CYCLE the next above or the lowest after the highest. Never 0:
+/// the lowest stop is at least 1, as at 0 i915 turns the panel's backlight
+/// off. `None` for ZERO, OFF and any other event, which leave the panel as
+/// it is, as Linux's ACPI video driver leaves the GPU's own backlight and
+/// passes ZERO and OFF on as keys (`KEY_BRIGHTNESS_ZERO`,
+/// `KEY_DISPLAY_OFF`), where dev64's Dell sent 0x88 as macOS started and
+/// its panel went dark; and for a backlight without levels (`max` 0).
+pub fn step(current: u32, max: u32, event: u32) -> Option<u32> {
     if max == 0 {
-        return 0;
+        return None;
     }
     let current = current.min(max);
     let levels = STOPS_PER_MILLE.map(|pm| stop_level(max, pm));
@@ -181,11 +189,10 @@ pub fn step(current: u32, max: u32, event: u32) -> u32 {
     let above = || levels.iter().copied().find(|&lvl| lvl > current);
     let below = || levels.iter().copied().rev().find(|&lvl| lvl < current);
     match event {
-        NOTIFY_INC => above().unwrap_or(max),
-        NOTIFY_DEC => below().unwrap_or(min),
-        NOTIFY_CYCLE => above().unwrap_or(min),
-        NOTIFY_ZERO | NOTIFY_OFF => 0,
-        _ => current,
+        NOTIFY_INC => Some(above().unwrap_or(max)),
+        NOTIFY_DEC => Some(below().unwrap_or(min)),
+        NOTIFY_CYCLE => Some(above().unwrap_or(min)),
+        _ => None,
     }
 }
 
@@ -230,17 +237,22 @@ impl<const N: usize> Named<N> {
 
 /// The boot log's line for ACPI notification `value` on the device at
 /// `path`, the first time it arrives ([`Named`]): for a brightness one
-/// (0x85-0x89), the source of a brightness key press; for any other, a
-/// notification no driver here may take, such as a vendor's WMI or HID
-/// hotkey event a brightness key could send instead.
+/// (0x85-0x89), the source of a brightness key press, ZERO and OFF saying
+/// they leave the panel as it is ([`step`]); for any other, a notification
+/// no driver here may take, such as a vendor's WMI or HID hotkey event a
+/// brightness key could send instead.
 pub fn notify_line(path: Option<&str>, value: u32) -> String {
+    const STEPPED: &str =
+        "the GPU panel backlight or HOST ACPI backlight lines say what it stepped";
+    const LEFT: &str = "it leaves the panel's brightness as it is, as Linux leaves the GPU's own \
+                        backlight";
     let path = path.unwrap_or("an unnamed device");
-    let what = match value {
-        NOTIFY_INC => "up",
-        NOTIFY_DEC => "down",
-        NOTIFY_CYCLE => "cycle",
-        NOTIFY_ZERO => "to zero",
-        NOTIFY_OFF => "off",
+    let (what, effect) = match value {
+        NOTIFY_INC => ("up", STEPPED),
+        NOTIFY_DEC => ("down", STEPPED),
+        NOTIFY_CYCLE => ("cycle", STEPPED),
+        NOTIFY_ZERO => ("to zero", LEFT),
+        NOTIFY_OFF => ("off", LEFT),
         _ => {
             return format!(
                 "HOST ACPI notify {value:#04x} on {path} (each device's value named once)"
@@ -249,7 +261,7 @@ pub fn notify_line(path: Option<&str>, value: u32) -> String {
     };
     format!(
         "BACKLIGHT key {what}: from ACPI Notify {value:#04x} on {path} (each source named once; \
-         the GPU panel backlight or HOST ACPI backlight lines say what it stepped)"
+         {effect})"
     )
 }
 
@@ -454,7 +466,7 @@ mod tests {
         let mut cur = max;
         let mut down = alloc::vec![cur];
         for _ in 0..20 {
-            let next = step(cur, max, NOTIFY_DEC);
+            let next = step(cur, max, NOTIFY_DEC).unwrap();
             if next == cur {
                 break;
             }
@@ -465,11 +477,11 @@ mod tests {
         assert_eq!(down.len(), 16);
         assert_eq!(*down.last().unwrap(), 7_440);
         // Further DEC stays at the non-zero floor.
-        assert_eq!(step(cur, max, NOTIFY_DEC), 7_440);
+        assert_eq!(step(cur, max, NOTIFY_DEC), Some(7_440));
 
         let mut up = alloc::vec![cur];
         for _ in 0..20 {
-            let next = step(cur, max, NOTIFY_INC);
+            let next = step(cur, max, NOTIFY_INC).unwrap();
             if next == cur {
                 break;
             }
@@ -482,12 +494,50 @@ mod tests {
     }
 
     #[test]
-    fn pwm_255_and_cycle_and_off_work() {
-        assert_eq!(step(255, 255, NOTIFY_CYCLE), 4);
-        assert_eq!(step(100, 255, NOTIFY_ZERO), 0);
-        assert_eq!(step(100, 255, NOTIFY_OFF), 0);
-        assert_eq!(step(0, 255, NOTIFY_INC), 4);
-        assert_eq!(step(0, 0, NOTIFY_INC), 0);
+    fn pwm_255_and_cycle_work() {
+        assert_eq!(step(255, 255, NOTIFY_CYCLE), Some(4));
+        assert_eq!(step(0, 255, NOTIFY_INC), Some(4));
+        assert_eq!(step(0, 255, NOTIFY_DEC), Some(4));
+        assert_eq!(step(0, 0, NOTIFY_INC), None);
+    }
+
+    /// dev64's Dell (0.6.5 test 6): the firmware's 0x88 as macOS started
+    /// set intel_backlight from 24800 (another boot 96000) to 0 of 96000,
+    /// and the screen went black. ZERO and OFF, and any other event, leave
+    /// the panel as it is.
+    #[test]
+    fn zero_and_off_leave_the_panel_as_it_is() {
+        for current in [24_800, 96_000, 0] {
+            assert_eq!(step(current, 96_000, NOTIFY_ZERO), None);
+            assert_eq!(step(current, 96_000, NOTIFY_OFF), None);
+            assert_eq!(step(current, 96_000, 0x80), None);
+        }
+    }
+
+    /// No press steps a backlight to 0: from any level, on any number of
+    /// levels, up, down and cycle land between the lowest stop (1.5%, at
+    /// least 1) and the maximum; i915's intel_backlight of 96000 bottoms
+    /// out at 1440.
+    #[test]
+    fn no_step_reaches_zero() {
+        for max in [1, 2, 3, 7, 64, 100, 255, 1000, 96_000, 496_000, u32::MAX] {
+            let floor = stop_level(max, STOPS_PER_MILLE[0]);
+            assert!(floor >= 1);
+            for current in [0, 1, floor, max / 3, max / 2, max, u32::MAX] {
+                for event in [NOTIFY_INC, NOTIFY_DEC, NOTIFY_CYCLE] {
+                    let to = step(current, max, event).unwrap();
+                    assert!(
+                        (floor..=max).contains(&to),
+                        "{max} {current} {event:#x} -> {to}"
+                    );
+                }
+            }
+        }
+        let mut level = 96_000;
+        for _ in 0..40 {
+            level = step(level, 96_000, NOTIFY_DEC).unwrap();
+        }
+        assert_eq!(level, 1_440);
     }
 
     /// dev64's Dell (0.6.5 test 5): brightness keys did nothing and the log
@@ -517,5 +567,16 @@ mod tests {
             notify_line(Some("\\_SB_.AMW0"), 0xd0),
             "HOST ACPI notify 0xd0 on \\_SB_.AMW0 (each device's value named once)"
         );
+        // ZERO and OFF step nothing ([`step`]), and their line says so.
+        assert_eq!(
+            notify_line(Some(lcd), NOTIFY_ZERO),
+            "BACKLIGHT key to zero: from ACPI Notify 0x88 on \\_SB_.PC00.GFX0.LCD_ (each source \
+             named once; it leaves the panel's brightness as it is, as Linux leaves the GPU's \
+             own backlight)"
+        );
+        assert!(notify_line(None, NOTIFY_OFF).starts_with(
+            "BACKLIGHT key off: from ACPI Notify 0x89 on an unnamed device (each source named \
+             once; it leaves"
+        ));
     }
 }
