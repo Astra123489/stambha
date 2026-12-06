@@ -2114,8 +2114,16 @@ pub unsafe fn open(
     // The log only: the serials stay off the screen.
     for (named, reported) in storage::serial_fallbacks(&mut devices.disks, &required) {
         output::arguments(format_args!(
-            "HOST DISK no disk reports serial {}; its partition GUID is on the disk reporting {}, which is taken\n",
-            stela_contracts::masked::Tail(&named),
+            "HOST DISK no disk reports {}; its partition GUID is on the disk reporting {}, which is taken\n",
+            storage::DiskKey::of(&named),
+            stela_contracts::masked::Tail(&reported)
+        ));
+    }
+    for (named, reported) in storage::disk_guid_names(&mut devices.disks, &required) {
+        output::arguments(format_args!(
+            "HOST DISK {} names a disk the firmware reported no serial for: the disk \
+             reporting serial {}, which is taken\n",
+            storage::DiskKey::of(&named),
             stela_contracts::masked::Tail(&reported)
         ));
     }
@@ -2516,13 +2524,22 @@ fn prepare(
     })?;
     let identity = disks[index].identity().clone();
     // The log only: the serials stay off the screen.
-    if identity.serial != plan.serial {
-        output::arguments(format_args!(
-            "INSTALLER no disk reports serial {}; the chosen disk's size and first blocks are \
-             on the disk reporting {}, which is taken\n",
-            stela_contracts::masked::Tail(&plan.serial),
+    match storage::DiskKey::of(&plan.serial) {
+        key @ storage::DiskKey::DiskGuid(_) => output::arguments(format_args!(
+            "INSTALLER the chosen disk is named by its {key}, as the firmware reported no \
+             serial for it; its size and first blocks are on the disk reporting serial {}, \
+             which is taken\n",
             stela_contracts::masked::Tail(&identity.serial)
-        ));
+        )),
+        storage::DiskKey::Serial(serial) if identity.serial != serial => {
+            output::arguments(format_args!(
+                "INSTALLER no disk reports serial {}; the chosen disk's size and first blocks \
+                 are on the disk reporting {}, which is taken\n",
+                stela_contracts::masked::Tail(serial),
+                stela_contracts::masked::Tail(&identity.serial)
+            ))
+        }
+        storage::DiskKey::Serial(_) => {}
     }
     let name = storage::describe(&identity);
     crate::status::progress(&name);

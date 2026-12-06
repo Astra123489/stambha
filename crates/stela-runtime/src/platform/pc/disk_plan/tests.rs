@@ -1581,6 +1581,45 @@ fn the_disk_is_found_by_its_serial_or_by_what_the_picker_read() {
     assert_eq!(made.locate(&mut []), Err(LocateError::NoDisk));
 }
 
+/// A disk the firmware reported no serial for, as Intel RST's left a SATA
+/// disk: the picker names it by its GPT's disk GUID, and Stela's driver,
+/// which reads its serial, finds it by its size and first blocks alone.
+#[test]
+fn a_disk_named_by_its_gpt_disk_guid_is_found_by_its_size_and_first_blocks() {
+    let table = layout(512);
+    let disk = Sparse::with(512, &table);
+    let ends = disk.ends();
+    let key = super::super::storage::disk_guid_key(guid(DISK));
+    let made = plan(
+        &Decision {
+            serial: &key,
+            ..decision(&disk, &ends, Some(&table), free(512))
+        },
+        &mut || guid(NEW),
+    )
+    .unwrap();
+    assert_eq!(made.target().serial, key);
+    assert_eq!(DiskKey::of(&made.serial), DiskKey::DiskGuid(guid(DISK)));
+    assert_eq!(Plan::decode(&made.encode()).as_ref(), Some(&made));
+    let renamed = |serial: &str, table: &Table| -> Box<dyn BlockDevice> {
+        let mut disk = Sparse::with(512, table);
+        disk.identity.serial = serial.into();
+        Box::new(disk)
+    };
+    let other = Table {
+        disk_guid: guid(NEW),
+        ..table.clone()
+    };
+    // A disk reporting the key as its serial is not taken by it.
+    let mut devices = vec![renamed(&key, &other), renamed("ST4000NE001-BH49", &table)];
+    assert_eq!(made.locate(&mut devices), Ok(1));
+    // A clone, alike to the block: refused.
+    devices.push(renamed("CLONE", &table));
+    assert_eq!(made.locate(&mut devices), Err(LocateError::Ambiguous(2)));
+    devices.truncate(1);
+    assert_eq!(made.locate(&mut devices), Err(LocateError::NoDisk));
+}
+
 #[test]
 fn an_empty_libfdisk_gpt_takes_macos() {
     // The tester's NVMe disk, wiped in Linux: no partitions, the usable
