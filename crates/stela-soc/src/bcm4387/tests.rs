@@ -6,6 +6,11 @@ use super::*;
 
 const MAC: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
 const HOST: u64 = 0x1_0000_0000;
+/// The ARM core's wrapper (`ChipWrapperID` 2 in `kBCOM4387ChipWrappers`),
+/// which `writeARMMasterWrapperReg32` (0xfffffe0008f352d8) maps.
+const ARM_WRAPPER: u32 = 0x1813_0000;
+/// The NVRAM size token the host leaves in RAM's last word.
+const TOKEN: u32 = 0xffe4_001b;
 
 /// Host memory at I/O addresses from [`HOST`].
 struct Memory(Vec<u8>);
@@ -95,6 +100,43 @@ impl Host {
         self.memory.write(iova, data).unwrap();
     }
 
+    /// A write to the ARM core's wrapper register `offset`.
+    fn arm(&mut self, offset: u64, value: u32) {
+        self.window(0x70, ARM_WRAPPER);
+        self.w0(0x1000 + offset, value);
+    }
+
+    /// The ARM core in reset, then clocked and halted (`loadChipImage`,
+    /// 0xfffffe0008f4f470..0x...8f4f518).
+    fn halt(&mut self) {
+        self.arm(0x800, 1);
+        self.arm(0x408, 0x23);
+        self.arm(0x800, 0);
+        self.arm(0x408, 0x21);
+    }
+
+    /// The image at RAM's start, the space above it cleared and the NVRAM
+    /// token in RAM's last word, read back as `loadImage` does.
+    fn download(&mut self) {
+        for offset in (0..0x2_0000).step_by(4) {
+            self.w2(RAM_BASE + offset, 0xdead_0000 | offset);
+        }
+        for offset in (0x2_0000..0x2_4000).step_by(4) {
+            self.w2(RAM_BASE + offset, 0);
+        }
+        self.w2(SHARED_WORD, TOKEN);
+        assert_eq!(self.r2(SHARED_WORD), TOKEN, "the token reads back");
+    }
+
+    /// The ARM core runs (0x...8f4f7d8..0x...8f4f808); returns RAM's last
+    /// word.
+    fn run(&mut self) -> u32 {
+        self.arm(0x408, 0x3);
+        self.arm(0x800, 0);
+        self.arm(0x408, 0x1);
+        self.r2(SHARED_WORD)
+    }
+
     /// Identification, `checkHardware`, firmware download and boot; returns
     /// the shared structure's address.
     fn boot(&mut self) -> u32 {
@@ -106,17 +148,10 @@ impl Host {
         self.w0(0x40, 4);
         assert_eq!(self.r0(0x40), 4);
         assert_eq!(self.r0(0x204) & 1 << 14, 0);
-        // Firmware, NVRAM and its token at RAM's top.
-        for offset in (0..0x2_0000).step_by(4) {
-            self.w2(offset, 0xdead_0000 | offset);
-        }
-        self.w2(RAM_BYTES - 4, 0xffe4_001b);
-        // Halt and release the ARM through its wrapper.
-        self.window(0x70, 0x1810_2000);
-        self.w0(0x1800, 1);
-        self.w0(0x1800, 0);
-        let shared = self.r2(RAM_BYTES - 4);
-        assert_ne!(shared, 0xffe4_001b, "the firmware answered");
+        self.halt();
+        self.download();
+        let shared = self.run();
+        assert_ne!(shared, TOKEN, "the firmware answered");
         shared
     }
 
@@ -229,7 +264,62 @@ fn the_chip_identifies_takes_its_firmware_and_publishes_its_shared_structure() {
     host.w0(0x2c30, u32::MAX);
     assert!(!host.chip.interrupt());
     // The firmware image stays where it was written.
-    assert_eq!(host.r2(0x100), 0xdead_0100);
+    assert_eq!(host.r2(RAM_BASE + 0x100), 0xdead_0100);
+}
+
+/// macOS's driver writes the image to the firmware's RAM at 0x74_0000 and
+/// the NVRAM token to its last word, reads the token back, lets the ARM
+/// core run, and then wants the shared structure's address in that word,
+/// inside the RAM with room for its 0x78 bytes (`createFirmwarePCIeIPC`,
+/// 0xfffffe0008f51ac4..0x...8f51b20). Nothing answers before the core runs.
+#[test]
+fn the_firmware_starts_when_the_arm_core_runs_and_answers_in_rams_last_word() {
+    let mut host = Host::new();
+    host.halt();
+    host.download();
+    assert_eq!(host.r2(SHARED_WORD), TOKEN, "a halted core answers nothing");
+    assert!(!host.chip.pending());
+    let shared = host.run();
+    assert_ne!(shared, TOKEN, "the firmware answered");
+    assert!(
+        (RAM_BASE..RAM_BASE + RAM_BYTES - 0x78).contains(&shared) && shared.is_multiple_of(4),
+        "{shared:#x}"
+    );
+    assert_eq!(host.r2(shared) & 0xfe, 6, "IPC version 6 or 7");
+    // The structures sit in the space the host cleared, not over its image.
+    assert_eq!(shared, RAM_BASE + 0x2_0000);
+    assert_eq!(host.r2(RAM_BASE + 0x1_fffc), 0xdead_0000 | 0x1_fffc);
+    // Reading the word again starts nothing new.
+    assert_eq!(host.run(), shared);
+}
+
+/// Halting the ARM core again, as the driver's next `loadChipImage` does
+/// when its process restarts, stops the firmware: the old rings get no
+/// more DMA, however the host rings; the next run starts it anew.
+#[test]
+fn halting_the_arm_core_stops_the_firmware_and_the_next_run_starts_it_anew() {
+    let mut host = Host::new();
+    let shared = host.boot();
+    host.rings(shared);
+    assert_eq!(host.ioctl(262, b"cur_etheraddr\0", 6).0, 0);
+    host.halt();
+    host.w0(0x2a20, 0);
+    assert!(!host.chip.pending(), "no firmware, no DMA");
+    host.download();
+    assert!(!host.chip.pending(), "the download rings nothing");
+    let again = host.run();
+    assert_ne!(again, TOKEN, "the firmware answered again");
+    assert_eq!(host.r2(again) & 0xff, SHARED_VERSION);
+    let log = host.chip.take_trace().concat();
+    assert!(log.contains("WLAN chip firmware stopped"), "{log}");
+    assert_eq!(log.matches("WLAN chip booted").count(), 2, "{log}");
+    // The new firmware's rings answer as the first's did, the restarted
+    // host's indices starting from zero.
+    host.h2d_write = [0; 8];
+    host.d2h_read = [0; 8];
+    host.memory.0[..0x400].fill(0);
+    host.rings(again);
+    assert_eq!(host.ioctl(262, b"cur_etheraddr\0", 6), (0, MAC.to_vec()));
 }
 
 #[test]

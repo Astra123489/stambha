@@ -12,30 +12,33 @@
 //! 0xfffffe0008f5bb5c), so the shared structure claims DMA'd indices
 //! (`BRCMF_PCIE_SHARED_DMA_INDEX`) and the model reads and writes them in
 //! host memory, falling back to the arrays in chip RAM while those
-//! addresses are zero. The shared version is 7, the highest Linux takes.
-//! [Inference: Apple's "FW supports IPC protocol V%d, Host supports V%d"
-//! check accepts it; the first hardware boot's log settles it.]
+//! addresses are zero. The shared version is 7, the highest Linux takes;
+//! `AppleBCMWLANBusInterfacePCIe::createFirmwarePCIeIPC` takes 6 or 7
+//! (`version & 0xfe == 6`, 0xfffffe0008f51bb4) and requires the shared
+//! structure's 0x78 bytes inside the firmware's RAM (0x...8f51af4..
+//! 0x...8f51b20).
 use super::host::Credential;
 use super::{Band, Bss, RamView, Request};
 use crate::apcie::function::HostMemory;
 use alloc::{collections::BTreeMap, collections::VecDeque, format, string::String, vec, vec::Vec};
 use stela_contracts::Refusal;
 
-/// Where the model's structures sit in chip RAM: above any firmware image
-/// macOS writes (4387 images are below 2 MiB) and below the NVRAM and the
-/// random seed at RAM's top.
-const SHARED: u32 = 0x70_0000;
-const RING_INFO: u32 = SHARED + 0x100;
-const RING_MEM: u32 = SHARED + 0x200;
-const H2D_MAILBOX_DATA: u32 = SHARED + 0x400;
-const D2H_MAILBOX_DATA: u32 = SHARED + 0x404;
-const CONSOLE: u32 = SHARED + 0x500;
-const CONSOLE_BUFFER: u32 = SHARED + 0x600;
+/// The model's structures, by offset from the shared structure, which the
+/// chip places in RAM the host left free ([`Dongle::publish`]); they take
+/// [`SHARED_BYTES`].
+const RING_INFO: u32 = 0x100;
+const RING_MEM: u32 = 0x200;
+const H2D_MAILBOX_DATA: u32 = 0x400;
+const D2H_MAILBOX_DATA: u32 = 0x404;
+const CONSOLE: u32 = 0x500;
+const CONSOLE_BUFFER: u32 = 0x600;
 const CONSOLE_BYTES: u32 = 0x400;
-const H2D_W: u32 = SHARED + 0x1000;
-const H2D_R: u32 = SHARED + 0x1400;
-const D2H_W: u32 = SHARED + 0x1800;
-const D2H_R: u32 = SHARED + 0x1c00;
+const H2D_W: u32 = 0x1000;
+const H2D_R: u32 = 0x1400;
+const D2H_W: u32 = 0x1800;
+const D2H_R: u32 = 0x1c00;
+/// RAM bytes the structures take: the index arrays end at 0x1d00.
+pub const SHARED_BYTES: u32 = 0x2000;
 
 pub const SHARED_VERSION: u32 = 7;
 const SHARED_DMA_INDEX: u32 = 0x1_0000;
@@ -170,6 +173,9 @@ struct Posted {
 /// The dongle.
 pub struct Dongle {
     mac: [u8; 6],
+    /// The shared structure's RAM address, where the other structures sit
+    /// at their offsets.
+    base: u32,
     h2d: BTreeMap<u16, Ring>,
     d2h: Vec<Ring>,
     ioctl_buffers: VecDeque<Posted>,
@@ -242,6 +248,7 @@ impl Dongle {
         h2d.insert(1, ring(RXPOST));
         Self {
             mac,
+            base: 0,
             h2d,
             d2h: vec![ring(CONTROL_COMPLETE), ring(TX_COMPLETE), ring(RX_COMPLETE)],
             ioctl_buffers: VecDeque::new(),
@@ -281,29 +288,31 @@ impl Dongle {
         self.linked.then_some((&self.ssid[..], self.bssid))
     }
 
-    /// The structures the firmware leaves in RAM at its start, as (address,
-    /// bytes), and the shared structure's address.
-    pub fn publish(&mut self, image: &mut Vec<(u32, Vec<u8>)>) -> u32 {
+    /// The structures the firmware leaves in RAM at its start, from `base`
+    /// on, as (address, bytes), and the shared structure's address (`base`).
+    pub fn publish(&mut self, base: u32, image: &mut Vec<(u32, Vec<u8>)>) -> u32 {
+        self.base = base;
+        let at = |offset: u32| base + offset;
         let mut shared = vec![0u8; 0x100];
         put32(&mut shared, 0x00, SHARED_VERSION | SHARED_DMA_INDEX);
-        put32(&mut shared, 0x14, CONSOLE);
+        put32(&mut shared, 0x14, at(CONSOLE));
         // `max_host_rxbufs` and `dma_rxoffset`.
         put16(&mut shared, 0x22, RXPOST.0);
         put32(&mut shared, 0x24, 0);
-        put32(&mut shared, 0x28, H2D_MAILBOX_DATA);
-        put32(&mut shared, 0x2c, D2H_MAILBOX_DATA);
-        put32(&mut shared, 0x30, RING_INFO);
-        image.push((SHARED, shared));
+        put32(&mut shared, 0x28, at(H2D_MAILBOX_DATA));
+        put32(&mut shared, 0x2c, at(D2H_MAILBOX_DATA));
+        put32(&mut shared, 0x30, at(RING_INFO));
+        image.push((base, shared));
         let mut info = vec![0u8; 0x40];
-        put32(&mut info, 0x00, RING_MEM);
-        put32(&mut info, 0x04, H2D_W);
-        put32(&mut info, 0x08, H2D_R);
-        put32(&mut info, 0x0c, D2H_W);
-        put32(&mut info, 0x10, D2H_R);
+        put32(&mut info, 0x00, at(RING_MEM));
+        put32(&mut info, 0x04, at(H2D_W));
+        put32(&mut info, 0x08, at(H2D_R));
+        put32(&mut info, 0x0c, at(D2H_W));
+        put32(&mut info, 0x10, at(D2H_R));
         put16(&mut info, 0x34, MAX_FLOWRINGS);
         put16(&mut info, 0x36, H2D_COMMON + MAX_FLOWRINGS);
         put16(&mut info, 0x38, D2H_COMMON + D2H_EXTRA);
-        image.push((RING_INFO, info));
+        image.push((at(RING_INFO), info));
         // `ring_mem` of the five common rings, submission then completion.
         let mut memory = vec![0u8; 5 * 16];
         let rings = [
@@ -314,21 +323,27 @@ impl Dongle {
             RX_COMPLETE,
         ];
         for (index, (items, bytes)) in rings.into_iter().enumerate() {
-            let at = index * 16;
-            put16(&mut memory, at, index as u16);
-            put16(&mut memory, at + 4, items);
-            put16(&mut memory, at + 6, bytes);
+            let row = index * 16;
+            put16(&mut memory, row, index as u16);
+            put16(&mut memory, row + 4, items);
+            put16(&mut memory, row + 6, bytes);
         }
-        image.push((RING_MEM, memory));
+        image.push((at(RING_MEM), memory));
         let mut console = vec![0u8; 0x20];
-        put32(&mut console, 0x08, CONSOLE_BUFFER);
+        put32(&mut console, 0x08, at(CONSOLE_BUFFER));
         put32(&mut console, 0x0c, CONSOLE_BYTES);
-        image.push((CONSOLE, console));
-        image.push((CONSOLE_BUFFER, vec![0; CONSOLE_BYTES as usize]));
-        for array in [H2D_W, H2D_R, D2H_W, D2H_R, H2D_MAILBOX_DATA] {
+        image.push((at(CONSOLE), console));
+        image.push((at(CONSOLE_BUFFER), vec![0; CONSOLE_BYTES as usize]));
+        for array in [
+            at(H2D_W),
+            at(H2D_R),
+            at(D2H_W),
+            at(D2H_R),
+            at(H2D_MAILBOX_DATA),
+        ] {
             image.push((array, vec![0; 0x100]));
         }
-        SHARED
+        base
     }
 
     /// Whether the host stopped taking the chip's messages: completions
@@ -368,24 +383,24 @@ impl Dongle {
     /// Host-to-dongle mailbox data (brcmfmac `BRCMF_H2D_HOST_*`): D3 inform
     /// is acknowledged (`BRCMF_D2H_DEV_D3_ACK`); the rest is logged.
     fn mailbox(&mut self, ram: &mut RamView<'_>) {
-        let data = ram.read32(H2D_MAILBOX_DATA);
+        let data = ram.read32(self.base + H2D_MAILBOX_DATA);
         if data == 0 {
             return;
         }
-        ram.write32(H2D_MAILBOX_DATA, 0);
+        ram.write32(self.base + H2D_MAILBOX_DATA, 0);
         self.log.push(format!("WLAN host mailbox data {data:#x}\n"));
         if data & 1 != 0 {
-            ram.write32(D2H_MAILBOX_DATA, 1);
+            ram.write32(self.base + D2H_MAILBOX_DATA, 1);
             self.raise = true;
         }
     }
 
     fn index_address(&self, ram: &RamView<'_>, info_offset: u32, tcm: u32, ring: usize) -> IndexAt {
-        let host = ram.read64(RING_INFO + info_offset);
+        let host = ram.read64(self.base + RING_INFO + info_offset);
         if host != 0 {
             IndexAt::Host(host + 4 * ring as u64)
         } else {
-            IndexAt::Ram(tcm + 4 * ring as u32)
+            IndexAt::Ram(self.base + tcm + 4 * ring as u32)
         }
     }
 
@@ -422,7 +437,7 @@ impl Dongle {
 
     /// A common ring's host address from its `ring_mem` (offset 8).
     fn ring_base(&mut self, ram: &RamView<'_>, common: usize) -> u64 {
-        ram.read64(RING_MEM + common as u32 * 16 + 8)
+        ram.read64(self.base + RING_MEM + common as u32 * 16 + 8)
     }
 
     fn drain(
