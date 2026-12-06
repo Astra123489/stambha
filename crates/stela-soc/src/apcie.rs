@@ -71,7 +71,8 @@ use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec}
 use config::ConfigSpace;
 use function::Function;
 use stela_contracts::bus::{
-    Access, AdvancePolicy, Direction, MmioDevice, MmioError, Width, refuse,
+    Access, AdvancePolicy, Direction, Lifecycle, LifecycleState, MmioDevice, MmioError, Width,
+    refuse,
 };
 use stela_contracts::interrupt::{AicInput, Wire};
 use stela_soc_data::board::{PcieController, PciePort};
@@ -134,6 +135,7 @@ const LOG_LINES: usize = 256;
 
 /// One root port.
 struct Port {
+    described: PciePort,
     index: u32,
     registers: u64,
     phy_glue: u64,
@@ -177,6 +179,7 @@ impl Port {
         // ends at 0x100.
         root.writable_range(0x104, config::BYTES as u16);
         Self {
+            described: port.clone(),
             index: port.index,
             registers: port.registers,
             phy_glue: port.phy_glue,
@@ -194,6 +197,20 @@ impl Port {
             announced: false,
             memory_on: false,
         }
+    }
+
+    /// Power off or a block reset: the port and its root port return to
+    /// their power-on state, the link down with no event, and the function
+    /// is reset as PERST# resets it. The wires keep the levels they drove
+    /// for [`Apcie::update_wires`] to lower.
+    fn power_on_reset(&mut self) {
+        let mut function = self.function.take();
+        if let Some(function) = &mut function {
+            function.reset();
+        }
+        let wires = (self.irq_level, self.msi_line);
+        *self = Self::new(&self.described, function);
+        (self.irq_level, self.msi_line) = wires;
     }
 
     fn held(&self, offset: u64) -> u32 {
@@ -374,6 +391,7 @@ pub struct Apcie {
     ports: Vec<Port>,
     log: Log,
     unclaimed: u32,
+    lifecycle: LifecycleState,
 }
 
 impl Apcie {
@@ -411,6 +429,13 @@ impl Apcie {
             ports,
             log,
             unclaimed: 0,
+            lifecycle: LifecycleState {
+                powered: true,
+                clocked: true,
+                quiesced: false,
+                reset: false,
+                retention: false,
+            },
         }
     }
 
@@ -684,7 +709,36 @@ fn all_ones(width: Width) -> u32 {
     width.mask() as u32
 }
 
+/// The PMGR's `APCIE_*` domains: macOS gates them at power off.
+impl Lifecycle for Apcie {
+    fn check_lifecycle(&self, _: LifecycleState) -> Result<(), stela_contracts::Refusal> {
+        Ok(())
+    }
+
+    fn set_lifecycle(&mut self, proposed: LifecycleState, access: &mut Access<'_>) {
+        let off = self.lifecycle.powered && !proposed.powered && !proposed.retention;
+        if off || !self.lifecycle.reset && proposed.reset {
+            self.common_held.clear();
+            self.held.clear();
+            for port in &mut self.ports {
+                port.power_on_reset();
+            }
+            self.log.line(String::from(if off {
+                "APCIE powered off\n"
+            } else {
+                "APCIE reset\n"
+            }));
+        }
+        self.lifecycle = proposed;
+        self.update_wires(access);
+    }
+}
+
 impl MmioDevice for Apcie {
+    fn lifecycle(&mut self) -> Option<&mut dyn Lifecycle> {
+        Some(self)
+    }
+
     fn advance_policy(&self) -> AdvancePolicy {
         AdvancePolicy::Passive
     }
