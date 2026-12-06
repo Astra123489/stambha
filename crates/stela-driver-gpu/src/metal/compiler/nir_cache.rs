@@ -253,6 +253,10 @@ pub struct CompileLock {
     /// A host call of the call served now was withdrawn, whether or not
     /// the call can be made again: what failed then failed for a wait.
     withdrawn: AtomicBool,
+    /// Jobs set aside, which run without the lock between their slices
+    /// ([`crate::metal::deferred::sets_aside`]): whoever destroys what jobs
+    /// use waits for them too ([`Self::aside`]).
+    aside: core::sync::atomic::AtomicU32,
 }
 
 impl CompileLock {
@@ -263,7 +267,25 @@ impl CompileLock {
             may_defer: AtomicBool::new(false),
             waited: AtomicBool::new(false),
             withdrawn: AtomicBool::new(false),
+            aside: core::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    /// A job set aside goes on without the lock: counted before its holder
+    /// lets the lock go, so a waiter that then takes the lock sees it.
+    pub fn enter_aside(&self) {
+        self.aside.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The job set aside ended.
+    pub fn leave_aside(&self) {
+        self.aside.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Whether a job set aside still runs: one destroying what jobs use
+    /// holds the lock and waits, relaxing, until none does.
+    pub fn aside(&self) -> bool {
+        self.aside.load(Ordering::Acquire) != 0
     }
 
     /// Holds the lock, running `relax` while another holds it.

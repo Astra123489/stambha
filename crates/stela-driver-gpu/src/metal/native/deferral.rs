@@ -189,7 +189,16 @@ pub(super) struct Deferral {
     made: Kept<MadePipeline>,
     /// Archives' caches jobs were given, while their archives stay.
     shared: Vec<Arc<SharedCache>>,
+    /// Set while the call's creations may go on in the background
+    /// ([`crate::metal::deferred::COMPILING`]): a key whose job failed then
+    /// fails rather than create in the call.
+    background: bool,
 }
+
+/// A creation in the background whose job failed: the call goes on without
+/// the pipeline, rather than compile it in its turn.
+const FAILED_IN_BACKGROUND: Error =
+    Error::Unsupported("a render pipeline whose compile in the background failed");
 
 impl Default for Kept<MadePipeline> {
     fn default() -> Self {
@@ -341,6 +350,7 @@ impl Deferral {
         self.deferring = deferring.cloned();
         self.left.clear();
         self.looked = 0;
+        self.background = false;
     }
 
     pub(super) fn stop(&mut self) {
@@ -370,6 +380,20 @@ impl Deferral {
         self.deferring.is_some()
     }
 
+    pub(super) fn set_background(&mut self, background: bool) {
+        self.background = background;
+    }
+
+    /// The call's jobs were taken to run in the background: once none is
+    /// left, its writes count again.
+    pub(super) fn clear_deferred(&mut self) {
+        if let Some(lock) = &self.deferring
+            && self.left.is_empty()
+        {
+            lock.lock.set_deferred(false);
+        }
+    }
+
     /// Leaves `job` for the call served now, which then fails with
     /// `DEFERRED`; false, leaving nothing, unless the call may defer and has
     /// room for another job.
@@ -391,10 +415,17 @@ impl Deferral {
         self.gone.clone()
     }
 
-    /// Waits out a running job and keeps later ones from the device, which
-    /// is about to be destroyed.
+    /// Waits out a running job, and one set aside, which runs without the
+    /// lock, and keeps later ones from the device, which is about to be
+    /// destroyed.
     pub(super) fn retire(&self) {
-        let held = self.jobs.as_ref().map(|jobs| jobs.lock.hold(jobs.relax));
+        let held = self.jobs.as_ref().map(|jobs| {
+            let held = jobs.lock.hold(jobs.relax);
+            while jobs.lock.aside() {
+                (jobs.relax)();
+            }
+            held
+        });
         self.gone.store(true, Ordering::Release);
         drop(held);
     }
@@ -439,7 +470,12 @@ impl NativeBackend {
         }
         let lock = self.deferral.deferring.clone()?;
         if self.deferral.failed.contains(&key) {
-            return None;
+            // In the background the call goes on without it: compiling it
+            // in the turn could hold every call for the whole compile.
+            return self
+                .deferral
+                .background
+                .then_some(Err(FAILED_IN_BACKGROUND));
         }
         if self.deferral.left.iter().any(|left| left.key == key) {
             return Some(Err(DEFERRED));
