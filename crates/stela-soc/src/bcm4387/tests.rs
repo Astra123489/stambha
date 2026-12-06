@@ -336,6 +336,38 @@ fn the_otp_names_the_module_macos_has_nvram_for() {
     assert!(text.contains("M=WLMT V=u m=4.7"), "{text:?}");
 }
 
+/// Each core and wrapper base the driver maps (`kBCOM4387ChipCores`,
+/// `kBCOM4387ChipWrappers`) reads back from the window register it is
+/// written to, and none resets the chip: the PCI Express capability, whose
+/// device control initiates a Function Level Reset, sits clear of them.
+#[test]
+fn every_backplane_window_holds_the_base_it_is_given() {
+    let mut host = Host::new();
+    for register in [0x70, 0x74, 0x78, 0x80] {
+        for base in [
+            0x1800_0000,
+            0x1800_1000,
+            0x1801_1000,
+            0x1810_9000,
+            0x1813_0000,
+            0x1813_7000,
+            0x1813_9000,
+            0x1813_b000,
+            0x1813_d000,
+            0x1c00_0000,
+        ] {
+            assert!(
+                !host
+                    .chip
+                    .config()
+                    .initiates_flr(register, Width::Word, base)
+            );
+            host.window(register, base);
+            assert_eq!(host.chip.config().read32(register), base, "{register:#x}");
+        }
+    }
+}
+
 #[test]
 fn an_iovar_is_answered_through_the_control_rings() {
     let mut host = Host::new();

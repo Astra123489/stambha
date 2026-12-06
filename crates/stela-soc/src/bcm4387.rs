@@ -96,6 +96,8 @@ const WRAPPER_RESET_CONTROL: u32 = 0x800;
 /// I/O control's ARM halt (`ARMCR4_BCMA_IOCTL_CPUHALT`); only an ARM core's
 /// wrapper has it.
 const IO_CONTROL_CPU_HALT: u32 = 1 << 5;
+/// The PCI Express capability, after the vendor block.
+const EXPRESS: u16 = 0xac;
 /// Configuration registers selecting BAR0 windows.
 const WINDOW_0: u16 = 0x80;
 const WRAPPER_WINDOW_0: u16 = 0x70;
@@ -243,18 +245,23 @@ impl Bcm4387 {
         );
         config.set16(0x2c, VENDOR);
         config.set16(0x2e, DEVICE);
-        config.power_management(None, 0x40);
-        config.msi(Some(0x40), 0x58);
-        config.express(Some(0x58), 0x68, 0, 2, 0);
+        // The capabilities where the chip has them (brcmfmac's
+        // `BRCMF_PCIE_CFGREG_PM_CSR` 0x4c, `_MSI_CAP` 0x58 and
+        // `_LINK_STATUS_CTRL` 0xbc; Apple's `kBCOMPCIeConfigSpaceRegPCIECap`
+        // 0xac), clear of the backplane window registers from 0x70 on.
+        config.power_management(None, 0x48);
+        config.msi(Some(0x48), 0x58);
+        config.express(Some(0x58), EXPRESS, 0, 2, 0);
         // The chip resets its function on its own (FLR): macOS's recovery
         // after a Wi-Fi driver crash asks for one (`AppleOLYHAL::
         // resetChipWithFLR`, 0xfffffe0009b5c9f4, which panics when the reset
         // fails), and IOPCIFamily refuses it to a function that does not
         // advertise it ("Function %u:%u:%u does not support FLR").
         config.function_level_reset_capable();
-        config.set16(0x68 + 0x12, 2 | 1 << 4);
-        // The backplane window registers and the rest of the vendor block.
-        config.writable_range(0x70, 0x100);
+        config.set16(EXPRESS + 0x12, 2 | 1 << 4);
+        // The vendor block: the backplane windows, the interrupt registers
+        // and the indirect backplane access.
+        config.writable_range(0x68, EXPRESS);
         config
     }
 
