@@ -65,7 +65,12 @@
 //! headers do not agree with is discarded and counted, never truncated. Each
 //! direction's queue holds at most [`QUEUE_PACKETS`]: OUT NAKs while it is
 //! full, and [`Hci::has_room`] tells the owner to leave packets with the
-//! host's controller.
+//! host's controller. The controller's ACL data keep their place behind the
+//! events it sent before them: a packet goes on the bulk pipe only once the
+//! guest has read those events from the interrupt pipe, as Linux's btusb
+//! orders the two when it polls (`force_poll_sync`), so a peer's first
+//! L2CAP request never reaches bluetoothd ahead of the Connection Complete
+//! or Encryption Change that admits it.
 use super::{
     BusPeer, Function, Reply, Token,
     control::{
@@ -343,6 +348,13 @@ struct State {
     outbound: VecDeque<Outbound>,
     events: Stream,
     acl: Stream,
+    /// Events queued since the function was configured, and those the
+    /// guest has read whole.
+    events_queued: u64,
+    events_read: u64,
+    /// For each ACL packet queued, the events queued before it: it waits
+    /// until the guest has read them ([`State::acl_due`]).
+    acl_after: VecDeque<u64>,
     assembling: Vec<u8>,
     counters: Counters,
     /// The controller model, when no host controller is behind the function.
@@ -515,6 +527,9 @@ impl Hci {
                 outbound: VecDeque::new(),
                 events: Stream::default(),
                 acl: Stream::default(),
+                events_queued: 0,
+                events_read: 0,
+                acl_after: VecDeque::new(),
                 assembling: Vec::new(),
                 counters: Counters::default(),
                 model,
@@ -688,6 +703,7 @@ impl Hci {
         state.counters.acl_to_guest += 1;
         state.captured(capture::Direction::ToGuest, capture::Kind::Acl, packet);
         state.acl.queue.push_back(packet.to_vec());
+        state.acl_after.push_back(state.events_queued);
     }
 }
 
@@ -712,6 +728,43 @@ impl State {
         self.counters.events_to_guest += 1;
         self.captured(capture::Direction::ToGuest, capture::Kind::Event, &packet);
         self.events.queue.push_back(packet);
+        self.events_queued += 1;
+    }
+
+    /// Whether the ACL packet at the front of its queue may go: the guest
+    /// has read every event queued before it. The controller sent them in
+    /// that order, and the two pipes would otherwise let the bulk pipe's
+    /// data overtake the interrupt pipe's events, which go 16 bytes a
+    /// packet: a peer's first L2CAP request reaching bluetoothd before the
+    /// Connection Complete or Encryption Change that admits it.
+    fn acl_due(&self) -> bool {
+        self.acl_after
+            .front()
+            .is_some_and(|&after| after <= self.events_read)
+    }
+
+    /// One IN packet of the events, counting each event the guest has read
+    /// whole.
+    fn read_event(&mut self, data: &mut [u8]) -> Reply {
+        let queued = self.events.queue.len();
+        let reply = self.events.read(data, EVENT_PACKET);
+        if self.events.queue.len() < queued {
+            self.events_read += 1;
+        }
+        reply
+    }
+
+    /// One IN packet of the ACL data, once its events were read.
+    fn read_acl(&mut self, data: &mut [u8]) -> Reply {
+        if !self.acl_due() {
+            return Reply::Nak;
+        }
+        let queued = self.acl.queue.len();
+        let reply = self.acl.read(data, usize::from(HIGH_SPEED_PACKET));
+        if self.acl.queue.len() < queued {
+            self.acl_after.pop_front();
+        }
+        reply
     }
 
     fn captured(&mut self, direction: capture::Direction, kind: capture::Kind, packet: &[u8]) {
@@ -966,6 +1019,8 @@ impl Requests for State {
         self.outbound.clear();
         self.events.clear();
         self.acl.clear();
+        self.acl_after.clear();
+        self.events_read = self.events_queued;
         self.assembling.clear();
         // A command the queues dropped is no longer in flight.
         if let Some(bridge) = self.bridge.as_mut() {
@@ -1055,11 +1110,9 @@ impl BusPeer for Hci {
             return Ok(Reply::Stall);
         }
         Ok(match (endpoint, token) {
-            (EVENTS, Token::In) if configured => state.events.read(data, EVENT_PACKET),
+            (EVENTS, Token::In) if configured => state.read_event(data),
             // The controller sits on a high-speed port.
-            (ACL_IN, Token::In) if configured => {
-                state.acl.read(data, usize::from(HIGH_SPEED_PACKET))
-            }
+            (ACL_IN, Token::In) if configured => state.read_acl(data),
             (ACL_OUT, Token::Out) if configured => state.acl_out(data),
             _ => Reply::Stall,
         })
@@ -1093,7 +1146,8 @@ impl Function for Hci {
                 Some(bridge) => bridge.deadline(),
                 None => state.model.as_ref().and_then(|model| model.deadline()),
             },
-            ACL_IN => (!state.acl.queue.is_empty()).then_some(0),
+            // Held behind the events queued before it, which are ready.
+            ACL_IN => state.acl_due().then_some(0),
             _ => None,
         }
     }
@@ -1337,6 +1391,55 @@ mod tests {
             .unwrap();
         assert_eq!(hci.take(), None);
         assert_eq!(hci.counters().malformed, 1);
+    }
+
+    /// The controller's data never overtake its earlier events: a peer's
+    /// L2CAP request sent right after its Connection Complete waits on the
+    /// bulk pipe until the guest has read that event, a 13-byte one on the
+    /// 16-byte interrupt pipe, and a 32-byte one to its zero-length end;
+    /// an event that came after the data holds it back for nothing.
+    #[test]
+    fn the_controllers_data_wait_for_the_events_it_sent_before_them() {
+        let mut hci = controller();
+        let mut connected = vec![0x03, 11, 0, 0x33, 0x00];
+        connected.extend_from_slice(&[1, 2, 3, 4, 5, 6, 1, 0]);
+        let request = [
+            0x33, 0x20, 12, 0, 8, 0, 1, 0, 0x02, 1, 4, 0, 0x19, 0, 0x40, 0,
+        ];
+        hci.deliver_event(&connected);
+        hci.deliver_acl(&request);
+        assert_eq!(hci.ready_at(ACL_IN), None, "its event is unread");
+        let mut buffer = [0; 512];
+        assert_eq!(
+            hci.packet(ACL_IN, Token::In, &mut buffer).unwrap(),
+            Reply::Nak
+        );
+        assert_eq!(read(&mut hci, EVENTS, EVENT_PACKET), [connected]);
+        assert_eq!(hci.ready_at(ACL_IN), Some(0));
+        assert_eq!(read(&mut hci, ACL_IN, 512), [request.to_vec()]);
+        // An event of two full packets: the data wait for its zero-length
+        // end too.
+        let long = [0x3e; 32];
+        hci.deliver_event(&long);
+        hci.deliver_acl(&request);
+        hci.deliver_event(&[0x13, 5, 1, 0x33, 0, 1, 0]);
+        let mut packet = [0; EVENT_PACKET];
+        hci.packet(EVENTS, Token::In, &mut packet).unwrap();
+        hci.packet(EVENTS, Token::In, &mut packet).unwrap();
+        assert_eq!(hci.ready_at(ACL_IN), None, "the zero-length end is due");
+        hci.packet(EVENTS, Token::In, &mut packet).unwrap();
+        assert_eq!(
+            hci.ready_at(ACL_IN),
+            Some(0),
+            "the later event holds nothing"
+        );
+        assert_eq!(read(&mut hci, ACL_IN, 512), [request.to_vec()]);
+        // A new configuration drops what was queued; data after it wait for
+        // no event of the old one.
+        hci.deliver_event(&[0x13, 5, 1, 0x33, 0, 1, 0]);
+        transfer(&mut hci, setup(0, SET_CONFIGURATION, 1, 0, 0), &[]).unwrap();
+        hci.deliver_acl(&request);
+        assert_eq!(hci.ready_at(ACL_IN), Some(0));
     }
 
     #[test]

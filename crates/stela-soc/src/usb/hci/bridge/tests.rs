@@ -1265,3 +1265,48 @@ fn a_fallback_during_a_voice_reject_gives_the_guest_nothing_for_it() {
     request[11] = 0;
     assert!(bridge.chip_event(&request, DEADLINE + 1).is_empty());
 }
+
+/// Headphones' profiles show in the log: a classic connection's L2CAP
+/// signalling both ways, and once macOS's AVDTP channel is open, its
+/// signals; after the disconnection the channel is gone.
+#[test]
+fn a_connections_l2cap_signalling_and_avdtp_signals_are_logged() {
+    let mut bridge = Bridge::new(ADDRESS);
+    let mut connected = vec![0x03, 11, 0, 0x33, 0x00];
+    connected.extend_from_slice(&[1, 2, 3, 4, 5, 6, ACL_LINK, 0]);
+    bridge.chip_event(&connected, 0);
+    bridge.take_notes();
+    // The guest asks for AVDTP on its channel 0x0040; the peer accepts
+    // with its 0x0041 and discovers the guest's endpoints.
+    let request = [
+        0x33, 0x20, 12, 0, 8, 0, 1, 0, 0x02, 1, 4, 0, 0x19, 0, 0x40, 0,
+    ];
+    let (steps, local) = bridge.acl(&request);
+    assert!(!local);
+    assert_eq!(steps, [Step::ChipAcl(request.to_vec())]);
+    let response = [
+        0x33, 0x20, 16, 0, 12, 0, 1, 0, 0x03, 1, 8, 0, 0x41, 0, 0x40, 0, 0, 0, 0, 0,
+    ];
+    assert!(bridge.chip_acl(&response));
+    assert!(bridge.chip_acl(&[0x33, 0x20, 6, 0, 2, 0, 0x40, 0, 0x10, 0x01]));
+    let lines: Vec<alloc::string::String> = bridge
+        .take_notes()
+        .iter()
+        .map(alloc::string::ToString::to_string)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "l2cap: from the guest handle=0x0033 connection request psm=0x0019 (AVDTP) \
+             source=0x0040",
+            "l2cap: from the peer handle=0x0033 connection response destination=0x0041 \
+             source=0x0040 result=0x0000 (success) status=0x0000",
+            "avdtp: from the peer handle=0x0033 discover command",
+        ]
+    );
+    bridge.chip_event(&[0x05, 4, 0, 0x33, 0x00, 0x13], 0);
+    bridge.take_notes();
+    bridge.chip_event(&connected, 0);
+    assert!(bridge.chip_acl(&[0x33, 0x20, 6, 0, 2, 0, 0x40, 0, 0x10, 0x01]));
+    assert_eq!(bridge.take_notes().len(), 1, "the connection's line alone");
+}
