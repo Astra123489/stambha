@@ -330,6 +330,80 @@ pub fn controls(session: &Session) -> Result<Controls<'_>, Error> {
     Ok(found)
 }
 
+/// The `_DOS` argument Linux's ACPI video driver starts a video bus with
+/// (`acpi_video_bus_start_devices`): bits 1:0 clear, so the firmware
+/// switches no display output by itself, and bit 2 where it asked `_OSI` of
+/// Windows 2012 or later (`acpi_osi_is_win8`, `win8`), so it does not change
+/// the panel's brightness itself on a brightness key but notifies the
+/// output (0x86, 0x87) for the OS to.
+pub fn dos_argument(win8: bool) -> u64 {
+    if win8 { 4 } else { 0 }
+}
+
+/// What [`start_buses`] did for one video bus.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BusStart {
+    pub path: String,
+    /// The `_DOS` argument evaluated; `None` where the bus has no `_DOS`,
+    /// which Linux leaves alone (`video->cap._DOS`).
+    pub argument: Option<u64>,
+    pub result: Result<(), Error>,
+}
+
+/// Linux's `acpi_video_bus_start_devices` on the video bus of each output
+/// of `outputs` (an output's parent device), each bus once: `_DOS` with
+/// [`dos_argument`] where the bus has one. Firmware that was never told
+/// may keep handling its brightness keys itself, through the GPU's OpRegion
+/// or not at all, and never notify the output whose notifications are
+/// followed.
+pub fn start_buses<'p>(
+    session: &Session,
+    outputs: impl IntoIterator<Item = &'p str>,
+    win8: bool,
+) -> Vec<BusStart> {
+    let mut buses: Vec<&str> = Vec::new();
+    for output in outputs {
+        if let Some((bus, _)) = output.rsplit_once('.')
+            && !buses.contains(&bus)
+        {
+            buses.push(bus);
+        }
+    }
+    let argument = dos_argument(win8);
+    buses
+        .into_iter()
+        .map(|bus| {
+            let path = String::from(bus);
+            let handle = match session.handle(bus) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    return BusStart {
+                        path,
+                        argument: None,
+                        result: Err(error),
+                    };
+                }
+            };
+            match handle.child("_DOS") {
+                Ok(_) => BusStart {
+                    path,
+                    argument: Some(argument),
+                    result: handle.invoke(Some("_DOS"), &[Argument::Integer(argument)]),
+                },
+                Err(error) => BusStart {
+                    path,
+                    argument: None,
+                    result: if error == crate::platform::acpi::NOT_FOUND {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    },
+                },
+            }
+        })
+        .collect()
+}
+
 /// Whether `output` has an `_ADR` its video bus's `_DOD` lists, or the bus
 /// has no `_DOD` to go by; `addressed` are the paths of the devices with
 /// `_ADR`.

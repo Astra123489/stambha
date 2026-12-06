@@ -4,7 +4,7 @@
 //! choice between such a backlight and ACPI video's `_BCM` ([`choose`]).
 
 use alloc::{format, string::String};
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Whether the brightness keys drive the GPU's own Linux backlight whenever
 /// it has one (`--panel-backlight`), nouveau's among them. Without it
@@ -187,6 +187,70 @@ pub fn step(current: u32, max: u32, event: u32) -> u32 {
         NOTIFY_ZERO | NOTIFY_OFF => 0,
         _ => current,
     }
+}
+
+/// The ACPI notifications already named in the boot log ([`Self::first`]),
+/// each kept as a nonzero hash of its device's path and its value, at most
+/// `N` of them; lock-free, as the firmware's notifications arrive as
+/// deferred work.
+pub struct Named<const N: usize> {
+    seen: [AtomicU64; N],
+}
+impl<const N: usize> Default for Named<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<const N: usize> Named<N> {
+    pub const fn new() -> Self {
+        Self {
+            seen: [const { AtomicU64::new(0) }; N],
+        }
+    }
+    /// Whether the notification `value` on `path` arrives for the first
+    /// time; false for one already named, and for every new one once `N`
+    /// are named.
+    pub fn first(&self, path: &str, value: u32) -> bool {
+        // FNV-1a over the path, a separator and the value; 0 marks free.
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in path.bytes().chain([0]).chain(value.to_le_bytes()) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        let hash = hash.max(1);
+        for slot in &self.seen {
+            match slot.compare_exchange(0, hash, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(held) if held == hash => return false,
+                Err(_) => {}
+            }
+        }
+        false
+    }
+}
+
+/// The boot log's line for ACPI notification `value` on the device at
+/// `path`, the first time it arrives ([`Named`]): for a brightness one
+/// (0x85-0x89), the source of a brightness key press; for any other, a
+/// notification no driver here may take, such as a vendor's WMI or HID
+/// hotkey event a brightness key could send instead.
+pub fn notify_line(path: Option<&str>, value: u32) -> String {
+    let path = path.unwrap_or("an unnamed device");
+    let what = match value {
+        NOTIFY_INC => "up",
+        NOTIFY_DEC => "down",
+        NOTIFY_CYCLE => "cycle",
+        NOTIFY_ZERO => "to zero",
+        NOTIFY_OFF => "off",
+        _ => {
+            return format!(
+                "HOST ACPI notify {value:#04x} on {path} (each device's value named once)"
+            );
+        }
+    };
+    format!(
+        "BACKLIGHT key {what}: from ACPI Notify {value:#04x} on {path} (each source named once; \
+         the GPU panel backlight or HOST ACPI backlight lines say what it stepped)"
+    )
 }
 
 /// A GPU driver's own `BACKLIGHT_RAW` device, as [`report`] names it.
@@ -424,5 +488,34 @@ mod tests {
         assert_eq!(step(100, 255, NOTIFY_OFF), 0);
         assert_eq!(step(0, 255, NOTIFY_INC), 4);
         assert_eq!(step(0, 0, NOTIFY_INC), 0);
+    }
+
+    /// dev64's Dell (0.6.5 test 5): brightness keys did nothing and the log
+    /// could not say whether any notification came. Each source of a press,
+    /// and each other notification, is named the first time it arrives.
+    #[test]
+    fn each_notification_source_is_named_once() {
+        let named = Named::<3>::new();
+        let lcd = "\\_SB_.PC00.GFX0.LCD_";
+        assert!(named.first(lcd, NOTIFY_INC));
+        assert!(!named.first(lcd, NOTIFY_INC));
+        assert!(named.first(lcd, NOTIFY_DEC));
+        assert!(named.first("\\_SB_.AMW0", 0xd0));
+        assert!(!named.first(lcd, NOTIFY_DEC));
+        // Full: nothing new is named.
+        assert!(!named.first("\\_SB_.HIDD", 0xc0));
+        assert_eq!(
+            notify_line(Some(lcd), NOTIFY_INC),
+            "BACKLIGHT key up: from ACPI Notify 0x86 on \\_SB_.PC00.GFX0.LCD_ (each source named \
+             once; the GPU panel backlight or HOST ACPI backlight lines say what it stepped)"
+        );
+        assert!(
+            notify_line(None, NOTIFY_DEC)
+                .starts_with("BACKLIGHT key down: from ACPI Notify 0x87 on an unnamed device")
+        );
+        assert_eq!(
+            notify_line(Some("\\_SB_.AMW0"), 0xd0),
+            "HOST ACPI notify 0xd0 on \\_SB_.AMW0 (each device's value named once)"
+        );
     }
 }
