@@ -1114,6 +1114,16 @@ fn station_address(link: &mut RootLink, who: &str) -> bool {
                     link.device.location(),
                     output::millis_since(start)
                 ));
+                // An Intel CNVi chip says how late its first poll came and
+                // what failed first, if it took more than one start.
+                if let Some(state) = Link::diagnostic(link)
+                    && state.contains("first_failure=")
+                {
+                    output::arguments(format_args!(
+                        "{who} adapter {} state: {state}\n",
+                        link.device.location()
+                    ));
+                }
                 return true;
             }
             if output::millis_since(asked) >= STATION_DIAGNOSTIC_MILLIS {
