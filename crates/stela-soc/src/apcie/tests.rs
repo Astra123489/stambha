@@ -177,6 +177,14 @@ impl Bench {
     /// `enablePortHardware`, `enableInterrupts`, `configMSIRange` and
     /// `enableLinkTraining` for port 0.
     fn port(&mut self) {
+        self.port_hardware();
+        self.or32(PORT0 + 0x80, 1);
+    }
+
+    /// `enablePortHardware`, `enableInterrupts` and `configMSIRange` for
+    /// port 0: what `autoEnable` does at boot for a manual-enable port
+    /// (flags 0xa, no link training).
+    fn port_hardware(&mut self) {
         self.or32(PORT0 + 0x800, 1);
         assert_eq!(self.r32(PORT0 + 0x804) & 1, 1, "PORT_STATUS_READY");
         let lane = self.r32(GLUE0);
@@ -198,8 +206,56 @@ impl Bench {
         self.w32(PORT0 + 0x124, 3 << 4 | 1);
         self.w32(PORT0 + 0x168, 0xffff_f000);
         assert_eq!(self.r32(PORT0 + 0x208) & 1, 0, "down before training");
-        self.or32(PORT0 + 0x80, 1);
     }
+}
+
+/// J473AP's port 0 is manual-enable: `autoEnable` turns its hardware on at
+/// boot without training it, and AMFM's `PrtC` enable trains it later,
+/// `enableGated` sleeping until the link-up interrupt. AMFM's power cycle
+/// takes it down through the PME_Turn_Off handshake and PERST#, and its
+/// next enable trains it again.
+#[test]
+fn a_manual_port_trains_on_its_enable_and_goes_down_through_pme_turn_off() {
+    let mut bench = Bench::new();
+    bench.root_complex();
+    bench.write(Bench::cfg(0, 0, 0x18), Width::Word, 0x0001_0100);
+    bench.port_hardware();
+    let function = Bench::cfg(1, 0, 0);
+    assert_eq!(bench.r32(function), u32::MAX, "no function before training");
+    assert!(!bench.asserted(u32::from(PORT_IRQ)));
+    // AMFM's enable: `enableLinkTraining`, then the interrupt wakes
+    // `enableGated` (`handleLinkUp` sets the port's state 4).
+    bench.or32(PORT0 + 0x80, 1);
+    assert_eq!(bench.r32(PORT0 + 0x208) & 1, 1);
+    assert!(bench.asserted(u32::from(PORT_IRQ)));
+    bench.w32(PORT0 + 0x100, INT_LINK_UP);
+    assert_eq!(bench.r32(function) & 0xffff, u32::from(PLACEHOLDER_VENDOR));
+    bench.write(function + 4, Width::Half, 6);
+    // The power cycle: `requestPMEToBroadcast`, then `receivedPMEToAck`
+    // and `isLinkInL2` see the handshake done at once.
+    bench.or32(PORT0 + 0x8c, 0x11);
+    assert_eq!(bench.r32(PORT0 + 0x8c), 0x10, "PME_TO_Ack");
+    assert_ne!(bench.r32(PORT0 + 0x208) & 1 << 6, 0, "L2");
+    bench.w32(PORT0 + 0x814, 0);
+    assert_eq!(bench.r32(PORT0 + 0x208), 0, "down, out of L2");
+    assert_eq!(bench.r32(function), u32::MAX);
+    // The next enable trains the link again, to a function at power-on.
+    bench.w32(PORT0 + 0x814, 1);
+    bench.or32(PORT0 + 0x80, 1);
+    assert_eq!(bench.r32(PORT0 + 0x208), 1);
+    assert_eq!(bench.read(function + 4, Width::Half), 0);
+    let (log, _) = bench.apcie.take_log();
+    assert!(
+        log.iter()
+            .any(|line| line == "APCIE port 0 PME_Turn_Off acknowledged, link in L2\n"),
+        "{log:?}"
+    );
+    // An untrained link acknowledges nothing.
+    let mut bench = Bench::new();
+    bench.root_complex();
+    bench.port_hardware();
+    bench.or32(PORT0 + 0x8c, 0x11);
+    assert_eq!(bench.r32(PORT0 + 0x8c), 0x11);
 }
 
 #[test]
@@ -336,6 +392,60 @@ fn rid2sid_gives_the_function_its_stream_and_perst_resets_it() {
     bench.w32(PORT0 + 0x80, 0);
     bench.w32(PORT0 + 0x80, 1);
     assert_eq!(bench.read(Bench::cfg(1, 0, 4), Width::Half), 0);
+}
+
+/// The BCM4387 advertises Function Level Reset, which macOS's recovery
+/// after a Wi-Fi driver crash asks of it through device control
+/// (`AppleOLYHAL::resetChipWithFLR`): the function starts over, its
+/// configuration back at power-on, while the link stays up. A function that
+/// does not advertise it ignores the bit.
+#[test]
+fn a_function_level_reset_starts_the_chip_over_and_keeps_the_link() {
+    let mut bench = Bench::new();
+    bench.apcie = Apcie::new(&controller(), |_| {
+        Some(Box::new(crate::bcm4387::Bcm4387::new([2, 0, 0, 0, 0, 1])) as Box<dyn Function>)
+    });
+    bench.root_complex();
+    bench.write(Bench::cfg(0, 0, 0x18), Width::Word, 0x0001_0100);
+    bench.port();
+    let function = Bench::cfg(1, 0, 0);
+    // The chip's Express capability at 0x68: device capabilities' FLR bit.
+    assert_eq!(bench.read(function + 0x68, Width::Byte), 0x10);
+    assert_ne!(bench.r32(function + 0x6c) & 1 << 28, 0, "FLR capable");
+    bench.w32(function + 0x10, 0xa000_0004);
+    bench.write(function + 4, Width::Half, 6);
+    // Initiate FLR (device control bit 15), as IOPCIFamily writes it.
+    bench.write(function + 0x70, Width::Half, 1 << 15);
+    assert_eq!(bench.read(function + 4, Width::Half), 0, "command cleared");
+    assert_eq!(bench.r32(function + 0x10), 4, "BAR0 back at power-on");
+    assert_eq!(bench.read(function + 0x70, Width::Half) & 1 << 15, 0);
+    assert_eq!(bench.r32(PORT0 + 0x208) & 1, 1, "the link stays up");
+    let (log, _) = bench.apcie.take_log();
+    assert!(
+        log.iter()
+            .any(|line| line == "APCIE 01:00.0 behind port 0 function level reset\n"),
+        "{log:?}"
+    );
+    let chip = bench
+        .apcie
+        .function_mut(0)
+        .unwrap()
+        .as_any_mut()
+        .downcast_mut::<crate::bcm4387::Bcm4387>()
+        .unwrap();
+    assert!(
+        chip.take_trace()
+            .concat()
+            .contains("WLAN chip reset (1 so far)")
+    );
+    // The placeholder advertises no FLR: the bit does nothing.
+    let mut bench = Bench::new();
+    bench.root_complex();
+    bench.write(Bench::cfg(0, 0, 0x18), Width::Word, 0x0001_0100);
+    bench.port();
+    bench.write(function + 4, Width::Half, 6);
+    bench.write(function + 0x78, Width::Half, 1 << 15);
+    assert_eq!(bench.read(function + 4, Width::Half), 6);
 }
 
 #[test]

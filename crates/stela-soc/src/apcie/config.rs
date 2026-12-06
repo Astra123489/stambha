@@ -49,7 +49,15 @@ pub struct ConfigSpace {
     clear: [u8; BYTES],
     bars: [Option<Bar>; 6],
     msi: Option<u16>,
+    express: Option<u16>,
 }
+
+/// PCI Express device capabilities: Function Level Reset capability
+/// ([PCIe Base 4.0] §7.5.3.3).
+const DEVICE_CAPABILITIES_FLR: u32 = 1 << 28;
+/// PCI Express device control: Initiate Function Level Reset, which always
+/// reads zero (§7.5.3.4).
+const DEVICE_CONTROL_FLR: u16 = 1 << 15;
 
 impl core::fmt::Debug for ConfigSpace {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -72,6 +80,7 @@ impl ConfigSpace {
             clear: [0; BYTES],
             bars: [None; 6],
             msi: None,
+            express: None,
         });
         space.set16(VENDOR, vendor);
         space.set16(VENDOR + 2, device);
@@ -244,6 +253,7 @@ impl ConfigSpace {
     /// link layer active in its link status (`port` numbers it).
     pub fn express(&mut self, previous: Option<u16>, offset: u16, kind: u16, speed: u32, port: u8) {
         self.capability(previous, offset, CAP_EXPRESS);
+        self.express = Some(offset);
         self.set16(offset + 2, 0x0002 | kind << 4);
         // Device capabilities: 256-byte max payload, role-based errors.
         self.set32(offset + 4, 0x0000_8001);
@@ -266,6 +276,32 @@ impl ConfigSpace {
         // Link capabilities 2: every speed up to `speed`.
         self.set32(offset + 0x2c, ((1 << (speed + 1)) - 2) & 0xfe);
         self.writable16(offset + 0x30, 0xffff);
+    }
+
+    /// Advertise Function Level Reset in the PCI Express capability.
+    pub fn function_level_reset_capable(&mut self) {
+        let offset = self.express.expect("an Express capability") + 4;
+        self.set32(offset, self.read32(offset) | DEVICE_CAPABILITIES_FLR);
+    }
+
+    /// Whether a write of `value` (`width` at `offset`) initiates a Function
+    /// Level Reset: it sets device control's Initiate FLR and the function
+    /// advertises the capability. The bit itself is never kept.
+    pub fn initiates_flr(&self, offset: u16, width: Width, value: u32) -> bool {
+        let Some(express) = self.express else {
+            return false;
+        };
+        if self.read32(express + 4) & DEVICE_CAPABILITIES_FLR == 0 {
+            return false;
+        }
+        let (start, bytes) = match width {
+            Width::Byte => (offset, 1),
+            Width::Half => (offset & !1, 2),
+            _ => (offset & !3, 4),
+        };
+        let byte = express + 8 + 1;
+        (start..start + bytes).contains(&byte)
+            && (value >> (8 * (byte - start))) as u8 & (DEVICE_CONTROL_FLR >> 8) as u8 != 0
     }
 }
 

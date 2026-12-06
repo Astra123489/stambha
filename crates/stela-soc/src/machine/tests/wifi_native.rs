@@ -61,6 +61,114 @@ fn with_chip() -> AppleDevices {
     d
 }
 
+/// The DART the chip's DMA goes through, as `dart-apcie0` (its fault
+/// interrupt and register window).
+const DART: u64 = 0x6_8200_0000;
+const DART_IRQ: u16 = 0x30e;
+/// `dart,t8110`'s error status and its error flag (`dart::t8110`).
+const DART_ERROR: u64 = DART + 0x100;
+const DART_ERROR_FLAG: u64 = 1 << 31;
+
+fn with_chip_and_dart_irq() -> AppleDevices {
+    let mut d = with_network();
+    let dart = d
+        .add_dart(
+            Range {
+                physical: DART,
+                bytes: 0x4000,
+            },
+            16,
+            Some(AicInput::new(0, DART_IRQ)),
+            None,
+        )
+        .unwrap();
+    d.add_pcie(&controller(), &[(0, dart)]).unwrap();
+    d
+}
+
+/// The link trained, bus 1 behind port 0, the chip's bus mastering on and
+/// its requester ID mapped to stream 1, as macOS's PCIe stack leaves them.
+fn enumerate(d: &mut AppleDevices) {
+    const PORT0: u64 = 0x6_8100_0000;
+    const ECAM: u64 = 0x6_9000_0000;
+    d.write(0, PORT0 + 0x80, 4, 1, 0).unwrap();
+    d.write(0, ECAM + 0x18, 4, 0x0001_0100, 0).unwrap();
+    d.write(0, ECAM + (1 << 20) + 0x04, 4, 0x0006, 0).unwrap();
+    d.write(0, PORT0 + 0x828, 4, 1 << 31 | 1 << 16 | 0x0100, 0)
+        .unwrap();
+}
+
+/// The chip's firmware started as macOS's driver starts it, its control
+/// submission ring at I/O address `ring` with one message waiting.
+fn booted_with_a_message_at(d: &mut AppleDevices, ring: u64) {
+    use crate::apcie::function::Function;
+    use crate::bcm4387::{RAM_BASE, SHARED_WORD};
+    use stela_contracts::bus::Width;
+    let chip = d.wlan_mut(0).unwrap();
+    chip.config_mut().write(0x70, Width::Word, 0x1813_0000);
+    let mut arm = |offset: u64, value: u64| {
+        chip.bar_write(0, 0x1000 + offset, Width::Word, value)
+            .unwrap()
+    };
+    for (offset, value) in [(0x800, 1), (0x408, 0x23), (0x800, 0), (0x408, 0x21)] {
+        arm(offset, value);
+    }
+    let chip = d.wlan_mut(0).unwrap();
+    chip.bar_write(2, u64::from(RAM_BASE), Width::Word, 0xdead_0000)
+        .unwrap();
+    chip.bar_write(2, u64::from(SHARED_WORD), Width::Word, 0xffe4_001b)
+        .unwrap();
+    for (offset, value) in [(0x408, 0x3), (0x800, 0), (0x408, 0x1)] {
+        chip.bar_write(0, 0x1000 + offset, Width::Word, value)
+            .unwrap();
+    }
+    let mut read = |offset: u32| chip.bar_read(2, u64::from(offset), Width::Word).unwrap() as u32;
+    let shared = read(SHARED_WORD);
+    let info = read(shared + 0x30);
+    let ring_mem = read(info);
+    let h2d_write = read(info + 4);
+    for (at, value) in [
+        (ring_mem + 8, ring as u32),
+        (ring_mem + 12, (ring >> 32) as u32),
+        (h2d_write, 1),
+    ] {
+        chip.bar_write(2, u64::from(at), Width::Word, u64::from(value))
+            .unwrap();
+    }
+}
+
+/// A modeled chip's DMA to an I/O address its DART stream does not map
+/// (a ring the model misread, or one a restarted driver unmapped) never
+/// reaches the DART as a fault, which macOS's `AppleT8110DART` panics on
+/// (`_fatalException`, 26B123 0xfffffe0009f37374): the chip falls back to
+/// the USB Ethernet bridge instead, and says why.
+#[test]
+fn a_chip_dma_the_dart_does_not_map_falls_back_without_a_dart_fault() {
+    let mut d = with_chip_and_dart_irq();
+    enumerate(&mut d);
+    booted_with_a_message_at(&mut d, 0x1000);
+    let mut ram = Ram::new(0x8_0000_0000, 0x1000);
+    d.transfer_pcie(0, &mut ram, 0).unwrap();
+    let reason = d.wlan_mut(0).unwrap().fallback().map(String::from);
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("DMA read at 0x1000")),
+        "{reason:?}"
+    );
+    assert_eq!(
+        d.read(0, DART_ERROR, 4, 0).unwrap() & DART_ERROR_FLAG,
+        0,
+        "no DART fault"
+    );
+    assert!(
+        !d.latch
+            .is_asserted(stela_contracts::interrupt::Wire::Aic(AicInput::new(
+                0, DART_IRQ
+            )))
+    );
+}
+
 /// A frame for the guest from the host network.
 fn frame() -> Vec<u8> {
     let mut frame = vec![0xff; 6];

@@ -28,14 +28,26 @@
 //!   0x2000 and 0x6000 (core 3), 0x3000 and 0x7000 (core 0) and 0x8000
 //!   (core 9). `AppleBCMWLANChipBackplane::mapCore` (0x...8f31c38) writes a
 //!   core's base into a window register and reads through it.
-//! - RAM (`kBCOM4387ChipMemories` first row): 0x79_4000 bytes at 0, BAR2.
+//! - Memories (`kBCOM4387ChipMemories`, id, backplane base, bytes): BAR2
+//!   offsets are backplane addresses, `AppleBCMWLANChipMemory::initWithMap`
+//!   (0xfffffe0008f2c750) mapping each row at BAR2 plus its base. The
+//!   firmware's RAM is row 0x20004, 0x1f_9000 bytes at 0x74_0000 (brcmfmac's
+//!   4387 `rambase`): `loadImage` (0x...8f50410) writes the image at its
+//!   offset 0 and the NVRAM size token to its last word, and
+//!   `createFirmwarePCIeIPC` (0x...8f51ac4) reads the shared structure's
+//!   address from that word and requires it inside the row ([`RAM_BASE`]).
 //!
-//! Firmware boot (brcmfmac `brcmf_pcie_download_fw_nvram`): the host writes
-//! the image and the NVRAM into RAM, a random seed below them, halts and
-//! releases the ARM through its wrapper's reset control (offset 0x800),
-//! then polls RAM's last word until it holds the address of the shared
-//! structure. The model releases on the first such poll after a wrapper
-//! reset release; nothing it was given runs.
+//! Firmware boot (`AppleBCMWLANBusInterfacePCIe::loadChipImage`,
+//! 0xfffffe0008f4f100; brcmfmac `brcmf_chip_cr4_set_active` does the same):
+//! the host puts the ARM core's wrapper (`ChipWrapperID` 2, 0x1813_0000) in
+//! reset, clocks it halted (I/O control 0x23, reset control 0, I/O control
+//! 0x21: `CPUHALT` set), writes the image, the NVRAM and its token, then
+//! lets the core run (I/O control 0x3, reset control 0, I/O control 0x1:
+//! `CPUHALT` clear) and waits for the boot MSI, then reads RAM's last word
+//! until it no longer holds the token (0x...8f4f810..0x...8f4fb18). The
+//! model's firmware starts when the core runs after such a halt; nothing it
+//! was given runs. Halting the core again stops it: no DMA reaches the rings
+//! of a driver that went away, and the next run starts the firmware anew.
 pub mod bridge;
 pub mod host;
 pub mod msgbuf;
@@ -64,15 +76,26 @@ pub const CHIP_ID: u32 = 0x4387 | CHIP_REVISION << 16 | 10 << 24 | 1 << 28;
 /// 0x9000), BAR2 the RAM.
 pub const BAR0_BYTES: u64 = 0x1_0000;
 pub const BAR2_BYTES: u64 = 0x100_0000;
-/// RAM bytes (`kBCOM4387ChipMemories`, id 0x20000).
-pub const RAM_BYTES: u32 = 0x79_4000;
+/// The firmware's RAM (`kBCOM4387ChipMemories` id 0x20004): its backplane
+/// address, which is its BAR2 offset, and its bytes.
+pub const RAM_BASE: u32 = 0x74_0000;
+pub const RAM_BYTES: u32 = 0x1f_9000;
+/// RAM's last word: the NVRAM size token, which the firmware replaces with
+/// its shared structure's address.
+pub const SHARED_WORD: u32 = RAM_BASE + RAM_BYTES - 4;
 
 const CHIPCOMMON: u32 = 0x1800_0000;
 const PCIE_CORE: u32 = 0x1800_1000;
 const DAR: u32 = 0x1c00_0000;
 /// The backplane's wrapper space (`kBCOM4387ChipWrappers`, 0x1810_0000..).
 const WRAPPERS: core::ops::Range<u32> = 0x1810_0000..0x1820_0000;
+/// A wrapper's I/O control (`BCMA_IOCTL`) and reset control
+/// (`BCMA_RESET_CTL`).
+const WRAPPER_IO_CONTROL: u32 = 0x408;
 const WRAPPER_RESET_CONTROL: u32 = 0x800;
+/// I/O control's ARM halt (`ARMCR4_BCMA_IOCTL_CPUHALT`); only an ARM core's
+/// wrapper has it.
+const IO_CONTROL_CPU_HALT: u32 = 1 << 5;
 /// Configuration registers selecting BAR0 windows.
 const WINDOW_0: u16 = 0x80;
 const WRAPPER_WINDOW_0: u16 = 0x70;
@@ -143,8 +166,10 @@ pub struct Bcm4387 {
     backplane: BTreeMap<u32, u32>,
     ram: BTreeMap<u32, Box<[u8; 4096]>>,
     ram_written: u64,
+    /// The ARM core's wrapper, once the host halted it through `CPUHALT`.
+    arm: Option<u32>,
+    /// The host halted the ARM core since the firmware last started.
     halted: bool,
-    released: bool,
     mailbox_status: u32,
     mailbox_mask: u32,
     doorbell: bool,
@@ -179,8 +204,8 @@ impl Bcm4387 {
             backplane: initial_backplane(),
             ram: BTreeMap::new(),
             ram_written: 0,
+            arm: None,
             halted: false,
-            released: false,
             mailbox_status: 0,
             mailbox_mask: 0,
             doorbell: false,
@@ -221,6 +246,12 @@ impl Bcm4387 {
         config.power_management(None, 0x40);
         config.msi(Some(0x40), 0x58);
         config.express(Some(0x58), 0x68, 0, 2, 0);
+        // The chip resets its function on its own (FLR): macOS's recovery
+        // after a Wi-Fi driver crash asks for one (`AppleOLYHAL::
+        // resetChipWithFLR`, 0xfffffe0009b5c9f4, which panics when the reset
+        // fails), and IOPCIFamily refuses it to a function that does not
+        // advertise it ("Function %u:%u:%u does not support FLR").
+        config.function_level_reset_capable();
         config.set16(0x68 + 0x12, 2 | 1 << 4);
         // The backplane window registers and the rest of the vendor block.
         config.writable_range(0x70, 0x100);
@@ -413,21 +444,22 @@ impl Bcm4387 {
         u32::from_le_bytes(word)
     }
 
-    /// The firmware's start, on the host's first poll of RAM's last word
-    /// after it released the ARM: the shared structure goes into RAM and its
-    /// address into that word, and a doorbell rings.
+    /// The firmware's start, when the host lets the ARM core run after
+    /// halting it: the shared structure goes into RAM the host left free,
+    /// its address replaces the NVRAM token in RAM's last word, and a
+    /// doorbell rings.
     fn boot(&mut self) {
-        if self.dongle.is_some() || !self.released {
+        if self.dongle.is_some() {
             return;
         }
-        let nvram = self.ram32(RAM_BYTES - 4);
+        let nvram = self.ram32(SHARED_WORD);
         let mut dongle = msgbuf::Dongle::new(self.mac);
         let mut image = Vec::new();
-        let shared = dongle.publish(&mut image);
+        let shared = dongle.publish(self.free_ram(msgbuf::SHARED_BYTES), &mut image);
         for (address, bytes) in image {
             self.ram_write(address, &bytes);
         }
-        self.ram_write(RAM_BYTES - 4, &shared.to_le_bytes());
+        self.ram_write(SHARED_WORD, &shared.to_le_bytes());
         self.dongle = Some(dongle);
         self.raise();
         let (module, vendor, version) = otp::MODULE;
@@ -436,6 +468,80 @@ impl Bcm4387 {
              {shared:#x}, OTP module {module} vendor {vendor} version {version}\n",
             self.ram_written
         ));
+    }
+
+    /// Where the firmware's structures of `bytes` go: the first page-aligned
+    /// run of RAM above the image that the host left zero (its free space,
+    /// which `loadImage` clears), or RAM's start when there is none. The
+    /// image never runs, so writing over it changes nothing the host reads.
+    fn free_ram(&self, bytes: u32) -> u32 {
+        let pages = bytes.div_ceil(0x1000);
+        let zero = |page: u32| {
+            self.ram
+                .get(&page)
+                .is_none_or(|data| data.iter().all(|&b| b == 0))
+        };
+        let last = SHARED_WORD >> 12;
+        let mut page = RAM_BASE >> 12;
+        while page < last && !zero(page) {
+            page += 1;
+        }
+        let (mut start, mut run) = (page, 0);
+        while page < last {
+            if zero(page) {
+                run += 1;
+                if run == pages {
+                    return start << 12;
+                }
+            } else {
+                (start, run) = (page + 1, 0);
+            }
+            page += 1;
+        }
+        RAM_BASE
+    }
+
+    /// Whether the core behind `wrapper` runs: out of reset and, for an ARM
+    /// core, not halted.
+    fn core_runs(&self, wrapper: u32) -> bool {
+        let held = |offset: u32| {
+            self.backplane
+                .get(&(wrapper + offset))
+                .copied()
+                .unwrap_or(0)
+        };
+        held(WRAPPER_RESET_CONTROL) & 1 == 0 && held(WRAPPER_IO_CONTROL) & IO_CONTROL_CPU_HALT == 0
+    }
+
+    /// A write of `value` to wrapper register `address`: halting the ARM
+    /// core stops the firmware, letting it run after a halt starts it.
+    fn wrapper_write(&mut self, address: u32, value: u32) {
+        let wrapper = address & !0xfff;
+        let offset = address & 0xfff;
+        let before = self.core_runs(wrapper);
+        self.backplane.insert(address, value);
+        if offset == WRAPPER_IO_CONTROL && value & IO_CONTROL_CPU_HALT != 0 {
+            self.arm = Some(wrapper);
+        }
+        if self.arm != Some(wrapper) {
+            return;
+        }
+        let after = self.core_runs(wrapper);
+        if !after {
+            self.halted = true;
+            if before && self.dongle.take().is_some() {
+                self.doorbell = false;
+                self.note(format!(
+                    "WLAN chip firmware stopped: the host halted the ARM core at {wrapper:#x}\n"
+                ));
+            }
+        } else if !before && core::mem::take(&mut self.halted) {
+            self.note(format!(
+                "WLAN chip ARM core at {wrapper:#x} runs after {} RAM bytes written\n",
+                self.ram_written
+            ));
+            self.boot();
+        }
     }
 
     fn raise(&mut self) {
@@ -473,10 +579,15 @@ impl Bcm4387 {
                 return self.mailbox_mask;
             }
         }
-        if address == RAM_BYTES - 4 {
+        if Self::in_ram(address) {
             return self.ram32(address);
         }
         self.backplane.get(&address).copied().unwrap_or(0)
+    }
+
+    /// Whether the backplane word at `address` is the firmware's RAM.
+    fn in_ram(address: u32) -> bool {
+        (RAM_BASE..RAM_BASE + RAM_BYTES).contains(&address)
     }
 
     fn backplane_write(&mut self, address: u32, value: u32) {
@@ -500,17 +611,13 @@ impl Bcm4387 {
                 }
             }
         }
-        if WRAPPERS.contains(&address) && offset == WRAPPER_RESET_CONTROL {
-            let before = self.backplane.get(&address).copied().unwrap_or(0);
-            if value & 1 != 0 {
-                self.halted = true;
-            } else if before & 1 != 0 && self.halted {
-                self.released = true;
-                self.note(format!(
-                    "WLAN chip core at {:#x} released from reset\n",
-                    address & !0xfff
-                ));
-            }
+        if WRAPPERS.contains(&address)
+            && (offset == WRAPPER_RESET_CONTROL || offset == WRAPPER_IO_CONTROL)
+        {
+            return self.wrapper_write(address, value);
+        }
+        if Self::in_ram(address) {
+            return self.ram_write(address, &value.to_le_bytes());
         }
         self.backplane.insert(address, value);
     }
@@ -564,9 +671,6 @@ impl Function for Bcm4387 {
                 }
                 let address = self.window(offset);
                 let value = address.map_or(u32::MAX, |address| self.backplane_read(address));
-                if address == Some(RAM_BYTES - 4) {
-                    self.boot();
-                }
                 self.trace_access(false, bar, offset, address, u64::from(value));
                 Ok(u64::from(value))
             }
@@ -574,11 +678,7 @@ impl Function for Bcm4387 {
                 self.touched = true;
                 let mut bytes = [0; 8];
                 let length = width.bytes() as usize;
-                let address = offset as u32;
-                if address == RAM_BYTES - 4 && width == Width::Word {
-                    self.boot();
-                }
-                self.ram_read(address, &mut bytes[..length]);
+                self.ram_read(offset as u32, &mut bytes[..length]);
                 Ok(u64::from_le_bytes(bytes))
             }
             _ => Err(refuse!("BCM4387 has no BAR{bar}", bar)),
