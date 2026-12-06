@@ -655,27 +655,33 @@ struct MsiSource {
     line: u32,
 }
 
+impl MsiSource {
+    /// Say what the registers read when `step` did not take, and the error
+    /// it is.
+    fn refused(&self, step: &str, readback: function::MsiReadback) -> IrqError {
+        output::arguments(format_args!(
+            "GPU interrupt {}: {step} refused: {readback}\n",
+            self.line
+        ));
+        if readback.failed() {
+            IrqError::FailedRead
+        } else {
+            IrqError::Mask
+        }
+    }
+}
+
 // SAFETY: the function was stopped when claimed, with no route of its own.
 // Nothing here frees: config/capability stay with the registration. A close
 // turns the message off and reads it back before the registry drains the
 // vector, and joins Linux's work for the line (`quiesce`, `synchronize`).
 unsafe impl Source for MsiSource {
     fn mask(&mut self) -> Result<(), IrqError> {
-        let command = self.config.read16(4)?;
-        if command == u16::MAX {
-            return Err(IrqError::FailedRead);
+        let readback = self.msi.mask(&mut self.config)?;
+        if readback.masked() {
+            return Ok(());
         }
-        self.config.write16(4, command | 1 << 10)?;
-        self.msi.disable(&mut self.config)?;
-        let actual = self.config.read16(4)?;
-        let control = self.msi.control(&self.config)?;
-        if actual == u16::MAX || control == u16::MAX {
-            return Err(IrqError::FailedRead);
-        }
-        if actual & (1 << 10) == 0 || control & 1 != 0 {
-            return Err(IrqError::Mask);
-        }
-        Ok(())
+        Err(self.refused("mask", readback))
     }
     /// The function sends no message after this: `mask` turns MSI off and
     /// reads the capability back. That read's completion cannot pass a
@@ -713,14 +719,11 @@ unsafe impl Source for MsiSource {
     }
     unsafe fn unmask(&mut self) -> Result<(), IrqError> {
         self.msi.enable(&mut self.config)?;
-        let control = self.msi.control(&self.config)?;
-        if control == u16::MAX {
-            return Err(IrqError::FailedRead);
+        let readback = self.msi.readback(&self.config)?;
+        if readback.enabled() {
+            return Ok(());
         }
-        if control & 1 == 0 {
-            return Err(IrqError::Mask);
-        }
-        Ok(())
+        Err(self.refused("unmask", readback))
     }
     unsafe fn synchronize(&mut self) -> Result<(), IrqError> {
         unsafe extern "C" {
@@ -810,13 +813,29 @@ struct MsixSource {
     line: u32,
 }
 
+impl MsixSource {
+    /// Say which table word did not take at `step`, and the error it is.
+    fn refused(&self, step: &str, error: msix::Error) -> IrqError {
+        output::arguments(format_args!(
+            "GPU interrupt {}: {step} refused: MSI-X vector {}: {error:x?}; {:x?}, MSI-X on {}\n",
+            self.line,
+            self.index,
+            self.table.layout(),
+            self.table.enabled()
+        ));
+        vector_error(error)
+    }
+}
+
 // SAFETY: as MsiSource's: the vector had no route of its own when its line
 // was given. A close masks the vector's entry and reads it back before the
 // registry drains the vector, and joins Linux's work for the line
 // (`quiesce`, `synchronize`).
 unsafe impl Source for MsixSource {
     fn mask(&mut self) -> Result<(), IrqError> {
-        self.table.mask(self.index).map_err(vector_error)
+        self.table
+            .mask(self.index)
+            .map_err(|error| self.refused("mask", error))
     }
     /// The vector sends no message after this: `mask` sets the entry's mask
     /// bit and reads it back (`msix::Table::mask`). That read's completion
@@ -846,10 +865,12 @@ unsafe impl Source for MsixSource {
         };
         self.table
             .program(self.index, message.address, message.data)
-            .map_err(vector_error)
+            .map_err(|error| self.refused("program", error))
     }
     unsafe fn unmask(&mut self) -> Result<(), IrqError> {
-        self.table.unmask(self.index).map_err(vector_error)
+        self.table
+            .unmask(self.index)
+            .map_err(|error| self.refused("unmask", error))
     }
     unsafe fn synchronize(&mut self) -> Result<(), IrqError> {
         unsafe extern "C" {
