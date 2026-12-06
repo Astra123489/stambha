@@ -409,16 +409,16 @@ fn a_function_level_reset_starts_the_chip_over_and_keeps_the_link() {
     bench.write(Bench::cfg(0, 0, 0x18), Width::Word, 0x0001_0100);
     bench.port();
     let function = Bench::cfg(1, 0, 0);
-    // The chip's Express capability at 0x68: device capabilities' FLR bit.
-    assert_eq!(bench.read(function + 0x68, Width::Byte), 0x10);
-    assert_ne!(bench.r32(function + 0x6c) & 1 << 28, 0, "FLR capable");
+    // The chip's Express capability at 0xac: device capabilities' FLR bit.
+    assert_eq!(bench.read(function + 0xac, Width::Byte), 0x10);
+    assert_ne!(bench.r32(function + 0xb0) & 1 << 28, 0, "FLR capable");
     bench.w32(function + 0x10, 0xa000_0004);
     bench.write(function + 4, Width::Half, 6);
     // Initiate FLR (device control bit 15), as IOPCIFamily writes it.
-    bench.write(function + 0x70, Width::Half, 1 << 15);
+    bench.write(function + 0xb4, Width::Half, 1 << 15);
     assert_eq!(bench.read(function + 4, Width::Half), 0, "command cleared");
     assert_eq!(bench.r32(function + 0x10), 4, "BAR0 back at power-on");
-    assert_eq!(bench.read(function + 0x70, Width::Half) & 1 << 15, 0);
+    assert_eq!(bench.read(function + 0xb4, Width::Half) & 1 << 15, 0);
     assert_eq!(bench.r32(PORT0 + 0x208) & 1, 1, "the link stays up");
     let (log, _) = bench.apcie.take_log();
     assert!(
@@ -436,7 +436,7 @@ fn a_function_level_reset_starts_the_chip_over_and_keeps_the_link() {
     assert!(
         chip.take_trace()
             .concat()
-            .contains("WLAN chip reset (1 so far)")
+            .contains("WLAN chip reset (1 since")
     );
     // The placeholder advertises no FLR: the bit does nothing.
     let mut bench = Bench::new();

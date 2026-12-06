@@ -3,7 +3,10 @@
 //! Wi-Fi unjoined; what the model can answer never does.
 use super::guest::{started, view};
 use super::*;
-use crate::bcm4387::host::{BRING_UP_MS, DRIVER_START_MS, MAX_RESETS, Progress, STALL_MS, Watch};
+use crate::bcm4387::host::{
+    BRING_UP_MS, DRIVER_START_MS, FIRMWARE_START_MS, MAX_RESETS, Progress, STALL_MS, STEADY_MS,
+    Watch,
+};
 
 fn progress(touched: bool, booted: bool, up: bool, stalled: bool) -> Progress {
     Progress {
@@ -30,9 +33,17 @@ fn each_deadline_falls_back_once_it_passes() {
 
     let mut watch = Watch::default();
     let touched = progress(true, false, false, false);
-    assert_eq!(watch.check(5, true, touched), None);
-    let reason = watch.check(5 + BRING_UP_MS, true, touched).unwrap();
+    assert_eq!(watch.check(5, false, touched), None);
+    let reason = watch.check(5 + BRING_UP_MS, false, touched).unwrap();
     assert!(reason.contains("the firmware never started"), "{reason}");
+    // Once macOS's network runs, it waits less for a firmware to start.
+    let mut watch = Watch::default();
+    assert_eq!(watch.check(5, false, touched), None);
+    assert_eq!(watch.check(50_000, true, touched), None);
+    let late = 50_000 + FIRMWARE_START_MS;
+    assert_eq!(watch.check(late - 1, true, touched), None);
+    let reason = watch.check(late, true, touched).unwrap();
+    assert!(reason.contains("started no firmware"), "{reason}");
     let mut watch = Watch::default();
     assert_eq!(
         watch.check(5, true, progress(true, true, false, false)),
@@ -97,14 +108,14 @@ fn an_unanswerable_message_falls_back_and_unjoins_the_guest() {
     let _ = host.events();
     // A message type the model has no answer for.
     let mut odd = vec![0u8; 40];
-    odd[0] = 0x26;
+    odd[0] = 0x30;
     host.control(&odd);
     host.doorbell();
     assert!(!host.chip.active());
     assert!(!host.chip.linked());
     let log = host.chip.take_trace().concat();
     assert!(
-        log.contains("WIFI NATIVE fallback: macOS's Wi-Fi driver sent message 0x26"),
+        log.contains("WIFI NATIVE fallback: macOS's Wi-Fi driver sent message 0x30"),
         "{log}"
     );
     let kinds: Vec<u32> = host.events().iter().map(|event| event.kind).collect();
@@ -121,7 +132,7 @@ fn an_unanswerable_message_falls_back_and_unjoins_the_guest() {
     host.chip.fail(String::from("later"));
     assert_eq!(
         host.chip.fallback(),
-        Some("macOS's Wi-Fi driver sent message 0x26, which the chip model cannot answer")
+        Some("macOS's Wi-Fi driver sent message 0x30, which the chip model cannot answer")
     );
 }
 
@@ -185,8 +196,34 @@ fn reset_loops_fall_back_and_the_fallback_outlives_a_reset() {
         host.chip
             .fallback()
             .unwrap()
-            .contains("reset the chip 5 times")
+            .contains("reset the chip 4 times")
     );
+}
+
+/// Resets count until the interface has stayed up: a driver that comes up
+/// and resets the chip again soon after falls back, one whose interface
+/// stayed up starts the count over, however long macOS runs.
+#[test]
+fn resets_count_until_the_interface_stays_up() {
+    let mut host = started();
+    host.chip.up_seen = true;
+    host.chip.resets = MAX_RESETS;
+    let _ = host.serve(&view(0, &[], 0));
+    let _ = host.serve(&view(STEADY_MS - 1, &[], 0));
+    assert_eq!(host.chip.resets, MAX_RESETS);
+    let _ = host.serve(&view(STEADY_MS, &[], 0));
+    assert_eq!(host.chip.resets, 0);
+    host.chip.reset();
+    assert_eq!(host.chip.resets, 1);
+    assert!(host.chip.active(), "{:?}", host.chip.fallback());
+
+    let mut host = started();
+    host.chip.resets = MAX_RESETS;
+    let _ = host.serve(&view(0, &[], 0));
+    let _ = host.serve(&view(STEADY_MS - 1, &[], 0));
+    host.chip.reset();
+    let _ = host.serve(&view(STEADY_MS, &[], 0));
+    assert!(!host.chip.active());
 }
 
 /// Memory the model cannot reach through the DART is its own refusal: the

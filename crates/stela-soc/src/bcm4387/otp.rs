@@ -9,14 +9,22 @@
 //! parameter string, the board's carrying `M=` module, `V=` vendor and `m=`
 //! version (`brcmf_pcie_parse_otp_sys_vendor`).
 //!
-//! Garvit's Stambha macOS (26B123, `ls -R /usr/share/firmware/wifi`, 2026-12-04)
-//! has NVRAM files `P-miyake_M-WLMT_V-u__m-4.7.txt` (and the `-ID`, `-X0`,
-//! `-X2`, `-X3` antenna variants) for module WLMT, vendor u, version 4.7,
-//! which these name. [Inference: Apple's `parseOTP` reads the same tuple;
-//! the hardware boot's firmware request names confirm it.]
+//! Apple's driver reads the same tuple (`parseVersion1Tuple`, 26B123
+//! 0xfffffe0008f49758: two bytes, then up to four strings) and publishes
+//! every `key=value` pair in it with the chip number `C` and the
+//! DeviceTree's `module-instance` `P` (`publishHWIdentifiers`,
+//! 0x...8f4707c). Those name the firmware, `C-4387__s-C2/hokkaido.trx` and
+//! `P-hokkaido_M-TPHN_V-u__m-4.7.txt`; nothing but the OTP gives `s`. macOS
+//! 27.2 has BCM4387 firmware for module TPHN on the platforms hokkaido,
+//! madagascar, maldives, okinawa and snake alone (the system volume's
+//! file list, IPSW 26B131): the Mac mini M2's own miyake is a BCM4388
+//! module (WLMT, steppings B0 and C0), so `stela_loader::devices::
+//! admit_native_wifi` names hokkaido, the M2 MacBook Air's.
 
+/// The chip's stepping, as its firmware directory names revision 7.
+pub const STEPPING: &str = "C2";
 /// Module, vendor and version.
-pub const MODULE: (&str, &str, &str) = ("WLMT", "u", "4.7");
+pub const MODULE: (&str, &str, &str) = ("TPHN", "u", "4.7");
 /// The user region's backplane address and size.
 pub const BASE: u32 = 0x1801_113c;
 pub const BYTES: u32 = 0x2e0;
@@ -30,7 +38,9 @@ pub fn image() -> [u8; BYTES as usize] {
     let (module, vendor, version) = MODULE;
     let mut tuple = alloc::vec::Vec::new();
     tuple.extend_from_slice(&VENDOR_HEADER.to_le_bytes());
-    // Chip parameters: none.
+    for part in ["s=", STEPPING] {
+        tuple.extend_from_slice(part.as_bytes());
+    }
     tuple.push(0);
     for part in ["M=", module, " V=", vendor, " m=", version] {
         tuple.extend_from_slice(part.as_bytes());
@@ -78,8 +88,8 @@ mod tests {
             VENDOR_HEADER
         );
         let strings: alloc::vec::Vec<&[u8]> = tuple[4..].split(|&b| b == 0).collect();
-        assert_eq!(strings[0], b"");
-        assert_eq!(strings[1], b"M=WLMT V=u m=4.7");
+        assert_eq!(strings[0], b"s=C2");
+        assert_eq!(strings[1], b"M=TPHN V=u m=4.7");
         // Read back through the backplane words.
         let mut bytes = alloc::vec::Vec::new();
         for index in 0..BYTES / 4 + 1 {

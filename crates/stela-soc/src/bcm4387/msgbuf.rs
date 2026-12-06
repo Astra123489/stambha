@@ -42,6 +42,13 @@ pub const SHARED_BYTES: u32 = 0x2000;
 
 pub const SHARED_VERSION: u32 = 7;
 const SHARED_DMA_INDEX: u32 = 0x1_0000;
+/// Device wake in band, with no GPIO for it (DHD's
+/// `PCIE_SHARED_INBAND_DS` and `PCIE_SHARED_NO_OOB_DW`): without the first,
+/// `createFirmwarePCIeIPC` wants a `function-device_wake` on the root port
+/// (0xfffffe0008f521d4..0x...8f52208), which no M2 Mac has, and fails
+/// ("device wake GPIO not available, and inband device wake not supported
+/// by endpoint, bailing").
+const SHARED_INBAND_WAKE: u32 = 0x4000_0000 | 0x2000_0000;
 const MAX_FLOWRINGS: u16 = 40;
 /// Common submission rings: control and receive-buffer post.
 const H2D_COMMON: u16 = 2;
@@ -50,8 +57,12 @@ const H2D_COMMON: u16 = 2;
 const D2H_COMMON: u16 = 3;
 const D2H_EXTRA: u16 = 4;
 
-/// The common rings: (id, items, item bytes), version 7 sizes
-/// (`msgbuf.h`; v7 completions are 24 and 40 bytes).
+/// The common rings' (items, item bytes) as the firmware first has them,
+/// version 7 sizes (`msgbuf.h`; v7 completions are 24 and 40 bytes). The
+/// host's own replace them: Apple's writes each ring's items, item bytes
+/// and address into its `ring_mem` (`fillRingEndpointMemory`,
+/// 0xfffffe0008f5471c), 128 items for the control rings and 256 for the
+/// others by default (`createStaticRings`, 0x...8f53538).
 const CONTROL_SUBMIT: (u16, u16) = (64, 40);
 const RXPOST: (u16, u16) = (512, 32);
 const CONTROL_COMPLETE: (u16, u16) = (64, 24);
@@ -86,7 +97,33 @@ mod kind {
     pub const D2H_RING_CREATE: u8 = 0x1c;
     pub const H2D_RING_CREATE_CMPLT: u8 = 0x1d;
     pub const D2H_RING_CREATE_CMPLT: u8 = 0x1e;
+    /// Mailbox data as version 7 sends it, on the control rings
+    /// (`fillControlSubmitRing`, 0xfffffe0008f53e00, the data at 8;
+    /// `drainControlCompleteRing`, 0x...8f551ec, at 12).
+    pub const H2D_MAILBOX: u8 = 0x23;
+    pub const D2H_MAILBOX: u8 = 0x24;
+    /// The host's time synchronization: a buffer for the firmware's
+    /// timestamps, and a timestamp of its own (0x...8f541f0, 0x...8f53f14)
+    /// with its completion (0x...8f55968).
+    pub const TIMESTAMP_BUF_POST: u8 = 0x25;
+    pub const HOST_TIMESTAMP: u8 = 0x26;
+    pub const HOST_TIMESTAMP_CMPLT: u8 = 0x27;
+    /// The deletion of a dynamic ring (0x...8f5f364, 0x...8f5f9c4).
+    pub const H2D_RING_DELETE: u8 = 0x2b;
+    pub const D2H_RING_DELETE: u8 = 0x2c;
+    pub const H2D_RING_DELETE_CMPLT: u8 = 0x2d;
+    pub const D2H_RING_DELETE_CMPLT: u8 = 0x2e;
 }
+
+/// The phase bit of a completion's flags (byte 2): set on a ring's first
+/// lap and changed on each next one. Apple's host files a fault for a
+/// control completion whose phase is not its ring's
+/// (`drainControlCompleteRing`, 0xfffffe0008f54940) and drops a receive
+/// completion's packet (`rxCompRingDrain`, 0x...8f20be8); its rings start
+/// at 1 (0x...8f72564) and change on their wrap (0x...8f728ac).
+const PHASE: u8 = 0x80;
+/// The longest message the model reads fields of: a transmit post.
+const MESSAGE_BYTES: usize = 48;
 
 /// Completion rings, by D2H index.
 const D2H_CONTROL: usize = 0;
@@ -106,18 +143,35 @@ mod ioctl {
     pub const GET_SSID: u32 = 25;
     pub const SET_SSID: u32 = 26;
     pub const DISASSOC: u32 = 52;
+    pub const GET_COUNTRY: u32 = 83;
+    pub const SET_COUNTRY: u32 = 84;
     pub const GET_RSSI: u32 = 127;
     pub const SET_WSEC: u32 = 134;
     pub const GET_BSS_INFO: u32 = 136;
     pub const SET_WPA_AUTH: u32 = 165;
+    pub const GET_COUNTRY_LIST: u32 = 261;
     pub const GET_VAR: u32 = 262;
     pub const SET_VAR: u32 = 263;
     pub const SET_WSEC_PMK: u32 = 268;
     /// Setters that take their value and need no answer from the radio:
     /// infra, auth, key, PM, roam trigger, beacon period, band, scan
-    /// times.
-    pub const ACCEPTED: [u32; 10] = [20, 22, 45, 55, 76, 86, 142, 185, 187, 32];
+    /// times; and those Apple's driver adds (its `runIOCtlSet` calls):
+    /// channel, radio, regulatory, 108 and scan suppression. A refused
+    /// radio (38) ends its bring-up (`bringupBCM`, 0xfffffe000900fe80).
+    pub const ACCEPTED: [u32; 15] = [
+        20, 22, 45, 55, 76, 86, 142, 185, 187, 32, 30, 38, 47, 108, 116,
+    ];
 }
+
+/// The countries the firmware knows, which Apple's driver reads at its
+/// start (`populateCountryList`, 0xfffffe000901a2ec). The host's own radio
+/// follows its own rules, whichever macOS chooses.
+const COUNTRIES: &str = "AE AR AT AU BE BG BH BR CA CH CL CN CO CR CY CZ DE DK EC EE EG ES FI FR \
+                         GB GR HK HR HU ID IE IL IN IS IT JO JP KE KR KW LI LK LT LU LV MA MO MT \
+                         MX MY NG NL NO NP NZ OM PA PE PH PK PL PR PT QA RO RS RU SA SE SG SI SK \
+                         TH TR TW UA US UY VN XZ ZA";
+/// The country before the host sets one, as a module's NVRAM has it.
+const COUNTRY: [u8; 4] = *b"US\0\0";
 
 /// Events (`fweh.h` `BRCMF_E_*`).
 mod event {
@@ -157,6 +211,8 @@ struct Ring {
     /// completion ring.
     index: u16,
     active: bool,
+    /// A completion ring on an even lap: its items' phase bit is clear.
+    even_lap: bool,
     /// A ring of Apple's own (a debug submission ring) whose items the
     /// model takes and drops.
     sink: bool,
@@ -196,6 +252,7 @@ pub struct Dongle {
     credential: Option<Credential>,
     wsec: u32,
     wpa_auth: u32,
+    country: [u8; 4],
     ssid: Vec<u8>,
     bssid: [u8; 6],
     /// The BSS joined, as the host station's scan heard it.
@@ -262,6 +319,7 @@ impl Dongle {
             credential: None,
             wsec: 0,
             wpa_auth: 0,
+            country: COUNTRY,
             ssid: Vec::new(),
             bssid: [0; 6],
             joined_bss: None,
@@ -294,7 +352,11 @@ impl Dongle {
         self.base = base;
         let at = |offset: u32| base + offset;
         let mut shared = vec![0u8; 0x100];
-        put32(&mut shared, 0x00, SHARED_VERSION | SHARED_DMA_INDEX);
+        put32(
+            &mut shared,
+            0x00,
+            SHARED_VERSION | SHARED_DMA_INDEX | SHARED_INBAND_WAKE,
+        );
         put32(&mut shared, 0x14, at(CONSOLE));
         // `max_host_rxbufs` and `dma_rxoffset`.
         put16(&mut shared, 0x22, RXPOST.0);
@@ -435,9 +497,17 @@ impl Dongle {
         }
     }
 
-    /// A common ring's host address from its `ring_mem` (offset 8).
-    fn ring_base(&mut self, ram: &RamView<'_>, common: usize) -> u64 {
-        ram.read64(self.base + RING_MEM + common as u32 * 16 + 8)
+    /// A common ring as the host set it up in its `ring_mem`: items at 4,
+    /// item bytes at 6, the host address at 8. One with no items or no item
+    /// bytes is not set up, as one with no address.
+    fn common_ring(&self, ram: &RamView<'_>, common: usize, ring: &mut Ring) {
+        let at = self.base + RING_MEM + common as u32 * 16;
+        let size = ram.read32(at + 4);
+        (ring.items, ring.item_bytes) = (size as u16, (size >> 16) as u16);
+        ring.base = match ring.items == 0 || ring.item_bytes == 0 {
+            true => 0,
+            false => ram.read64(at + 8),
+        };
     }
 
     fn drain(
@@ -448,7 +518,7 @@ impl Dongle {
     ) -> Result<(), Refusal> {
         let mut ring = self.h2d[&id];
         if id < H2D_COMMON {
-            ring.base = self.ring_base(ram, usize::from(id));
+            self.common_ring(ram, usize::from(id), &mut ring);
         }
         if !ring.active || ring.base == 0 {
             return Ok(());
@@ -463,12 +533,15 @@ impl Dongle {
                 items = ring.items
             ));
         }
-        let mut item = vec![0u8; usize::from(ring.item_bytes)];
+        // Room for every field the model reads, however short the host's
+        // items are.
+        let bytes = usize::from(ring.item_bytes);
+        let mut item = vec![0u8; bytes.max(MESSAGE_BYTES)];
         let mut taken = 0;
         while ring.index != write && taken < ring.items {
             host.read(
                 ring.base + u64::from(ring.index) * u64::from(ring.item_bytes),
-                &mut item,
+                &mut item[..bytes],
             )?;
             ring.index = (ring.index + 1) % ring.items;
             taken += 1;
@@ -531,9 +604,8 @@ impl Dongle {
                         base: get64(item, 32),
                         items: get16(item, 28),
                         item_bytes: get16(item, 30),
-                        index: 0,
                         active: true,
-                        sink: false,
+                        ..Ring::default()
                     },
                 );
                 self.log.push(format!(
@@ -591,9 +663,9 @@ impl Dongle {
                                 base: get64(item, 16),
                                 items,
                                 item_bytes: bytes,
-                                index: 0,
                                 active: true,
                                 sink: true,
+                                ..Ring::default()
                             },
                         );
                     }
@@ -613,6 +685,36 @@ impl Dongle {
                 put16(&mut done, 10, id);
                 self.outbox.push_back((D2H_CONTROL, done));
             }
+            kind::H2D_RING_DELETE | kind::D2H_RING_DELETE => {
+                let id = get16(item, 8);
+                let reply = if item[0] == kind::H2D_RING_DELETE {
+                    if id >= H2D_COMMON {
+                        self.h2d.remove(&id);
+                    }
+                    kind::H2D_RING_DELETE_CMPLT
+                } else {
+                    kind::D2H_RING_DELETE_CMPLT
+                };
+                let mut done = header(reply, request);
+                put16(&mut done, 10, id);
+                self.outbox.push_back((D2H_CONTROL, done));
+            }
+            kind::H2D_MAILBOX => {
+                let data = get32(item, 8);
+                self.log.push(format!("WLAN host mailbox data {data:#x}\n"));
+                // D3 inform wants its acknowledgement; the chip never
+                // sleeps, so the rest asks nothing of it.
+                if data & 1 != 0 {
+                    let mut ack = header(kind::D2H_MAILBOX, 0);
+                    put32(&mut ack, 12, 1);
+                    self.outbox.push_back((D2H_CONTROL, ack));
+                }
+            }
+            // The firmware's own timestamps are never sent.
+            kind::TIMESTAMP_BUF_POST => {}
+            kind::HOST_TIMESTAMP => self
+                .outbox
+                .push_back((D2H_CONTROL, header(kind::HOST_TIMESTAMP_CMPLT, request))),
             other => {
                 let name = format!("message {other:#04x}");
                 if !self.unknown.contains(&name) {
@@ -682,6 +784,26 @@ impl Dongle {
                 self.wpa_auth = get32(input, 0);
                 (0, Vec::new())
             }
+            ioctl::GET_COUNTRY => (0, self.country.to_vec()),
+            ioctl::SET_COUNTRY => {
+                self.set_country(input);
+                (0, Vec::new())
+            }
+            ioctl::GET_COUNTRY_LIST => {
+                // `wl_country_list_t`: the buffer's length, band set and
+                // band as the host gave them, the count, then four bytes a
+                // country.
+                let mut answer = vec![0u8; 16];
+                let given = input.len().min(12);
+                answer[..given].copy_from_slice(&input[..given]);
+                for country in COUNTRIES.split_whitespace() {
+                    answer.extend_from_slice(country.as_bytes());
+                    answer.extend_from_slice(&[0; 2]);
+                }
+                let count = answer.len() as u32 / 4 - 4;
+                put32(&mut answer, 12, count);
+                (0, answer)
+            }
             ioctl::GET_RSSI if self.linked => {
                 // `scb_val_t`: the value, then the address.
                 let rssi = self.joined_bss.as_ref().map_or(-50, |bss| bss.rssi);
@@ -728,6 +850,13 @@ impl Dongle {
         }
     }
 
+    /// The country the host set: two letters, then zeros.
+    fn set_country(&mut self, value: &[u8]) {
+        if let Some(&[first, second, ..]) = value.get(..4) {
+            self.country = [first, second, 0, 0];
+        }
+    }
+
     fn unsupported(&mut self, what: String) {
         if !self.unknown.contains(&what) {
             self.log.push(format!("WLAN unsupported {what}\n"));
@@ -754,6 +883,15 @@ impl Dongle {
                 "sta wme 802.11d 802.11h dualband ampdu ampdu_tx ampdu_rx amsdurx mfp sae sae_h2e",
             ),
             "cur_etheraddr" => self.mac.to_vec(),
+            // Minimum power consumption is on until the host sets it;
+            // Apple's driver reads it first, and an error ends its setup
+            // (`set_mpc_state`, 0xfffffe0009018a94).
+            "mpc" => self
+                .vars
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| 1u32.to_le_bytes().to_vec()),
+            "chanspecs" => chanspecs(),
             "clmver" => text("API: 20.0 Data: Stambha.Model Compiler: 1.0 ClmImport: 1.0"),
             "txcapver" => text("Stambha model"),
             "clmload_status" | "txcapload_status" | "calload_status" => vec![0; 4],
@@ -788,6 +926,7 @@ impl Dongle {
             // `brcmf_ext_join_params_le`: the SSID, 20 bytes of scan
             // parameters, then the association parameters' BSSID.
             "join" => self.join(value, 56),
+            "country" => self.set_country(value),
             "wsec" => self.wsec = get32(value, 0),
             "wpa_auth" => self.wpa_auth = get32(value, 0),
             // `brcmf_wsec_sae_pwd_le`: the SAE password's length and bytes.
@@ -1071,21 +1210,31 @@ impl Dongle {
             }
             let mut ring = self.d2h[index];
             if index < usize::from(D2H_COMMON) {
-                ring.base = self.ring_base(ram, usize::from(H2D_COMMON) + index);
+                self.common_ring(ram, usize::from(H2D_COMMON) + index, &mut ring);
+            }
+            if ring.base == 0 {
+                blocked[index] = true;
+                kept.push_back((index, message));
+                continue;
             }
             let read_at = self.index_address(ram, 0x2c, D2H_R, index);
             let read = self.read_index(ram, read_at, host)?;
             let next = (ring.index + 1) % ring.items;
-            if ring.base == 0 || next == read {
+            if next == read {
                 blocked[index] = true;
                 kept.push_back((index, message));
                 continue;
+            }
+            match ring.even_lap {
+                true => message[2] &= !PHASE,
+                false => message[2] |= PHASE,
             }
             message.resize(usize::from(ring.item_bytes), 0);
             host.write(
                 ring.base + u64::from(ring.index) * u64::from(ring.item_bytes),
                 &message,
             )?;
+            ring.even_lap ^= next == 0;
             ring.index = next;
             self.d2h[index] = ring;
             written[index] = true;
@@ -1145,8 +1294,8 @@ pub fn trim_ies(ies: &[u8], max: usize) -> &[u8] {
 pub fn bss_info(bss: &Bss) -> Vec<u8> {
     let ies = trim_ies(&bss.ies, SCAN_IES_MAX);
     let mut info = vec![0u8; BSS_INFO_BYTES];
-    put32(&mut info, 0, (BSS_INFO_BYTES + ies.len()) as u32);
-    put32(&mut info, 4, BSS_INFO_VERSION);
+    put32(&mut info, 0, BSS_INFO_VERSION);
+    put32(&mut info, 4, (BSS_INFO_BYTES + ies.len()) as u32);
     info[8..14].copy_from_slice(&bss.bssid);
     put16(&mut info, 14, bss.beacon_period);
     put16(&mut info, 16, bss.capability);
@@ -1161,6 +1310,25 @@ pub fn bss_info(bss: &Bss) -> Vec<u8> {
     put16(&mut info, 124, (bss.rssi + 95).max(0) as u16);
     info.extend_from_slice(ies);
     info
+}
+
+/// The `chanspecs` iovar's list (a count, then a chanspec in each 32-bit
+/// word), from which macOS learns the channels it may scan and join on
+/// (`getSupportedChannelsMatching`, 0xfffffe0009070768): every 20 MHz
+/// channel of the 2.4 and 5 GHz bands.
+fn chanspecs() -> Vec<u8> {
+    let low = (1..=13).map(|channel| chanspec(Band::Ghz2, channel));
+    let high = (36..=64)
+        .step_by(4)
+        .chain((100..=144).step_by(4))
+        .chain((149..=165).step_by(4))
+        .map(|channel| chanspec(Band::Ghz5, channel));
+    let list: Vec<u32> = low.chain(high).map(u32::from).collect();
+    let mut answer = (list.len() as u32).to_le_bytes().to_vec();
+    for spec in list {
+        answer.extend_from_slice(&spec.to_le_bytes());
+    }
+    answer
 }
 
 /// A 20 MHz chanspec in the 802.11ac encoding (brcmu `d11ac` chanspecs,

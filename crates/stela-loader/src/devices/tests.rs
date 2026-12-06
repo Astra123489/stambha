@@ -1606,10 +1606,11 @@ fn original_mac_mini_m2_admission_is_unchanged_by_the_t602x_rows() {
 }
 
 /// The Mac mini M2's tree with macOS's own Wi-Fi chip presented leaves port
-/// 0 to the clients that enable it on a Mac: it keeps `manual-enable` and
-/// `manual-enable-s2r`, `/arm-io/wlan` (which `AppleOLYHAL` binds) keeps
-/// `amfm-managed-port-control`, and `/amfm` is presented with its
-/// `function-pcie_port_control` naming the presented root complex. Test 6
+/// 0 to `AppleOLYHAL`: it keeps `manual-enable` and `manual-enable-s2r`,
+/// and `/arm-io/wlan` (which `AppleOLYHAL` binds) has `/amfm`'s
+/// `function-pcie_port_control`, naming the presented root complex, and
+/// `function-reg_on`, the SMC's Wi-Fi power, in place of
+/// `amfm-managed-port-control`, which no node above it has. Test 6
 /// stripped both properties: the controller trained the port at boot,
 /// `AppleMultiFunctionManager`'s every `PrtC` enable was refused as
 /// already enabled, `AppleOLYHAL::start` failed, and its second start,
@@ -1644,15 +1645,23 @@ fn original_mac_mini_m2_leaves_the_wifi_port_to_its_clients() {
     let mut tree = DeviceTree::parse(&input).unwrap();
     let mut hidden = admitted(&mut tree, 0x8112, 0x24, 0x8_0000_0000);
     admit_native_wifi_checked(&mut tree, NativeWifi::Chip, &mut hidden, board_accepts).unwrap();
-    assert!(tree.property("/amfm", IGNORE).is_none());
+    assert!(tree.property("/amfm", IGNORE).is_some());
     assert!(tree.property("/arm-io/wlan", IGNORE).is_none());
-    assert!(
-        tree.property("/arm-io/wlan", "amfm-managed-port-control")
-            .is_some()
-    );
+    for path in ["/arm-io/wlan", "/arm-io", "/"] {
+        assert!(
+            tree.property(path, "amfm-managed-port-control").is_none(),
+            "{path}"
+        );
+    }
+    let power = tree
+        .property("/arm-io/wlan", "function-reg_on")
+        .expect("the chip's power")
+        .value
+        .clone();
+    assert_eq!(&power[4..12], b"4WKpd0Pg", "pKW4 gP0d");
     let control = tree
-        .property("/amfm", "function-pcie_port_control")
-        .expect("AMFM's port control")
+        .property("/arm-io/wlan", "function-pcie_port_control")
+        .expect("the port control")
         .value
         .clone();
     assert_eq!(&control[4..8], b"CtrP", "the PrtC function");
