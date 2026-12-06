@@ -19,7 +19,7 @@ use crate::{
     bus::dma::{mapping::DmaDomain, memory::PageSource},
     firmware::{ErrorKind, Provider},
 };
-use alloc::{format, string::String, sync::Arc};
+use alloc::{boxed::Box, format, string::String, sync::Arc};
 use core::fmt;
 
 /// CSR_HW_REV.
@@ -68,6 +68,28 @@ pub enum AttachError {
     },
     Step(String),
     Boot(boot::Error),
+    /// A CNVi function's first start failed at `stage`, with `registers`
+    /// (`power::snapshot`) read right after.
+    First {
+        stage: &'static str,
+        registers: String,
+        error: Box<AttachError>,
+    },
+}
+
+impl AttachError {
+    /// This failure of a first start, with what the function's registers
+    /// hold; one that never reached the function's power-up stays as it is.
+    fn first<Q: BootIo>(self, stage: &'static str, io: &mut Q) -> Self {
+        if !matches!(self, Self::Power(_) | Self::Boot(_)) {
+            return self;
+        }
+        Self::First {
+            stage,
+            registers: power::snapshot(io),
+            error: Box::new(self),
+        }
+    }
 }
 
 impl fmt::Display for AttachError {
@@ -76,6 +98,11 @@ impl fmt::Display for AttachError {
             Self::NoPinnedFirmware { family, name } => {
                 write!(f, "no pinned firmware for {family:?} ({name})")
             }
+            Self::First {
+                stage,
+                registers,
+                error,
+            } => write!(f, "{error} (first start, stage={stage} {registers})"),
             error => write!(f, "{error:?}"),
         }
     }
@@ -108,14 +135,22 @@ pub unsafe fn attach<Q: BootIo, B: BiosIo>(
     let radio_id = io.read32(HW_RF_ID).map_err(AttachError::Register)?;
     let (family, _) =
         identity::device(pci.device).ok_or(AttachError::Identity(IdentityError::UnsupportedPci))?;
+    let cnvi = identity::bring_up(pci.device, identity::wide());
     let silicon = power::read_silicon(
         &mut io,
         family,
         identity::bisr_workaround(pci.device),
-        identity::bring_up(pci.device, identity::wide()),
+        cnvi,
         ManagementSession::NotConnected,
     )
-    .map_err(AttachError::Power)?;
+    .map_err(|error| {
+        let error = AttachError::Power(error);
+        if cnvi {
+            error.first("identify", &mut io)
+        } else {
+            error
+        }
+    })?;
     let mut profile = Profile::select(Observed {
         vendor: pci.vendor,
         device: pci.device,
@@ -137,6 +172,8 @@ pub unsafe fn attach<Q: BootIo, B: BiosIo>(
     {
         profile = profile.with_system_vendor(&vendor);
     }
+    // The same function, for the registers of a failed start.
+    let mut failed = cnvi.then(|| io.clone());
     // SAFETY: the caller's contract is RomBoot's.
     let boot = unsafe {
         start(
@@ -149,7 +186,18 @@ pub unsafe fn attach<Q: BootIo, B: BiosIo>(
             inputs.observations,
             inputs.pages,
         )
-    }?;
+    }
+    .map_err(|error| {
+        let stage = if matches!(error, AttachError::Power(_)) {
+            "wake"
+        } else {
+            "rom"
+        };
+        match &mut failed {
+            Some(io) => error.first(stage, io),
+            None => error,
+        }
+    })?;
     // SAFETY: forwarded from the caller.
     Ok(unsafe { Wifi::new(boot, inputs) })
 }

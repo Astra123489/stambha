@@ -2328,6 +2328,20 @@ fn status_notes_a_stale_chosen_disk_without_a_problem() {
     let status = rerun(&f, |c| c.action = Action::Status).unwrap();
     assert!(status.contains("that disk is in this computer"), "{status}");
     assert!(!status.contains("will ask for a disk again"), "{status}");
+    // A disk the PC's firmware reported no serial for, named by its GPT's
+    // disk GUID, which the host does not list: the disk holding the
+    // partition is it, and one holding none is not here.
+    const DISK_GUID: &str = "GPT-0EA945E5-819A-47F5-8737-C44453170588";
+    fs::write(&disk_cfg, format!("{DISK_GUID}:{GUID}\n")).unwrap();
+    let status = rerun(&f, |c| c.action = Action::Status).unwrap();
+    assert!(status.contains("that disk is in this computer"), "{status}");
+    fs::write(
+        &disk_cfg,
+        format!("{DISK_GUID}:5E1A0000-0000-4000-8000-0000000000c2\n"),
+    )
+    .unwrap();
+    let status = rerun(&f, |c| c.action = Action::Status).unwrap();
+    assert!(status.contains("will ask for a disk again"), "{status}");
 }
 
 #[test]

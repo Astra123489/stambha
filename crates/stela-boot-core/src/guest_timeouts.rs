@@ -82,10 +82,13 @@ pub const MAX_PROFILED_LOCK_SCALE: u64 = MAX_LOCK_SCALE * 2;
 
 /// The least scale any boot's lock timeouts get: a host as fast as the
 /// modeled chip still stalls a PE for host work, a cold block's compile or
-/// a translation read, and a warm boot stalled every PE for 104-162 ms,
-/// past `ticket-lock`'s 125 ms. Twice gives 250 ms; a real deadlock still
-/// panics within a second (`lock-panic`'s 0.5 s becomes 1 s).
-pub const LOCK_SCALE_FLOOR: u64 = 2;
+/// a translation read. Warm boots stalled every PE for 104-162 ms, past
+/// `ticket-lock`'s 125 ms, and twice that was not enough either: on a
+/// Ryzen AI 7 350 (Framework 13) whose translation store is read from a
+/// slow stick, macOS panicked "Ticket spinlock ... timeout" twice at
+/// 250 ms. Eight times gives 1 s; a real deadlock still panics
+/// (`lock-panic`'s 0.5 s becomes 4 s).
+pub const LOCK_SCALE_FLOOR: u64 = 8;
 
 /// The scale this boot's lock timeouts get: the host's ([`lock_scale`]),
 /// at least [`LOCK_SCALE_FLOOR`], times [`PROFILE_LOCK_FACTOR`] under
@@ -254,7 +257,10 @@ mod tests {
         assert_eq!(lock_scale(5_040_280_837), 1);
         assert!(boot_lock_scale(5_040_280_837, true) >= 4);
         // A slower host's own scale is multiplied too, up to the bound.
-        assert_eq!(boot_lock_scale(3_000_000_000, true), 8);
+        assert_eq!(
+            boot_lock_scale(3_000_000_000, true),
+            MAX_PROFILED_LOCK_SCALE
+        );
         assert_eq!(boot_lock_scale(100_000_000, true), MAX_PROFILED_LOCK_SCALE);
         assert!(boot_lock_scale(0, true) >= PROFILE_LOCK_FACTOR);
     }
@@ -265,12 +271,12 @@ mod tests {
         // stalls of a warm boot: 250 ms.
         assert_eq!(boot_lock_scale(5_040_280_837, false), LOCK_SCALE_FLOOR);
         assert_eq!(boot_lock_scale(0, false), LOCK_SCALE_FLOOR);
-        assert_eq!(boot_lock_scale(1_100_000_000, false), 4);
+        assert_eq!(boot_lock_scale(1_100_000_000, false), LOCK_SCALE_FLOOR);
         assert_eq!(boot_lock_scale(100_000_000, false), MAX_LOCK_SCALE);
         assert_eq!(
             lock_scale_arguments(boot_lock_scale(5_040_280_837, false)),
-            " ml-timeout-ticket-lock-scale=2 ml-timeout-lock-scale=2 \
-             ml-timeout-lock-panic-scale=2"
+            " ml-timeout-ticket-lock-scale=8 ml-timeout-lock-scale=8 \
+             ml-timeout-lock-panic-scale=8"
         );
     }
 

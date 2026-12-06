@@ -21,6 +21,9 @@ struct Model {
     clock_reads: usize,
     mask_rejected: bool,
     write_ignored_masks: BTreeMap<u32, u32>,
+    /// Peripheral registers read as a hardware error value while the MAC
+    /// clock is off.
+    clocked_peripheral: bool,
 }
 impl Model {
     fn new(family: Family) -> Self {
@@ -51,6 +54,7 @@ impl Model {
             clock_reads: 0,
             mask_rejected: false,
             write_ignored_masks: BTreeMap::new(),
+            clocked_peripheral: false,
         }
     }
     fn op(&mut self, op: Op) -> Result<(), AccessError> {
@@ -69,6 +73,9 @@ impl Csr for Model {
             return Ok(self.sentinel_value);
         }
         if register == PRPH_RDATA {
+            if self.clocked_peripheral && self.registers[&GP] & MAC_CLOCK == 0 {
+                return Ok(0xa5a5_a5a0);
+            }
             let address = self.registers[&PRPH_RADDR] & 0x00ffffff;
             return Ok(*self.peripheral.get(&address).unwrap_or(&0));
         }
@@ -327,6 +334,14 @@ fn every_source_operation_failure_and_failed_word_poison_the_epoch() {
     for family in [Family::Ax200, Family::Ax210] {
         let mut baseline = Power::new(Model::new(family), profile(family));
         baseline.wake(ManagementSession::Unknown).unwrap();
+        // HPM_DEBUG alone may read as a hardware error value, as in Linux.
+        let persistence = baseline
+            .nic
+            .io
+            .ops
+            .iter()
+            .position(|op| *op == Op::Read(PRPH_RDATA));
+        assert_eq!(persistence.is_some(), family == Family::Ax200);
         for (index, op) in baseline.nic.io.ops.iter().enumerate() {
             let mut model = Model::new(family);
             model.fail = Some(index);
@@ -348,11 +363,13 @@ fn every_source_operation_failure_and_failed_word_poison_the_epoch() {
                     model.sentinel = Some(index);
                     model.sentinel_value = sentinel_value;
                     let mut power = Power::new(model, profile(family));
+                    let woken = power.wake(ManagementSession::Unknown);
+                    if persistence == Some(index) && is_hardware_error(sentinel_value) {
+                        assert!(woken.is_ok(), "{sentinel_value:x} {woken:?}");
+                        continue;
+                    }
                     assert!(
-                        matches!(
-                            power.wake(ManagementSession::Unknown),
-                            Err(Error::FailedRead { .. })
-                        ),
+                        matches!(woken, Err(Error::FailedRead { .. })),
                         "sentinel {family:?} {index} {op:?} {sentinel_value:x}"
                     );
                 }
@@ -682,4 +699,46 @@ fn intel_wifi_wide_sets_a_cnvis_apm_bits_unread() {
             })
         );
     }
+}
+
+/// lecionder's AX201 (8086:43f0) after its first boot was stopped:
+/// `Power(FailedRead { register: 1104, value: 2779096480 })`, HPM_DEBUG read
+/// with the MAC clock off. Linux leaves the persistence bit alone there and
+/// goes on to the reset and the power gating, on the discrete AX200 too.
+#[test]
+fn a_stopped_22000_function_wakes_again_past_an_unreadable_persistence_bit() {
+    for (device, revision, gates) in [(0x43f0, 0x332, true), (0x2723, 0x340, false)] {
+        let mut model = Model::new(Family::Ax200);
+        model.registers.insert(HW_REV, revision);
+        model.clocked_peripheral = true;
+        let profile = Profile::select(Observed {
+            device,
+            hardware_revision: revision,
+            subsystem_device: 0x74,
+            ..profile(Family::Ax200).observed()
+        })
+        .unwrap()
+        .with_wide_bring_up(true);
+        let mut power = Power::new(model, profile);
+        assert_eq!(
+            power.wake(ManagementSession::NotConnected),
+            Ok(Awake {
+                family: Family::Ax200,
+                rf_killed: false
+            }),
+            "{device:#x}"
+        );
+        let io = &power.nic.io;
+        assert_eq!(io.peripheral[&0x3440], 0x0123_1000, "the bit was left");
+        assert_eq!(io.peripheral.contains_key(&0x3458), gates);
+    }
+}
+
+#[test]
+fn a_snapshot_names_the_clock_and_identity_registers() {
+    let mut model = Model::new(Family::Ax200);
+    assert_eq!(
+        snapshot(&mut model),
+        "gp_cntrl=0x08000000 hw_rev=0x00000340 rf_id=0x0010a000"
+    );
 }
