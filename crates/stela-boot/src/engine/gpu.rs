@@ -1037,8 +1037,8 @@ struct Host {
     image: Arc<kernel_work::ReadOnlyImage>,
     random: RefCell<Seeded>,
     environment: Cell<*const Environment>,
-    /// The memory BARs Stela claimed and the graphics stolen memory the
-    /// firmware reserved for a claimed GPU: all the device memory Linux may
+    /// The memory BARs Stela claimed and the graphics memory the firmware
+    /// reserved for a claimed GPU: all the device memory Linux may
     /// map. A GPU claimed after a failed start adds its own ([`start_more`]).
     bars: RefCell<Vec<Range<u64>>>,
     /// Device mappings' sizes in pages, by address.
@@ -1289,13 +1289,10 @@ impl Platform for Host {
     }
 
     fn map_device(&self, physical: u64, size: usize, write_combining: bool) -> Option<*mut c_void> {
-        let end = physical.checked_add(size as u64)?;
-        if !self
-            .bars
-            .borrow()
-            .iter()
-            .any(|bar| bar.start <= physical && end <= bar.end)
-        {
+        let admitted =
+            stela_boot_core::device_memory::admit(&self.bars.borrow(), physical, size as u64);
+        if let Err(refusal) = admitted {
+            self.report(format_args!("{refusal}"));
             return None;
         }
         let pages = size / PAGE as usize;
@@ -1304,7 +1301,14 @@ impl Platform for Host {
         } else {
             Cache::Uncached
         };
-        let address = self.map(pages, |page| physical + page * PAGE, cache)?;
+        let Some(address) = self.map(pages, |page| physical + page * PAGE, cache) else {
+            self.report(format_args!(
+                "ioremap of {physical:#x}..{:#x} refused: no room in Linux's mapping window or \
+                 its page tables",
+                physical + size as u64
+            ));
+            return None;
+        };
         self.devices.borrow_mut().insert(address as u64, pages);
         Some(address)
     }
@@ -2091,6 +2095,8 @@ fn claim(
         bars.push(region.start..region.start + region.size.max(PAGE));
         resources.push(resource);
     }
+    // No BAR, but device memory Linux may map all the same.
+    bars.extend(identified.direct.iter().cloned());
     let mut views = ManuallyDrop::new(views);
     views
         .check(&mut function)

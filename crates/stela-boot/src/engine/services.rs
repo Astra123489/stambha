@@ -450,6 +450,12 @@ unsafe impl NativeServices for Services<'_> {
         self.acpi.map(HostAcpi::session)
     }
 
+    fn firmware_reserved(&self, physical: u64, bytes: u64) -> bool {
+        physical
+            .checked_add(bytes)
+            .is_some_and(|end| bytes != 0 && self.mmio.firmware_owned(physical, end))
+    }
+
     fn firmware_memory(
         &self,
         physical: u64,
