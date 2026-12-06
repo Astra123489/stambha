@@ -7,8 +7,37 @@ use crate::Result;
 use crate::apcie::Apcie;
 use crate::apcie::function::{Function, Placeholder};
 use crate::bcm4387::Bcm4387;
+use stela_contracts::dma::{DmaError, Iommu};
 use stela_contracts::refuse;
 use stela_soc_data::board::{EndpointKind, PcieController};
+
+/// A modeled function's view of its DART stream: a page the stream does not
+/// map fails the transfer, which ends the function's work with a refusal
+/// (the BCM4387 falls back to the USB Ethernet bridge, `Bcm4387::service`),
+/// and the DART neither records nor signals a fault. macOS's
+/// `AppleT8110DART` panics on a translation fault no client handles
+/// (`_fatalException`, 26B123 0xfffffe0009f37374), so a ring the modeled
+/// firmware misread, or one a restarted driver unmapped, would otherwise
+/// stop macOS rather than its native Wi-Fi.
+struct Unfaulting<'a>(&'a mut Dart);
+
+impl Iommu for Unfaulting<'_> {
+    fn page(&self) -> u64 {
+        self.0.page()
+    }
+
+    fn translate(
+        &mut self,
+        memory: &mut dyn Memory,
+        stream: usize,
+        iova: u64,
+        last: u64,
+        write: bool,
+        _: &mut Access<'_>,
+    ) -> core::result::Result<u64, DmaError> {
+        self.0.resolve(memory, stream, iova, last, write)
+    }
+}
 
 /// The MAC the BCM4387 reports until macOS sets its own (`cur_etheraddr`):
 /// locally administered, so it never claims a vendor's address.
@@ -91,8 +120,9 @@ impl AppleDevices {
             }
             let mut access = Access::new(cpu, now, &mut self.latch);
             let result = {
+                let mut stream_view = Unfaulting(dart);
                 let mut dma = stela_contracts::dma::Port {
-                    iommu: dart,
+                    iommu: &mut stream_view,
                     stream: stream as usize,
                     memory,
                     access: &mut access,
