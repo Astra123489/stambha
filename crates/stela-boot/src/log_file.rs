@@ -126,6 +126,22 @@ pub fn earlier_guc() -> Option<stela_boot_core::intel_guc::Record> {
     EARLIER_GUC.0.try_borrow().ok().and_then(|record| *record)
 }
 
+/// The earlier boots' native Wi-Fi panic record
+/// (`wifi_native::panic_record::earlier`), as [`open`] read it: none when
+/// they leave none or the log was not read.
+static EARLIER_WIFI_NATIVE: output::Global<Option<stela_boot_core::wifi_native::Record>> =
+    output::Global(core::cell::RefCell::new(None));
+
+/// The earlier boots' native Wi-Fi panic record [`open`] read, which the
+/// engine takes from the handoff (`Handoff::wifi_native_earlier`).
+pub fn earlier_wifi_native() -> Option<stela_boot_core::wifi_native::Record> {
+    EARLIER_WIFI_NATIVE
+        .0
+        .try_borrow()
+        .ok()
+        .and_then(|record| *record)
+}
+
 /// The earlier boot [`open`] read, for the startup menu's Wi-Fi page.
 pub fn earlier() -> Option<stela_boot_core::wifi_prompt::Earlier> {
     EARLIER.0.try_borrow().ok().and_then(|earlier| *earlier)
@@ -168,6 +184,22 @@ fn read_device_skips(device: &mut dyn BlockDevice) {
             "INTEL GUC EARLIER boot of this build left: {}",
             line.strip_prefix(stela_boot_core::intel_guc::RECORD)
                 .unwrap_or(&line)
+        ));
+    }
+    let wifi_native = stela_boot_core::wifi_native::panic_record::earlier(&newest);
+    if let Ok(mut record) = EARLIER_WIFI_NATIVE.0.try_borrow_mut() {
+        *record = wifi_native;
+    }
+    // In words that are no record themselves, as the GuC's line above.
+    if let Some(record) = wifi_native {
+        output::arguments(format_args!(
+            "WIFI NATIVE EARLIER boot of this build left: {}{}\n",
+            record.told(),
+            if record.kept {
+                ", and a boot since kept native Wi-Fi off"
+            } else {
+                ""
+            }
         ));
     }
     let skips = device_starts::read(&newest);

@@ -1136,18 +1136,19 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
     }
     // macOS's own Wi-Fi hardware: on by default where the guest network's
     // host adapter is a Wi-Fi chip, off elsewhere, as the options say
-    // (`stela_boot_core::wifi_native`). The board below then places the
-    // root complex (`stela_soc::apcie`). Set in the boot's own tree like
-    // the sleep refusal below.
+    // (`stela_boot_core::wifi_native`), and off by default after an earlier
+    // boot's macOS panicked in its drivers (`wifi_native::panic_record`).
+    // The board below then places the root complex (`stela_soc::apcie`).
+    // Set in the boot's own tree like the sleep refusal below.
     let wifi_native = stela_boot_core::wifi_native::choose(
-        stela_boot_core::wifi_native::Asked {
-            chip: options.wifi_native,
-            port: options.wifi_native_port,
-            off: options.no_wifi_native,
-        },
+        wifi_native_asked(options),
         guest_network.as_ref().map(network::GuestNetwork::wireless),
+        handoff.wifi_native_earlier,
     );
     if let Some(line) = wifi_native.line() {
+        output::arguments(format_args!("{line}"));
+    }
+    if let Some(line) = wifi_native.record_line() {
         output::arguments(format_args!("{line}"));
     }
     if let Some(assigned) = &mut assigned
@@ -1167,6 +1168,7 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
             },
         ) {
             Ok(notes) => {
+                super::native_wifi_presented();
                 output::arguments(format_args!(
                     "WIFI NATIVE {stage:?}: Apple's PCIe root complex and its port 0 are \
                      presented ({} DeviceTree changes)\n",
@@ -3638,8 +3640,8 @@ fn start_devices(
             let owned_targets: Vec<_> = targets.iter().map(|target| (**target).clone()).collect();
             let owned_preboot = options.preboot.clone();
             let owned_usb = options.usb_storage.clone();
-            let owned_wifi =
-                wifi_network(handoff, options).or_else(|| scan_only_wifi(options, wants_network));
+            let owned_wifi = wifi_network(handoff, options)
+                .or_else(|| scan_only_wifi(handoff, options, wants_network));
             // A scan-only Wi-Fi chip is the guest's adapter only when no
             // other adapter is (`GuestNetwork::open`).
             let wifi_scan_only = owned_wifi
@@ -3997,6 +3999,15 @@ fn start_devices(
     }
 }
 
+/// What the boot's options ask of macOS's own Wi-Fi hardware.
+fn wifi_native_asked(options: &Options) -> stela_boot_core::wifi_native::Asked {
+    stela_boot_core::wifi_native::Asked {
+        chip: options.wifi_native,
+        port: options.wifi_native_port,
+        off: options.no_wifi_native,
+    }
+}
+
 /// The PCIe Wi-Fi stage of `choice`: the BCM4387 function, the neutral
 /// one, or none.
 fn native_wifi_stage(
@@ -4015,11 +4026,15 @@ fn native_wifi_stage(
 /// (`stela_boot_core::wifi_native::scan_only`): none to join, scans only.
 /// None where the chips stay untouched as before.
 fn scan_only_wifi(
+    handoff: &Handoff,
     options: &Options,
     host_client: bool,
 ) -> Option<stela_drivers::net::wifi::network::Network> {
     if !stela_boot_core::wifi_native::scan_only(
-        options.no_wifi_native,
+        stela_boot_core::wifi_native::turned_off(
+            wifi_native_asked(options),
+            handoff.wifi_native_earlier,
+        ),
         options.guest_network,
         host_client,
         false,
