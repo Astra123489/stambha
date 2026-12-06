@@ -669,12 +669,23 @@ impl Function for Bcm4387 {
     fn bar_read(&mut self, bar: usize, offset: u64, width: Width) -> Result<u64, Refusal> {
         match bar {
             0 => {
-                if width != Width::Word {
+                if width == Width::Double {
                     return Err(refuse!(
                         "BCM4387 BAR0 {width} read at {offset:#x}",
                         ?width,
                         offset
                     ));
+                }
+                // `readOTP` copies the OTP 16 bits at a time
+                // (`AppleBCMWLANChipBackplane::copyRegisters16`,
+                // 0xfffffe0008f32550): part of the word there, not traced,
+                // as its 880 reads would fill the log.
+                if width != Width::Word {
+                    self.touched = true;
+                    let word = self
+                        .window(offset & !3)
+                        .map_or(u32::MAX, |address| self.backplane_read(address));
+                    return Ok(u64::from(word >> (8 * (offset & 3))) & width.mask());
                 }
                 let address = self.window(offset);
                 let value = address.map_or(u32::MAX, |address| self.backplane_read(address));

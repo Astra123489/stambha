@@ -333,7 +333,16 @@ fn the_otp_names_the_module_macos_has_nvram_for() {
         bytes.extend_from_slice(&host.r0(offset).to_le_bytes());
     }
     let text = String::from_utf8_lossy(&bytes).into_owned();
-    assert!(text.contains("M=WLMT V=u m=4.7"), "{text:?}");
+    assert!(text.contains("s=C2\0M=TPHN V=u m=4.7"), "{text:?}");
+    // `readOTP` copies the region 16 bits at a time.
+    let halves: Vec<u8> = (0x13c..0x13c + 0x40)
+        .step_by(2)
+        .flat_map(|offset| {
+            let half = host.chip.bar_read(0, offset, Width::Half).unwrap() as u16;
+            half.to_le_bytes()
+        })
+        .collect();
+    assert_eq!(halves, bytes);
 }
 
 /// Each core and wrapper base the driver maps (`kBCOM4387ChipCores`,

@@ -322,6 +322,12 @@ fn the_chip_stage_also_presents_the_function_and_its_platform_clients() {
         tree.property(WLAN, "function-sac").is_none(),
         "its provider is hidden"
     );
+    assert_eq!(
+        tree.property(WLAN, "module-instance")
+            .map(|p| p.value.as_slice()),
+        Some(b"hokkaido\0".as_slice()),
+        "a platform macOS has BCM4387 firmware for"
+    );
     assert!(
         !hidden
             .iter()

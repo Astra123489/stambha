@@ -61,6 +61,12 @@ const PORT0: &str = "/arm-io/apcie/pci-bridge0";
 const FUNCTION: &str = "wlan";
 const AMFM: &str = "/amfm";
 const SAC: &str = "function-sac";
+/// The Wi-Fi module's platform, which macOS finds the firmware by, and the
+/// M2 MacBook Air's, whose BCM4387 module the chip's OTP names
+/// (`stela_soc::bcm4387::otp`); the Mac mini M2's own `miyake` has firmware
+/// for the BCM4388 alone.
+const MODULE: &str = "module-instance";
+const PLATFORM: &str = "hokkaido";
 const WLAN: &str = "/arm-io/wlan";
 const MANUAL: [&str; 3] = [
     "manual-enable",
@@ -260,6 +266,11 @@ fn admit(tree: &mut DeviceTree, stage: NativeWifi) -> core::result::Result<Vec<S
                 notes.push(format!("{path} -{IGNORE}"));
             }
         }
+        tree.node_mut(WLAN)
+            .expect("checked above")
+            .set_property(MODULE, format!("{PLATFORM}\0").into_bytes())
+            .map_err(|error| format!("{WLAN}: {error:?}"))?;
+        notes.push(format!("{WLAN} {MODULE} {PLATFORM}"));
         // J473AP's `/arm-io/wlan` names `/sacm` (`sacm,1`) in its
         // `function-sac`; nothing models that block, so a platform function
         // looked up there would wait for a provider that never starts. The
