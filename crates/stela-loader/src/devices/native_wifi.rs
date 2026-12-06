@@ -33,6 +33,7 @@
 use super::{COMPATIBLE, IGNORE, PHANDLE};
 use crate::apple_device_tree::{DeviceTree, Node};
 use alloc::{format, string::String, vec::Vec};
+use stela_soc_data::board;
 
 const APCIE: &str = "/arm-io/apcie";
 const PORT0: &str = "/arm-io/apcie/pci-bridge0";
@@ -111,14 +112,25 @@ pub fn admit_native_wifi_checked(
 /// parses, and its PMGR's admission evidence agrees with `hidden`, as
 /// "Setting up the Mac's hardware" requires.
 pub fn board_accepts(tree: &DeviceTree, hidden: &[String]) -> core::result::Result<(), String> {
+    board_accepts_placing(tree, hidden, |_| Ok(()))
+}
+
+/// As [`board_accepts`], then `place` must accept the admitted board: a
+/// boot passes its devices' placement, which the board's parse alone does
+/// not check (a root-complex window a PMGR bank also claims).
+pub fn board_accepts_placing(
+    tree: &DeviceTree,
+    hidden: &[String],
+    place: impl FnOnce(&board::Board) -> core::result::Result<(), String>,
+) -> core::result::Result<(), String> {
     let bytes = tree.serialize();
-    let mut board = stela_soc_data::board::board(&bytes).map_err(|error| format!("{error}"))?;
+    let mut board = board::board(&bytes).map_err(|error| format!("{error}"))?;
     if let Some(states) = board.power_states.as_mut() {
         states
             .apply_admission(&bytes, hidden)
             .map_err(|error| format!("{error}"))?;
     }
-    Ok(())
+    place(&board)
 }
 
 fn admit(tree: &mut DeviceTree, stage: NativeWifi) -> core::result::Result<Vec<String>, String> {

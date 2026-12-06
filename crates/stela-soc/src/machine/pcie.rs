@@ -33,20 +33,23 @@ impl AppleDevices {
             EndpointKind::Bcm4387 => Some(Box::new(Bcm4387::new(WLAN_MAC)) as Box<dyn Function>),
         });
         let device = self.bus.add(Box::new(apcie));
-        let windows = controller
-            .windows
-            .iter()
-            .copied()
-            .chain(core::iter::once(controller.config))
-            .chain(
-                controller
-                    .memory
-                    .iter()
-                    .map(|&(_, cpu, bytes)| (cpu, bytes)),
-            );
-        for (physical, bytes) in windows {
-            // The model decodes absolute addresses: each window's device
-            // offset is its guest physical address.
+        // The model decodes absolute addresses: each window's device offset
+        // is its guest physical address. A register window owns only what
+        // the banks placed before it leave: J473AP's window at 0x6_8c00_0000
+        // is also the PMGR's fabric bridge for the root complex, whose
+        // described words the bridge model serves.
+        for &(physical, bytes) in &controller.windows {
+            self.bus
+                .map_gaps(device, physical, bytes, physical)
+                .map_err(|error| refuse!("PCIe window placement: {error}", ?error))?;
+        }
+        let spaces = core::iter::once(controller.config).chain(
+            controller
+                .memory
+                .iter()
+                .map(|&(_, cpu, bytes)| (cpu, bytes)),
+        );
+        for (physical, bytes) in spaces {
             self.bus
                 .map(device, physical, bytes, physical)
                 .map_err(|error| refuse!("PCIe window placement: {error}", ?error))?;
