@@ -123,10 +123,11 @@ pub enum Cause {
     /// running is lost.
     HardwareError(u8),
     /// bluetoothd began its bring-up again [`RESTARTS`] times after its
-    /// start-up, each time after a session it left with no HCI Reset: it
-    /// restarts so when it rejects the bring-up's answers, and Setup's
-    /// first screen waits for it. An HCI Reset that powers the controller
-    /// off, which the next session's own reset follows, is none of these.
+    /// start-up, each time after a session it left with no HCI Reset before
+    /// the session came up: it restarts so when it rejects the bring-up's
+    /// answers, and Setup's first screen waits for it. An HCI Reset that
+    /// powers the controller off, which the next session's own reset
+    /// follows, is none of these, nor is a session's end after it came up.
     Restarted,
     /// The controller answered a step of the guest's LE scan change, its
     /// own command `step`, with this error status.
@@ -147,6 +148,18 @@ pub enum Cause {
 /// boot of 2026-12-04: a restart at 97.7 s, the power-off at 98.8 s, the
 /// guest's pipes stopped at once, and the power-on at 266.8 s with no
 /// command between, bluetoothd's process restarting once all boot).
+///
+/// Nor is the bring-up after a session that came up, the controller having
+/// run its LE scan or a connection for it ([`Counters::late_restarts`]):
+/// bluetoothd accepted that bring-up, and ended while it ran, as a crash
+/// ends it. The model, which has no radio, answers no better then; Setup's
+/// first screen waited for that session already. On paulstelian97's
+/// MT7925 (Framework 13, 2026-12-02) bluetoothd left its first session
+/// after Write Class Of Device, as it did on every tester's first boot with
+/// a lent controller, and its next ran nine minutes, its LE scan on, until
+/// it ended as a speaker connected; its next instance's bring-up was
+/// counted as the second restart and the controller was the model's for
+/// the rest of the boot.
 pub const RESTARTS: u64 = 2;
 
 /// Refused voice links whose end the bridge waits for, to keep from the
@@ -221,6 +234,10 @@ pub struct Counters {
     /// HCI Resets of the guest that ended a session, the next command being
     /// a reset too: bluetoothd powering the controller off, then on.
     pub power_cycles: u64,
+    /// Bring-ups after a session that came up, the controller having run
+    /// its LE scan or a connection, and that bluetoothd left with no reset:
+    /// it ended while it ran, which is no restart ([`RESTARTS`]).
+    pub late_restarts: u64,
     /// LE scans the controller started for the guest, the one it runs,
     /// and the last it started.
     pub le_scans: u64,
@@ -306,9 +323,11 @@ pub struct Bridge {
     /// Whether the guest's last command was an HCI Reset.
     last_reset: bool,
     /// The guest's last HCI Reset after the start-up, until its next
-    /// command says whether it began a session or ended one ([`RESTARTS`]):
-    /// whether the command before it was a reset too.
-    unsorted_reset: Option<bool>,
+    /// command says whether it began a session or ended one ([`RESTARTS`]).
+    unsorted_reset: Option<Unsorted>,
+    /// Whether the session now running came up: the controller ran its LE
+    /// scan or opened a connection for it.
+    came_up: bool,
     /// The commands the controller takes now, as its last Command Complete
     /// or Command Status said (Num_HCI_Command_Packets, Vol 4 Part E 4.4).
     credits: u8,
@@ -363,6 +382,16 @@ const ACL_LINK: u8 = 0x01;
 /// Page Timeout and Connection Timeout (Vol 1 Part F 1.3).
 const PAGE_TIMEOUT: u8 = 0x04;
 const CONNECTION_TIMEOUT: u8 = 0x08;
+
+/// An HCI Reset of the guest after the start-up, which its next command
+/// sorts ([`Bridge::sort_reset`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Unsorted {
+    /// Whether the command before it was a reset too.
+    after_reset: bool,
+    /// Whether the session it ended came up.
+    came_up: bool,
+}
 
 /// A procedure of the controller the guest saw start and not yet end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,6 +498,7 @@ impl Bridge {
             started: false,
             last_reset: false,
             unsorted_reset: None,
+            came_up: false,
             credits: 1,
             scan: scan::Scan::default(),
             acl: acl::Acl::default(),
@@ -730,12 +760,14 @@ impl Bridge {
     /// Follows bluetoothd's sessions with the guest's command `opcode`, in
     /// the order sent: an HCI Reset after the start-up is sorted by the
     /// command after it ([`RESTARTS`]). A reset is a restart when a
-    /// session's command follows it and the command before it was no reset;
-    /// one a reset follows ended a session (a power cycle); one a reset came
-    /// before and a session's command follows began a session after that,
-    /// powering the controller on. The module's Write BD_ADDR, which bluetoothd sends
-    /// before a session's reset when the platform stored an address, sorts
-    /// nothing. Whether the restarts reach [`RESTARTS`] now.
+    /// session's command follows it, the command before it was no reset and
+    /// the session it ended never came up; after one that came up it is a
+    /// late restart, which never falls back. One a reset follows ended a
+    /// session (a power cycle); one a reset came before and a session's
+    /// command follows began a session after that, powering the controller
+    /// on. The module's Write BD_ADDR, which bluetoothd sends before a
+    /// session's reset when the platform stored an address, sorts nothing.
+    /// Whether the restarts reach [`RESTARTS`] now.
     fn sort_reset(&mut self, opcode: u16) -> bool {
         if opcode == WRITE_BD_ADDR {
             return false;
@@ -744,14 +776,34 @@ impl Bridge {
         let mut restarted = false;
         match (self.unsorted_reset.take(), reset) {
             (Some(_), true) => self.counters.power_cycles += 1,
-            (Some(false), false) => {
+            (
+                Some(Unsorted {
+                    after_reset: false,
+                    came_up: true,
+                }),
+                false,
+            ) => {
+                self.counters.late_restarts += 1;
+                self.note(Some(notes::late_restart(self.counters.late_restarts)));
+            }
+            (
+                Some(Unsorted {
+                    after_reset: false,
+                    came_up: false,
+                }),
+                false,
+            ) => {
                 self.counters.restarts += 1;
                 restarted = self.counters.restarts >= RESTARTS;
             }
             _ => {}
         }
         if reset && self.started {
-            self.unsorted_reset = Some(self.last_reset);
+            self.unsorted_reset = Some(Unsorted {
+                after_reset: self.last_reset,
+                came_up: self.came_up,
+            });
+            self.came_up = false;
         }
         self.last_reset = reset;
         restarted
@@ -1019,6 +1071,7 @@ impl Bridge {
                 }
                 if status == 0 && rest[6] == ACL_LINK {
                     self.acl.open(handle(low, high), acl::Transport::Classic);
+                    self.came_up = true;
                 }
             }
             [DISCONNECTION_COMPLETE, 4, 0, low, high, _] => {
@@ -1039,6 +1092,7 @@ impl Bridge {
                 self.shadow_only(LE_CREATE_CONNECTION_CANCEL, &[], now);
                 if status == 0 {
                     self.acl.open(handle(low, high), acl::Transport::Le);
+                    self.came_up = true;
                 }
             }
             _ => {}
@@ -1168,6 +1222,7 @@ impl Bridge {
         if started && self.scan.chip.is_some() {
             self.counters.le_scans += 1;
             self.counters.le_last_scan = self.scan.chip;
+            self.came_up = true;
         }
         if let Some(next) = steps.rest.pop_front() {
             steps.current = Some(next.clone());

@@ -410,22 +410,23 @@ fn a_bus_reset_mid_inquiry_keeps_the_old_results_out() {
     assert_eq!(rig.chip.opcodes().last(), Some(&0x0c03));
 }
 
-/// bluetoothd that keeps restarting its start-up, as it does when it rejects
-/// what it was answered: the first restart still reaches the controller,
-/// the second's reset too, and the model answers from the command after
-/// it, so the start-up completes on it.
+/// bluetoothd that keeps restarting its start-up before it comes up, as it
+/// does when it rejects what it was answered, each instance leaving at
+/// Write Class Of Device before its LE scan: the first restart still
+/// reaches the controller, the second's reset too, and the model answers
+/// from the command after it, so the start-up completes on it.
 #[test]
 fn bluetoothd_restarting_its_start_up_twice_falls_back_to_the_model() {
-    let mut rig = Rig::started(Chip::new());
+    let mut rig = Rig::new(Chip::new());
     let mut model = Model::new(ADDRESS);
-    for restart in 1..=2 {
-        for command in commands(BRING_UP) {
-            let answer = rig.command(&command);
-            let answer = answer
-                .iter()
-                .find(|e| answers(e, opcode(&command)))
-                .unwrap();
-            let (code, status, returns, _) = summary(&model.command(&command, 0)[0]);
+    let bring_up = commands(BRING_UP);
+    let class = bring_up.iter().position(|c| opcode(c) == 0x0c24).unwrap();
+    let session = &bring_up[..=class];
+    for restart in 0..=2 {
+        for command in session {
+            let answer = rig.command(command);
+            let answer = answer.iter().find(|e| answers(e, opcode(command))).unwrap();
+            let (code, status, returns, _) = summary(&model.command(command, 0)[0]);
             assert_eq!(
                 summary(answer),
                 (code, status, returns, 1),
@@ -438,12 +439,18 @@ fn bluetoothd_restarting_its_start_up_twice_falls_back_to_the_model() {
         (fallback.opcode, fallback.cause),
         (Some(0xfc79), Cause::Restarted)
     );
+    let forwarded = session
+        .iter()
+        .filter(|c| policy::forward(c).is_some())
+        .count();
     assert_eq!(
         rig.chip.received.len(),
-        2 * 24 + 1,
+        2 * forwarded + 1,
         "the second restart is the model's after its reset"
     );
     assert_eq!(rig.chip.opcodes().last(), Some(&0x0c03));
+    let counters = rig.hci.bridge_counters().unwrap();
+    assert_eq!((counters.restarts, counters.late_restarts), (2, 0));
 }
 
 /// dev64's Intel AX211 boot (Dell Inspiron 16 Plus 7630, 0.6.5-test3,
@@ -508,6 +515,63 @@ fn an_intel_controller_stays_lent_through_a_restart_and_a_power_cycle() {
     assert_eq!(events[1..], expected);
     rig.command(&SCAN_STOP);
     assert_eq!(rig.hci.fallback(), None);
+}
+
+/// paulstelian97's MT7925 boot (Framework 13, 2026-12-02), as its log gives
+/// it: the first bluetoothd leaves its session after Write Class Of Device
+/// with no reset, as on every tester's first boot with a lent controller;
+/// the next runs the whole bring-up, its LE scan on, and ends with no reset
+/// nine minutes later as a speaker connects; a third runs the bring-up
+/// again. The third follows a session that came up, so it is no restart:
+/// one restart and one late restart are counted, the bridge never falls
+/// back, and the third bring-up reaches the controller, its LE scan too.
+/// The boot fell back at it, counted as the second restart.
+#[test]
+fn a_bring_up_after_a_session_that_came_up_keeps_the_controller_lent() {
+    let mut rig = Rig::new(Chip::new());
+    let mut model = Model::new(ADDRESS);
+    let bring_up = commands(BRING_UP);
+    let class = bring_up.iter().position(|c| opcode(c) == 0x0c24).unwrap();
+    let sessions: [&[Vec<u8>]; 3] = [&bring_up[..=class], &bring_up, &bring_up];
+    for (session, commands) in sessions.into_iter().enumerate() {
+        let sent = rig.chip.received.len();
+        for command in commands {
+            let op = opcode(command);
+            let answer = rig.command(command);
+            let answer = answer.iter().find(|e| answers(e, op)).unwrap();
+            let (code, status, returns, _) = summary(&model.command(command, 0)[0]);
+            assert_eq!(
+                summary(answer),
+                (code, status, returns, 1),
+                "session {session}: {op:#06x}"
+            );
+        }
+        assert_eq!(rig.hci.fallback(), None, "session {session}");
+        assert!(rig.chip.received.len() > sent, "session {session}");
+    }
+    let counters = rig.hci.bridge_counters().unwrap();
+    assert_eq!(
+        (
+            counters.restarts,
+            counters.late_restarts,
+            counters.power_cycles
+        ),
+        (1, 1, 0)
+    );
+    assert_eq!(counters.le_scans, 2);
+    let notes: Vec<_> = rig
+        .hci
+        .take_notes()
+        .iter()
+        .map(|note| alloc::format!("{note}"))
+        .collect();
+    assert!(
+        notes.iter().any(|note| note.starts_with(
+            "session: bluetoothd began the controller's bring-up again after a session \
+             that came up"
+        )),
+        "{notes:?}"
+    );
 }
 
 /// The LE advertisers of the replays' air.

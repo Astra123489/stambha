@@ -897,6 +897,69 @@ fn bluetoothd_powering_the_controller_off_and_on_is_no_restart() {
     );
 }
 
+/// bluetoothd leaving a session that came up, a connection having opened
+/// on the controller for it, with no reset ended while it ran, as a crash
+/// ends it: its next instance's bring-up is a late restart, however often,
+/// and the controller stays lent. A session that never came up still
+/// counts, and the second such restart is the model's.
+#[test]
+fn bluetoothd_leaving_a_session_that_came_up_is_no_restart() {
+    let mut bridge = Bridge::new(ADDRESS);
+    let reset = packet(0x0c03, &[]);
+    let mask = packet(0x0c01, &[0xff; 8]);
+    let send = |bridge: &mut Bridge, command: &[u8]| {
+        let sent = chip(bridge.command(command, 0));
+        let answer = events(bridge.chip_event(&complete(opcode(&sent), 1, 0, &[]), 0));
+        assert_eq!(answer, [complete(opcode(&sent), 1, 0, &[])]);
+    };
+    // A connection the controller opened for the session.
+    let connected = [0x03, 11, 0, 0x0b, 0, 1, 2, 3, 4, 5, 6, 1, 0];
+    // The start-up, left before it came up: one restart.
+    send(&mut bridge, &reset);
+    send(&mut bridge, &mask);
+    send(&mut bridge, &reset);
+    send(&mut bridge, &mask);
+    assert_eq!(bridge.counters().restarts, 1);
+    // Three sessions that came up, each left with no reset.
+    for _ in 0..3 {
+        assert_eq!(events(bridge.chip_event(&connected, 0)), [connected]);
+        send(&mut bridge, &reset);
+        send(&mut bridge, &mask);
+    }
+    assert_eq!(bridge.fallen(), None);
+    let counters = bridge.counters();
+    assert_eq!(
+        (
+            counters.restarts,
+            counters.late_restarts,
+            counters.power_cycles
+        ),
+        (1, 3, 0)
+    );
+    let notes: Vec<_> = bridge
+        .take_notes()
+        .iter()
+        .map(|note| alloc::format!("{note}"))
+        .collect();
+    assert_eq!(
+        notes.last().map(|note| note.as_str()),
+        Some(
+            "session: bluetoothd began the controller's bring-up again after a session \
+             that came up (its LE scan or a connection ran) and ended with no reset (3 \
+             this boot): it ended while it ran, which is no rejection of the bring-up, \
+             so the controller stays lent"
+        )
+    );
+    // A session that never came up: the second restart is the model's.
+    send(&mut bridge, &reset);
+    assert_eq!(
+        events(bridge.command(&mask, 0)),
+        [complete(0x0c01, 1, 0, &[])]
+    );
+    assert_eq!(bridge.fallen().map(|f| f.cause), Some(Cause::Restarted));
+    assert_eq!(bridge.counters().restarts, 2);
+}
+
 /// The controller's own command credits: a forwarded command waits until
 /// the controller has one, and falls back at its deadline if none comes.
 #[test]

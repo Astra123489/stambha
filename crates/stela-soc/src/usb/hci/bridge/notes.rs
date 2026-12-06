@@ -11,9 +11,10 @@
 //!
 //! An audio or phone link's upkeep has its own lines (`link:`): sniff in
 //! and out, role switch, flush timeout, the mode and role changes; a voice
-//! link the bridge refused one (`voice:`); and the connections' data one
+//! link the bridge refused one (`voice:`); the connections' data one
 //! (`data:`) at each fourfold of the guest's packets, so a boot log shows
-//! whether music reached the controller.
+//! whether music reached the controller; and bluetoothd's bring-up after a
+//! session that came up and ended with no reset one (`session:`).
 //!
 //! Evidence: Bluetooth Core v5.4 Vol 4 Part E 7.1 and 7.8 (commands), 7.7
 //! (events), Vol 3 Part H 3.3-3.6 (SMP codes, IO capabilities, reasons).
@@ -291,6 +292,17 @@ pub fn data(acl: &acl::Counters) -> Note {
     Note(format!(
         "data: macOS sent {} packets to its connections through the controller ({} pieces),          got {}; dropped {} going out, {} coming in (music to headphones flows this way)",
         acl.packets_out, acl.to_chip, acl.to_guest, acl.dropped_out, acl.dropped_in
+    ))
+}
+
+/// The line for bluetoothd's `count`th bring-up this boot after a session
+/// that came up and that it left with no reset (`Counters::late_restarts`).
+pub fn late_restart(count: u64) -> Note {
+    Note(format!(
+        "session: bluetoothd began the controller's bring-up again after a session that \
+         came up (its LE scan or a connection ran) and ended with no reset ({count} this \
+         boot): it ended while it ran, which is no rejection of the bring-up, so the \
+         controller stays lent"
     ))
 }
 
