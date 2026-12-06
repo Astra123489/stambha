@@ -34,7 +34,7 @@
 //! cites it per command. [`acm::Credentials`] serves context create and
 //! delete, handle queries, externalization, PassphraseEntered credentials,
 //! credential queries and removal, DeviceOwner policy verification
-//! ([`policy`]), the logging level, the environment variables
+//! ([`policy`]), boolean ACL constraints, the logging level, the environment variables
 //! ([`environment`]) and context data with its transport seed
 //! ([`transport`]).
 //! Every other command is refused with [`UNSUPPORTED`] and named once in the
@@ -76,6 +76,9 @@ const UNSUPPORTED: u32 = 0xe000_02c7;
 const PAYLOAD: u8 = 4;
 /// `SCRDRequestPayload_v1`, whose request ID ends at byte 8.
 const REQUEST_BYTES: usize = 28;
+/// The session UID in `SCRDRequestPayload_v1` (`_performCommand`
+/// 0xfffffe00093028cc, 27.2).
+const SESSION: core::ops::Range<usize> = 12..16;
 /// An ACM command's first word, `SCRD` in little-endian order.
 const COMMAND_MAGIC: &[u8; 4] = b"DRCS";
 /// An ACM command's bytes before its input.
@@ -155,6 +158,7 @@ pub fn request(
         command: command[4],
         argument: command[5],
         version: command[7],
+        session: u32::from_le_bytes(bytes[SESSION].try_into().expect("4 bytes")),
     };
     let status = match credentials.execute(head, &command[COMMAND_BYTES..], entropy) {
         Ok(served) => {

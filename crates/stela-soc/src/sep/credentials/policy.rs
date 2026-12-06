@@ -57,6 +57,10 @@ const K_OF_N: u32 = 7;
 const PASSCODE: u32 = 1;
 const BIOMETRY: u32 = 3;
 const WATCH: u32 = 15;
+const ALWAYS: u32 = 9;
+const NEVER: u32 = 10;
+const DER_BOOLEAN: u8 = 1;
+const MAX_OPERATION: usize = 15;
 const REQUIRED: u32 = 1;
 const SATISFIED: u32 = 2;
 /// The u32 at +8 of every new requirement.
@@ -223,6 +227,72 @@ pub(super) fn device_owner(_policy: Policy, version: u8, passcode: bool) -> (boo
     bytes.resize(bytes.len() + biometry_data as usize, 0);
     node(&mut bytes, WATCH, REQUIRED, 0);
     (root_state == SATISFIED, bytes)
+}
+
+/// A VerifyAclConstraint request (`DeserializeVerifyAclConstraint`
+/// 0xfffffe00092e9990, 27.2 VAs): the handle, the u32 length and bytes of the
+/// constraint, for command 32 those of the operation, a preflight byte, a u32
+/// maximum global credential age and parameters.
+pub(super) struct AclRequest<'a> {
+    pub handle: Handle,
+    pub constraint: &'a [u8],
+    pub operation: &'a [u8],
+}
+
+impl<'a> AclRequest<'a> {
+    pub fn parse(input: &'a [u8], for_operation: bool) -> Result<Self, i32> {
+        fn sized(bytes: &[u8]) -> Result<(&[u8], &[u8]), i32> {
+            let (length, rest) = bytes.split_first_chunk().ok_or(BAD_PARAMETER)?;
+            rest.split_at_checked(u32::from_le_bytes(*length) as usize)
+                .ok_or(BAD_PARAMETER)
+        }
+        let (handle, rest) = input.split_first_chunk().ok_or(BAD_PARAMETER)?;
+        let (constraint, rest) = sized(rest)?;
+        let (operation, rest) = if for_operation {
+            sized(rest)?
+        } else {
+            (&[][..], rest)
+        };
+        // The preflight byte and the maximum age decide nothing a boolean
+        // constraint's answer depends on.
+        let parameters = parameter_list(rest.get(5..).ok_or(BAD_PARAMETER)?)?;
+        // `VerifyAclConstraint` 0xfffffe000929fc64: types 2, 3, 4 and 9, each
+        // once. The operation's name fits its counter's 15 bytes.
+        let mut seen = 0u32;
+        for (kind, _) in parameters {
+            if !matches!(kind, 2 | 3 | 4 | 9) || seen & 1 << kind != 0 {
+                return Err(BAD_PARAMETER);
+            }
+            seen |= 1 << kind;
+        }
+        if constraint.is_empty() || operation.len() > MAX_OPERATION {
+            return Err(BAD_PARAMETER);
+        }
+        Ok(Self {
+            handle: *handle,
+            constraint,
+            operation,
+        })
+    }
+
+    /// The value of a DER boolean constraint, None for any other. A boolean
+    /// that is not one byte is false (`acm_der_get_bool`).
+    pub fn boolean(&self) -> Option<bool> {
+        (self.constraint[0] == DER_BOOLEAN)
+            .then_some(matches!(self.constraint, &[_, 1, value, ..] if value != 0))
+    }
+}
+
+/// A boolean constraint's answer: a lone requirement, type 9 and satisfied
+/// when it is true, type 10 as allocated when it is false; neither has data.
+pub(super) fn constant(allowed: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if allowed {
+        node(&mut bytes, ALWAYS, SATISFIED, 0);
+    } else {
+        node(&mut bytes, NEVER, REQUIRED, 0);
+    }
+    bytes
 }
 
 fn node(bytes: &mut Vec<u8>, kind: u32, state: u32, data: u32) {

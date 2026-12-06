@@ -24,7 +24,13 @@
 //! keyed by HKDF-SHA256 of the seed with the handle as salt and the info
 //! `acm_transport` (`crypto_generateKeyFromSharedInfo` 0xfffffe00092dfe30,
 //! `crypto_decryptText_version1` 0xfffffe00092e124c and `_version2`
-//! 0xfffffe00092e15f0). The plain text is what the slot stores.
+//! 0xfffffe00092e15f0). The plain text is what the slot stores. GetData with
+//! the parameter answers an item that is not empty sealed the same way under
+//! a random IV, or with the size-only byte the sealed length
+//! (`handleOutcomingEncryptedDataTransport` 0xfffffe00092f3490).
+//! LocalAuthenticationCore's `+[LACACMHelper encodeData:seed:
+//! externalizedContext:error:]` (27.2 shared cache 0x1b23dd90c) seals with
+//! version 2, and `_ACMEncryptDataEx` 0x1b24eedc8 with the same info.
 use super::acm::{HANDLE_BYTES, Handle};
 use aes_gcm::aead::consts::U16;
 use aes_gcm::aead::{AeadInOut, KeyInit};
@@ -40,7 +46,7 @@ const SEED_INFO: &[u8] = b"acm_transport_seed";
 /// The handle bytes the seed provider derives from.
 const SEED_HANDLE_BYTES: usize = 8;
 const KEY_INFO_V2: &[u8] = b"acm_transport";
-const IV_BYTES: usize = 16;
+pub(super) const IV_BYTES: usize = 16;
 const TAG_BYTES: usize = 16;
 const VERSION_2: u8 = 2;
 
@@ -88,6 +94,12 @@ fn prefix(version: u8) -> Option<usize> {
     }
 }
 
+/// The length of `plain` bytes sealed under `version`
+/// (`crypto_encryptedTextLength`), or -16 for a version it does not know.
+pub(super) fn sealed_length(version: u8, plain: usize) -> Result<usize, i32> {
+    Ok(prefix(version).ok_or(NO_PLAIN_TEXT)? + IV_BYTES + plain + TAG_BYTES)
+}
+
 /// Open `sealed`, sent under transport `version` for the context `handle`
 /// with its `seed`: the plain text, or ACM's code.
 pub(super) fn open(
@@ -120,9 +132,8 @@ pub(super) fn open(
     Ok(plain)
 }
 
-/// Seal `plain` as LocalAuthentication does before it sets it: the inverse
-/// of [`open`] with the IV `iv`.
-#[cfg(test)]
+/// Seal `plain` under the known `version` with the IV `iv`: the inverse of
+/// [`open`].
 pub(super) fn seal(
     version: u8,
     seed: &[u8; SEED_BYTES],
