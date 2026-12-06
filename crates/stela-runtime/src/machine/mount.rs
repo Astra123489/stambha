@@ -227,22 +227,7 @@ pub fn devices_with_memory<C: ConsoleSink + 'static>(
         )?;
     }
     let restore_usb = add_usbs(&mut devices, board, &darts, usb, input, restore, log)?;
-    if let Some(pcie) = board.pcie.as_ref() {
-        let routes = pcie
-            .ports
-            .iter()
-            .filter_map(|port| Some((port.index, port.endpoint?.iommu)))
-            .map(|(port, group)| Ok((port, darts.native(group, 0)?)))
-            .collect::<Result<Vec<_>>>()?;
-        devices.add_pcie(pcie, &routes)?;
-        log(format_args!(
-            "DEVICES apcie config={:#x}+{:#x} ports={} msi-offset={:#x}\n",
-            pcie.config.0,
-            pcie.config.1,
-            pcie.ports.len(),
-            pcie.msi_offset
-        ));
-    }
+    add_pcie(&mut devices, board, &darts, log)?;
     if let Some(aes) = board.aes {
         let ranges: Vec<Range> = aes
             .ranges
@@ -293,6 +278,50 @@ pub fn devices_with_memory<C: ConsoleSink + 'static>(
         return Err(refuse!("restore study requires a DT-placed USB device"));
     }
     Ok((devices, restore_usb))
+}
+
+/// Whether `board`'s PCIe root complex places among the devices it shares
+/// the bus with: on a scratch machine, the board's DARTs, its PMGR power
+/// states, the root complex with each port's DART route, and the SoC's
+/// register banks, in [`devices_with_memory`]'s order. A boot checks the
+/// native Wi-Fi tree with this before taking it, so a window of the root
+/// complex another bank claims turns the path off instead of stopping
+/// "Setting up the Mac's hardware".
+pub fn pcie_placement(board: &Board) -> Result<()> {
+    let boot = board.boot_processor.as_ref().map_or(0, |boot| boot.cpu);
+    let mut devices = AppleDevices::for_boot_processor(boot);
+    let darts = Darts::place(&mut devices, board)?;
+    add_power_states(&mut devices, board, &mut |_| {})?;
+    add_pcie(&mut devices, board, &darts, &mut |_| {})?;
+    add_soc_banks(&mut devices, board)
+}
+
+/// The PCIe root complex, each port's function reaching RAM through its
+/// DART group's first instance.
+fn add_pcie(
+    devices: &mut AppleDevices,
+    board: &Board,
+    darts: &Darts<'_>,
+    log: &mut dyn FnMut(fmt::Arguments<'_>),
+) -> Result<()> {
+    let Some(pcie) = board.pcie.as_ref() else {
+        return Ok(());
+    };
+    let routes = pcie
+        .ports
+        .iter()
+        .filter_map(|port| Some((port.index, port.endpoint?.iommu)))
+        .map(|(port, group)| Ok((port, darts.native(group, 0)?)))
+        .collect::<Result<Vec<_>>>()?;
+    devices.add_pcie(pcie, &routes)?;
+    log(format_args!(
+        "DEVICES apcie config={:#x}+{:#x} ports={} msi-offset={:#x}\n",
+        pcie.config.0,
+        pcie.config.1,
+        pcie.ports.len(),
+        pcie.msi_offset
+    ));
+    Ok(())
 }
 
 /// Check the native memory owners against the board before anything is

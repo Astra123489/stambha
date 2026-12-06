@@ -2440,6 +2440,7 @@ dependencies = [
  "stela-drivers",
  "stela-engine",
  "stela-formats",
+ "stela-loader",
  "stela-soc",
  "stela-soc-data",
  "stela-tls",
