@@ -1294,8 +1294,8 @@ pub fn trim_ies(ies: &[u8], max: usize) -> &[u8] {
 pub fn bss_info(bss: &Bss) -> Vec<u8> {
     let ies = trim_ies(&bss.ies, SCAN_IES_MAX);
     let mut info = vec![0u8; BSS_INFO_BYTES];
-    put32(&mut info, 0, (BSS_INFO_BYTES + ies.len()) as u32);
-    put32(&mut info, 4, BSS_INFO_VERSION);
+    put32(&mut info, 0, BSS_INFO_VERSION);
+    put32(&mut info, 4, (BSS_INFO_BYTES + ies.len()) as u32);
     info[8..14].copy_from_slice(&bss.bssid);
     put16(&mut info, 14, bss.beacon_period);
     put16(&mut info, 16, bss.capability);

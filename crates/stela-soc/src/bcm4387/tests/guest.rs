@@ -130,6 +130,10 @@ pub(super) fn view<'a>(now_ms: u64, scan: &'a [Scanned], generation: u64) -> Hos
 /// A scan result's BSSID, SSID, chanspec and RSSI.
 fn listed(event: &Event) -> ([u8; 6], Vec<u8>, u16, i16) {
     let info = &event.data[12..];
+    // The version, then the record's length with its IEs, by which
+    // `processScanResults` (0xfffffe00090f198c) walks the results.
+    assert_eq!(info[..4], 109u32.to_le_bytes());
+    assert_eq!(info[4..8], (info.len() as u32).to_le_bytes());
     (
         info[8..14].try_into().unwrap(),
         info[19..19 + usize::from(info[18])].to_vec(),
