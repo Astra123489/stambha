@@ -419,7 +419,7 @@ pub(super) const BUILT_BUNDLE: (usize, &str) =
     match (cfg!(feature = "amdgpu-port"), cfg!(feature = "intel-port")) {
         (true, true) => (481, "253.0"),
         (true, false) => (454, "247.6"),
-        (false, true) => (132, "192.4"),
+        (false, true) => (132, "192.5"),
         (false, false) => (105, "187.0"),
     };
 
