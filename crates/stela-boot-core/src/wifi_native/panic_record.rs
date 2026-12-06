@@ -22,7 +22,7 @@ use alloc::{format, string::String};
 /// What each record line starts with, after the log's time stamp.
 pub const RECORD: &str = "WIFI NATIVE RECORD ";
 /// The build whose records this one follows.
-pub const BUILD: &str = "test7";
+pub const BUILD: &str = "test6-c";
 /// The guest console line `AppleOLYHAL::start` begins with (its entry
 /// IOLog, `"%s::%s: entry with provider %p"`): the native Wi-Fi drivers
 /// started.
