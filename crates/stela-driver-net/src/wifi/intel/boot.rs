@@ -69,6 +69,15 @@ const FUNC_SCRATCH: u32 = 0x2c;
 const FUNC_SCRATCH_INIT: u32 = 0x01010101;
 const ROM_START: u32 = 1 << 7;
 const HBUS_TARG_WRPTR: u32 = 0x460;
+/// `HBUS_TARG_WRPTR_RX_Q(0)`: the register's receive queues start at 512,
+/// above the transmit queues, of which 0 is the command queue.
+const RECEIVE_QUEUE_0: u32 = 512 << 16;
+/// A Bz MAC's `CSR_GP_CNTRL_REG_FLAG`s that stop it: MAC_INIT,
+/// BUS_MASTER_DISABLE_STATUS, BUS_MASTER_DISABLE_REQ and SW_RESET.
+const BZ_MAC_INIT: u32 = 1 << 6;
+const BZ_MASTER_DISABLED: u32 = 1 << 28;
+const BZ_STOP_MASTER: u32 = 1 << 29;
+const BZ_SW_RESET: u32 = 1 << 31;
 use super::interrupts::{self, HW_CAUSES as MSIX_HW_CAUSES};
 const IML_CAUSE: u32 = 1 << 1;
 const RECEIVE_BUFFER_BYTES: usize = 4096;
@@ -913,7 +922,7 @@ impl<'a, Q: BootIo> RomBoot<'a, Q> {
     /// `iwl_pcie_rxq_inc_wr_ptr` for the default queue.
     pub(super) fn ring_receive_doorbell(&mut self, write: u16) -> Result<(), Error> {
         if self.profile.family() >= Family::Bz {
-            self.write(HBUS_TARG_WRPTR, u32::from(write))
+            self.write(HBUS_TARG_WRPTR, RECEIVE_QUEUE_0 | u32::from(write))
         } else {
             self.write(0x1c80, u32::from(write))
         }
@@ -1217,6 +1226,25 @@ impl<'a, Q: BootIo> RomBoot<'a, Q> {
             Ok(None)
         }
     }
+    /// `iwl_pcie_apm_stop_master`, `iwl_trans_pcie_sw_reset` and the end of
+    /// `iwl_pcie_gen2_apm_stop` on a Bz MAC or later, which takes them in
+    /// CSR_GP_CNTRL and leaves CSR_RESET's stop unanswered. Linux goes on
+    /// without the acknowledgement; here it frees the device's pages, so one
+    /// that missed Linux's 100 us is looked for again after its 10 ms.
+    fn stop_bz(&mut self) -> Result<(), Error> {
+        let (mask, value) = (BZ_MASTER_DISABLED, BZ_MASTER_DISABLED);
+        self.set(0x24, BZ_STOP_MASTER)?;
+        let stopped = self.poll_register(0x24, mask, value, 100);
+        self.io().delay_us(10000)?;
+        match stopped {
+            Err(Error::Timeout { .. }) => self.poll_register(0x24, mask, value, 10)?,
+            stopped => stopped?,
+        }
+        self.set(0x24, BZ_SW_RESET)?;
+        self.io().delay_us(10000)?;
+        let gp = self.read_register(0x24)?;
+        self.write(0x24, gp & !BZ_MAC_INIT)
+    }
     /// Source bus-master stop acknowledgement plus reset, followed by
     /// invalidations. Failed acknowledgements never free device-visible pages;
     /// failed invalidations remain retryable with the owner kept.
@@ -1230,12 +1258,16 @@ impl<'a, Q: BootIo> RomBoot<'a, Q> {
             if self.read_register(12)? != 0 {
                 return Err(Error::Rejected { register: 12 });
             }
-            self.set(0x20, 0x200)?;
-            self.poll_register(0x20, 0x100, 0x100, 100)?;
-            self.set(0x20, 0x80)?;
-            self.io().delay_us(5000)?;
-            let gp = self.read_register(0x24)?;
-            self.write(0x24, gp & !4)?;
+            if self.profile.family() >= Family::Bz {
+                self.stop_bz()?;
+            } else {
+                self.set(0x20, 0x200)?;
+                self.poll_register(0x20, 0x100, 0x100, 100)?;
+                self.set(0x20, 0x80)?;
+                self.io().delay_us(5000)?;
+                let gp = self.read_register(0x24)?;
+                self.write(0x24, gp & !4)?;
+            }
             self.state = State::Quiescent;
         }
         // SAFETY: an interrupt only wakes a core, the exclusive polling owner

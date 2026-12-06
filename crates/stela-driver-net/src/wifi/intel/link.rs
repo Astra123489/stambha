@@ -72,6 +72,13 @@ const ALIVE_TIMEOUT_US: u64 = 2_000_000;
 /// iwlwifi's `MVM_UCODE_PNVM_TIMEOUT`.
 const PNVM_TIMEOUT_US: u64 = 250_000;
 
+/// Whether `family`'s wait for ALIVE starts at the station's first poll, as
+/// Linux waits from the firmware's start, and not at attach. The AX210 family
+/// keeps the wait from attach: one polled late boots a second time and joins.
+const fn waits_from_first_poll(family: Family) -> bool {
+    !matches!(family, Family::Ax210)
+}
+
 type Country<Q, B> = Ax200Country<'static, Q, B, Regulatory>;
 
 /// Why bring-up stopped.
@@ -442,6 +449,8 @@ pub struct Wifi<Q: BootIo, B: BiosIo> {
     alive_interrupt: bool,
     /// The first failure, which a restart's own replaces in `error`.
     first_failure: Option<String>,
+    /// The registers of a CNVi function that did not stop for a restart.
+    stop_refused: Option<String>,
 }
 
 /// The legacy rate bits `LegacyPeer` takes for the 500 kb/s rate units of a
@@ -485,15 +494,13 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
     /// own ACPI companion and the boot's captured variables.
     pub unsafe fn new(boot: RomBoot<'static, Q>, inputs: Inputs<B>) -> Station<Q, B> {
         let vector = boot.vector();
-        // Linux waits for ALIVE as it starts firmware. Attach returns at once
-        // and the network that takes the link polls it once the PC's other
-        // devices and GPUs run, 11 s later on lecionder's AX201 (8086:43f0):
-        // the first poll gave firmware its receive buffers and found the
-        // deadline passed before ALIVE could arrive in one. The AX200 family's
-        // deadline starts at its first poll. The others keep theirs from
-        // here: an AX210 or AX211 polled late boots a second time and joins.
-        let deadline =
-            (boot.family() != Family::Ax200).then(|| inputs.clock.deadline(ALIVE_TIMEOUT_US));
+        // Attach returns at once and the network that takes the link polls it
+        // once the PC's other devices and GPUs run, 11 s later on lecionder's
+        // AX201 (8086:43f0) and 3 s later on digmiken's BE201 (8086:a840): the
+        // first poll gave firmware its receive buffers and found the deadline
+        // passed before ALIVE could arrive in one.
+        let deadline = (!waits_from_first_poll(boot.family()))
+            .then(|| inputs.clock.deadline(ALIVE_TIMEOUT_US));
         let (io, profile, domain, entries) = boot.restart_inputs();
         let restart = Restart {
             io,
@@ -536,6 +543,7 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
             first_poll_ms: None,
             alive_interrupt: false,
             first_failure: None,
+            stop_refused: None,
         };
         Keeper::keep(wifi, inputs.network, inputs.entropy, inputs.clock)
     }
@@ -582,11 +590,17 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
     fn restart(&mut self) -> bool {
         if !self.error.as_ref().is_some_and(Error::restartable)
             || !self.restart.attempts.allow(self.clock.now_us())
-            || !self
-                .stage
-                .owner()
-                .is_some_and(|owner| owner.stop_function())
         {
+            return false;
+        }
+        if !self
+            .stage
+            .owner()
+            .is_some_and(|owner| owner.stop_function())
+        {
+            if self.restart.profile.cnvi_bring_up() {
+                self.stop_refused = Some(super::power::snapshot(&mut self.restart.io));
+            }
             return false;
         }
         let stopped = core::mem::replace(&mut self.stage, Stage::Moving);
@@ -1277,6 +1291,14 @@ mod tests {
             "the list began again"
         );
         assert_eq!(attempts.count, 1);
+    }
+
+    #[test]
+    fn only_the_ax210_family_waits_for_alive_from_attach() {
+        for family in [Family::Ax200, Family::Bz, Family::Sc] {
+            assert!(waits_from_first_poll(family), "{family:?}");
+        }
+        assert!(!waits_from_first_poll(Family::Ax210));
     }
 
     #[test]

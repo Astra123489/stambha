@@ -2214,7 +2214,7 @@ impl<Q: BootIo, B: BiosIo> Link for Wifi<Q, B> {
         }
         Some(format!(
             "iwlwifi phase={:?} stage={} error={:?} restarts={} port_open={} observed={} \
-             first_poll_ms={} first_failure={}",
+             first_poll_ms={} stop_refused=[{}] first_failure={}",
             self.phase(),
             self.stage.name(),
             self.error,
@@ -2222,6 +2222,7 @@ impl<Q: BootIo, B: BiosIo> Link for Wifi<Q, B> {
             self.client.port_open,
             self.client.observed.len(),
             self.first_poll_ms.unwrap_or(0),
+            self.stop_refused.as_deref().unwrap_or("none"),
             self.first_failure.as_deref().unwrap_or("none"),
         ))
     }

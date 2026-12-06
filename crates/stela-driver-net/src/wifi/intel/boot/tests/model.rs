@@ -92,13 +92,12 @@ impl Csr for Model {
         } else {
             state.registers.get(&register).copied().unwrap_or(0)
         };
-        Ok(
-            if register == 0x20 && value & 0x200 != 0 && state.stop_ack {
-                value | 0x100
-            } else {
-                value
-            },
-        )
+        Ok(match register {
+            0x20 if value & 0x200 != 0 && state.stop_ack => value | 0x100,
+            // A Bz MAC's bus master stop, which no other family asks for.
+            0x24 if value & 1 << 29 != 0 && state.stop_ack => value | 1 << 28,
+            _ => value,
+        })
     }
     fn write32(&mut self, register: u32, value: u32) -> Result<(), power::AccessError> {
         let mut state = self.operation(Op::Write(register, value))?;
