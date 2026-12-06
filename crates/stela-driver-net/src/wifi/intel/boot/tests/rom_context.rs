@@ -236,6 +236,13 @@ fn an_integrated_ax201_reaches_ltr_through_its_peripheral_registers() {
     };
     assert!(after(0x0348c, 0xf));
     assert!(after(0x03480, 0x88fa88fa));
+    // Without a vector, UREG_CHICK takes MSI mode before the ROM starts.
+    let written = |address: u32| {
+        ops.iter()
+            .position(|op| *op == Op::Write(0x444, address | 3 << 24))
+    };
+    assert!(after(0x05c00, 1 << 24));
+    assert!(written(0x05c00) < written(0x05c44));
 }
 
 #[test]

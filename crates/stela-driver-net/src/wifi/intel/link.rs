@@ -111,6 +111,24 @@ pub enum Error {
 }
 
 impl Error {
+    /// The register a failed access or wait of the function's boot names.
+    fn register(&self) -> Option<u32> {
+        use super::power::Error as Power;
+        match self {
+            Self::Boot(
+                boot::Error::FailedRead { register, .. }
+                | boot::Error::Rejected { register }
+                | boot::Error::Timeout { register }
+                | boot::Error::Power(
+                    Power::FailedRead { register, .. }
+                    | Power::Rejected { register, .. }
+                    | Power::Timeout { register, .. },
+                ),
+            ) => Some(*register),
+            _ => None,
+        }
+    }
+
     /// Whether another boot may help: not what the host itself refused.
     fn restartable(&self) -> bool {
         !matches!(
@@ -416,6 +434,14 @@ pub struct Wifi<Q: BootIo, B: BiosIo> {
     /// Where this firmware keeps its error logs.
     tables: Tables,
     restart: Restart<Q, B>,
+    /// When attach handed this over, and how long after that its first poll
+    /// came.
+    attached_us: u64,
+    first_poll_ms: Option<u64>,
+    /// [`RomBoot::restocked`] at the latest poll of a ROM boot.
+    alive_interrupt: bool,
+    /// The first failure, which a restart's own replaces in `error`.
+    first_failure: Option<String>,
 }
 
 /// The legacy rate bits `LegacyPeer` takes for the 500 kb/s rate units of a
@@ -459,7 +485,15 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
     /// own ACPI companion and the boot's captured variables.
     pub unsafe fn new(boot: RomBoot<'static, Q>, inputs: Inputs<B>) -> Station<Q, B> {
         let vector = boot.vector();
-        let deadline = inputs.clock.deadline(ALIVE_TIMEOUT_US);
+        // Linux waits for ALIVE as it starts firmware. Attach returns at once
+        // and the network that takes the link polls it once the PC's other
+        // devices and GPUs run, 11 s later on lecionder's AX201 (8086:43f0):
+        // the first poll gave firmware its receive buffers and found the
+        // deadline passed before ALIVE could arrive in one. The AX200 family's
+        // deadline starts at its first poll. The others keep theirs from
+        // here: an AX210 or AX211 polled late boots a second time and joins.
+        let deadline =
+            (boot.family() != Family::Ax200).then(|| inputs.clock.deadline(ALIVE_TIMEOUT_US));
         let (io, profile, domain, entries) = boot.restart_inputs();
         let restart = Restart {
             io,
@@ -487,7 +521,7 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
             bios: Some(inputs.bios),
             database: Some(inputs.database),
             network: inputs.network.clone(),
-            deadline: Some(deadline),
+            deadline,
             beacons: None,
             selected: None,
             client: station::Client::new(unassigned()),
@@ -498,6 +532,10 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
             reported: false,
             tables: Tables::default(),
             restart,
+            attached_us: inputs.clock.now_us(),
+            first_poll_ms: None,
+            alive_interrupt: false,
+            first_failure: None,
         };
         Keeper::keep(wifi, inputs.network, inputs.entropy, inputs.clock)
     }
@@ -515,6 +553,27 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
         };
         self.restart.top_failed |= fatal & interrupts::INT_TOP_FATAL != 0;
         fatal != 0
+    }
+
+    /// Keep what a CNVi function's first failure, at `stage`, was and what its
+    /// registers hold, before a restart stops and resets it.
+    fn keep_first_failure(&mut self, stage: &'static str, error: &Error) {
+        /// Enough for any register failure; a firmware log is in `error`.
+        const TEXT: usize = 160;
+        if self.first_failure.is_some() || !self.restart.profile.cnvi_bring_up() {
+            return;
+        }
+        let text: String = format!("{error:?}").chars().take(TEXT).collect();
+        let register = error
+            .register()
+            .map_or_else(|| String::from("none"), |register| format!("{register:#x}"));
+        let registers = super::power::snapshot(&mut self.restart.io);
+        let after = self.clock.now_us().saturating_sub(self.attached_us) / 1000;
+        self.first_failure = Some(format!(
+            "[stage={stage} error={text} register={register} {registers} alive_interrupt={} \
+             vector={} after_ms={after}]",
+            self.alive_interrupt, self.vector,
+        ));
     }
 
     /// `iwl_trans_restart_wk`, each attempt a reprobe: stop what the failed
@@ -737,23 +796,34 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
             }};
         }
         match stage {
-            Stage::Rom(mut boot) => match boot.poll() {
-                Ok(Some(alive)) => {
-                    self.tables = Tables::of(&alive);
-                    // SAFETY: forwarded from `poll`.
-                    match unsafe { boot.begin_pnvm(self.firmware, self.observations, pages) } {
-                        Ok(PnvmProgress::Skipped | PnvmProgress::Observed) => Ok(self.nvm(*boot)),
-                        Ok(PnvmProgress::Waiting) => {
-                            self.deadline = Some(self.clock.deadline(PNVM_TIMEOUT_US));
-                            Ok(Stage::Pnvm(boot))
-                        }
-                        Err(error) => Err((Error::Boot(error), boot)),
-                    }
+            Stage::Rom(mut boot) => {
+                if self.deadline.is_none() {
+                    self.deadline = Some(self.clock.deadline(ALIVE_TIMEOUT_US));
                 }
-                Ok(None) if self.expired() => Err((Error::Timeout("ALIVE"), boot)),
-                Ok(None) => Ok(Stage::Rom(boot)),
-                Err(error) => Err((Error::Boot(error), boot)),
-            },
+                let polled = boot.poll();
+                if polled.is_ok() {
+                    self.alive_interrupt = boot.restocked();
+                }
+                match polled {
+                    Ok(Some(alive)) => {
+                        self.tables = Tables::of(&alive);
+                        // SAFETY: forwarded from `poll`.
+                        match unsafe { boot.begin_pnvm(self.firmware, self.observations, pages) } {
+                            Ok(PnvmProgress::Skipped | PnvmProgress::Observed) => {
+                                Ok(self.nvm(*boot))
+                            }
+                            Ok(PnvmProgress::Waiting) => {
+                                self.deadline = Some(self.clock.deadline(PNVM_TIMEOUT_US));
+                                Ok(Stage::Pnvm(boot))
+                            }
+                            Err(error) => Err((Error::Boot(error), boot)),
+                        }
+                    }
+                    Ok(None) if self.expired() => Err((Error::Timeout("ALIVE"), boot)),
+                    Ok(None) => Ok(Stage::Rom(boot)),
+                    Err(error) => Err((Error::Boot(error), boot)),
+                }
+            }
             Stage::Pnvm(mut boot) => match boot.poll_pnvm() {
                 Ok(PnvmProgress::Observed | PnvmProgress::Skipped) => Ok(self.nvm(*boot)),
                 Ok(PnvmProgress::Waiting) if self.expired() => Err((Error::Timeout("PNVM"), boot)),

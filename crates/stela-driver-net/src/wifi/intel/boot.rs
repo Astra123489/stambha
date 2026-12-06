@@ -743,6 +743,11 @@ impl<'a, Q: BootIo> RomBoot<'a, Q> {
         self.write(8, u32::MAX)?;
         if self.vector {
             self.route_interrupts()?;
+        } else if self.profile.family() == Family::Ax200 && self.profile.platform().integrated {
+            // `iwl_pcie_conf_msix_hw` without MSI-X, whose causes the polls
+            // read from CSR_INT. Every other function keeps the mode its
+            // reset left.
+            self.prph_write(interrupts::UREG_CHICK, interrupts::MSI_ENABLE)?;
         }
         // iwl_mvm_nic_config returns immediately on AX210: CSR0 becomes the
         // context-v2 boot control, never the old PHY configuration fields.
@@ -852,6 +857,11 @@ impl<'a, Q: BootIo> RomBoot<'a, Q> {
         let family = self.profile.family();
         let reported = interrupts::take(self.io(), family).map_err(Error::Access)?;
         Ok(causes | reported)
+    }
+    /// Whether firmware's ALIVE interrupt came and its receive buffers went
+    /// out, which the ALIVE notification needs.
+    pub(crate) fn restocked(&self) -> bool {
+        self.state != State::Published
     }
     /// Whether the function's first MSI-X vector reaches the host.
     pub(crate) fn vector(&self) -> bool {
