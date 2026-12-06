@@ -643,7 +643,7 @@ impl Selection {
 
 /// The files a PC with these PCI functions needs. USB Bluetooth controllers
 /// and Ethernet adapters are not on PCI before the boot's own USB stack
-/// runs, so their files, about 2 MB in all, are always selected.
+/// runs, so their files, about 6.4 MB in all, are always selected.
 pub fn select(functions: &[Pci]) -> Selection {
     select_for(functions, Ports::BUILT)
 }

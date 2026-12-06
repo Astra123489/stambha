@@ -585,6 +585,59 @@ pub const INTEL_RSA: &[Recipe] = &[
         license: &INTEL_LICENSE,
         consumer: Consumer::IntelRsa,
     },
+    // Jefferson Peak's, the Wireless-AC 9560/9462 (8087:0aaa, variant
+    // 0x11, hardware revision 0x10, firmware revision 1), which italiano's
+    // i7-8560U asked for (0.6.5 test 4, 2026-12-06): with none its
+    // controller stayed in its boot loader and the guest had the model.
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: INTEL_RSA_REVISION,
+            member: "intel/ibt-17-16-1.sfi",
+            length: 653852,
+            sha256: "a47758dcf9091bd09779127f64cf105d5f3f85fc8aff251fabf0d5c27e088224",
+        },
+        license: &INTEL_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: INTEL_RSA_REVISION,
+            member: "intel/ibt-17-16-1.ddc",
+            length: 14,
+            sha256: "a251dac7382530032a8e74460edc5e22212437f70c5f57be101fb19e637aa5a8",
+        },
+        license: &INTEL_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
+    // The AX201's (8087:0026, variant 0x13), which lecionder's i7-11800H
+    // and YTBrokenPC183 asked for (2026-11-25 to 11-30); linux-firmware has
+    // it at the TLV files' revision, not at the one above, and links the
+    // AX201's other loader names to it ([`select_intel_rsa`]). Its DDC is
+    // ibt-0040-0041's, byte for byte.
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-19-0-4.sfi",
+            length: 801412,
+            sha256: "2e6a2027b9eeb3aa94255f10752bb828077739104b8be6769c7500322edddfd6",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-19-0-4.ddc",
+            length: 9,
+            sha256: "fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
 ];
 
 /// At [`WIFI_FIRMWARE_REVISION`], Intel's license file lives under `LICENSES/`
@@ -613,6 +666,80 @@ pub const INTEL_TLV: &[Recipe] = &[
             source: LINUX_FIRMWARE,
             revision: WIFI_FIRMWARE_REVISION,
             member: "intel/ibt-0040-0041.ddc",
+            length: 9,
+            sha256: "fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    // Meteor Lake's core (Magnetor) with the AX211's Garfield Peak radio
+    // (8087:0033), which cranberry314's Core Ultra 5 125H asked for
+    // (2026-12-05); its DDC is ibt-0040-0041's, byte for byte.
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-0180-0041.sfi",
+            length: 826428,
+            sha256: "0e925583b92c63915fb38246d2ef312a0c3152f18a97a3ab914fda0555848fc7",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-0180-0041.ddc",
+            length: 9,
+            sha256: "fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    // Arrow Lake's BlazarU core with the Wi-Fi 7 Fillmore Peak radio
+    // (8087:0037), which a Core Ultra 9 285H asked for (2026-12-05).
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-0093-0291.sfi",
+            length: 985652,
+            sha256: "2b4671c49992845877541e0d780bff77ea6f6a02134b5503d1b4531367397f0f",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-0093-0291.ddc",
+            length: 4,
+            sha256: "e0fb10fe29f60607d6507ced3f697492d9611f62c4765feaee59c4bd4101d3e7",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    // The file linux-firmware links ibt-1040-4150 to, which an AX201-class
+    // controller (8087:0026) asked for by that name in someone12345656657's
+    // boot (2026-12-02) ([`select_intel_tlv`]): ibt-0040-0041's bytes.
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-1040-0041.sfi",
+            length: 721052,
+            sha256: "f14d059858623283f9e1bca3c9f5c5edc272cf538959d8f194327e3a9af5a75a",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-1040-0041.ddc",
             length: 9,
             sha256: "fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077",
         },
@@ -1755,10 +1882,28 @@ fn select_intel_rsa(request: &Request) -> Option<&'static Recipe> {
     {
         return None;
     }
-    // These filenames are selected only by observed variant0x14/hw1/fw3.
-    // Keep every other exact boot-loader field verbatim in the manifest.
+    // The boot loader's variant, hardware revision and firmware revision
+    // name the file, as btintel names it for variants 0x11-0x14
+    // (`ibt-<variant>-<hardware>-<firmware>`, decimal); only a pinned
+    // file answers. Keep every other exact boot-loader field verbatim in
+    // the manifest.
     let fields: Vec<_> = request.target.revision.split(':').collect();
-    if fields.len() != 11 || fields[..4] != ["37", "14", "01", "03"] {
+    if fields.len() != 11 || fields[0] != "37" {
+        return None;
+    }
+    let [variant, hardware, firmware] = [fields[1], fields[2], fields[3]].map(|field| {
+        hex_field(field, 2)
+            .then(|| u8::from_str_radix(field, 16).ok())
+            .flatten()
+    });
+    let (Some(variant @ 0x11..=0x14), Some(hardware), Some(firmware)) =
+        (variant, hardware, firmware)
+    else {
+        return None;
+    };
+    let stem = format!("intel/ibt-{variant}-{hardware}-{firmware}");
+    let suffix = request.name.strip_prefix(stem.as_str())?;
+    if !matches!(suffix, ".sfi" | ".ddc") {
         return None;
     }
     for (field, (prefix, count, digits)) in fields[4..].iter().zip([
@@ -1775,8 +1920,16 @@ fn select_intel_rsa(request: &Request) -> Option<&'static Recipe> {
             return None;
         }
     }
+    // linux-firmware's WHENCE links the AX201's other loader names to
+    // ibt-19-0-4, as Linux loads them.
+    let member = match stem.as_str() {
+        "intel/ibt-19-0-0" | "intel/ibt-19-0-1" | "intel/ibt-19-0-3" | "intel/ibt-19-16-4"
+        | "intel/ibt-19-32-0" | "intel/ibt-19-32-1" | "intel/ibt-19-32-4"
+        | "intel/ibt-19-240-1" | "intel/ibt-19-240-4" => format!("intel/ibt-19-0-4{suffix}"),
+        _ => request.name.clone(),
+    };
     INTEL_RSA.iter().find(|recipe| {
-        recipe.image.member == request.name && matches!(recipe.consumer, Consumer::IntelRsa)
+        recipe.image.member == member && matches!(recipe.consumer, Consumer::IntelRsa)
     })
 }
 
@@ -1787,7 +1940,9 @@ fn select_intel_tlv(request: &Request) -> Option<&'static Recipe> {
         || usb[1] != "8087"
         || !matches!(
             usb[2],
-            "0032" | "0033" | "0035" | "0036" | "0037" | "0038" | "0039" | "0040"
+            // The AX201's ID answers TLV on newer platforms, as btusb's
+            // combined setup reads it.
+            "0026" | "0032" | "0033" | "0035" | "0036" | "0037" | "0038" | "0039" | "0040"
         )
         || !hex_field(usb[3], 4)
     {
@@ -1797,8 +1952,15 @@ fn select_intel_tlv(request: &Request) -> Option<&'static Recipe> {
     if !hex_field(digest, 64) {
         return None;
     }
+    // linux-firmware's WHENCE links this name to ibt-1040-0041, as Linux
+    // loads it.
+    let member = match request.name.as_str() {
+        "intel/ibt-1040-4150.sfi" => "intel/ibt-1040-0041.sfi",
+        "intel/ibt-1040-4150.ddc" => "intel/ibt-1040-0041.ddc",
+        name => name,
+    };
     INTEL_TLV.iter().find(|recipe| {
-        recipe.image.member == request.name && matches!(recipe.consumer, Consumer::IntelTlv)
+        recipe.image.member == member && matches!(recipe.consumer, Consumer::IntelTlv)
     })
 }
 
@@ -2731,6 +2893,97 @@ mod tests {
             *changed_value.pointer_mut(pointer).unwrap() = serde_json::json!(changed);
             let changed = Inventory::parse(&serde_json::to_vec(&changed_value).unwrap()).unwrap();
             assert!(Plan::select(&changed).is_err());
+        }
+    }
+
+    /// The Intel Bluetooth requests testers' boots logged with no pinned
+    /// source, word for word: italiano's Wireless-AC 9560 (0.6.5 test 4,
+    /// 2026-12-06), cranberry314's Meteor Lake AX211 and a Core Ultra 9
+    /// 285H's Arrow Lake radio (2026-12-05), lecionder's AX201 (2026-11-30)
+    /// and someone12345656657's AX201-class TLV controller, which asked for
+    /// a name WHENCE links (2026-12-02). Each is answered, at its file's
+    /// pinned revision, a linked name by its file. The boot loader's fields
+    /// name the legacy file: a revision of the loader naming another, a
+    /// variant btintel names otherwise, or a field that is no hex byte is
+    /// answered by none.
+    #[test]
+    fn intel_bluetooth_requests_testers_logged_are_answered() {
+        let rsa = "37:11:10:01:dev-0002:otp-10-13-00:key-00-01:locks-01-01-00:min-01-0a-0e:loader-2a-34-0f-00:unlock-00";
+        let ax201 = "37:13:00:04:dev-0002:otp-11-11-00:key-00-01:locks-01-01-00:min-01-0a-0e:loader-00-1e-12-00:unlock-00";
+        let meteor =
+            "tlv-v1:sha256:225d3fc768595367dc55ac5ed88fb66c87eaf71845f7952ad7f6aefae1ff5709";
+        let arrow =
+            "tlv-v1:sha256:fe9a0f686bf660164d25edaef41ee47a746a38190f3415ef58e01b5b51687b99";
+        let linked =
+            "tlv-v1:sha256:4cb24209ab1847ed8274cb04f228415479a2701183bd4889e85bb0ed1cf4425a";
+        let request = |name: &str, driver: &str, hardware: &str, revision: &str, minimum: usize| {
+            serde_json::json!({"name":name,"target":{"driver":driver,"hardware":hardware,
+                "revision":revision,"board":null},"minimum_bytes":minimum})
+        };
+        let rsa_driver = "intel-bluetooth-usb-rsa";
+        let tlv_driver = "intel-bluetooth-usb-tlv";
+        let value = serde_json::json!({"schema":1,"complete":true,"requirements":[
+            request("intel/ibt-17-16-1.sfi", rsa_driver, "usb:8087:0aaa:0002", rsa, 645),
+            request("intel/ibt-17-16-1.ddc", rsa_driver, "usb:8087:0aaa:0002", rsa, 3),
+            request("intel/ibt-0180-0041.sfi", tlv_driver, "usb:8087:0033:0000", meteor, 965),
+            request("intel/ibt-0180-0041.ddc", tlv_driver, "usb:8087:0033:0000", meteor, 3),
+            request("intel/ibt-0093-0291.sfi", tlv_driver, "usb:8087:0037:0000", arrow, 965),
+            request("intel/ibt-0093-0291.ddc", tlv_driver, "usb:8087:0037:0000", arrow, 3),
+            request("intel/ibt-19-0-4.sfi", rsa_driver, "usb:8087:0026:0002", ax201, 645),
+            request("intel/ibt-19-0-4.ddc", rsa_driver, "usb:8087:0026:0002", ax201, 3),
+            request("intel/ibt-1040-4150.sfi", tlv_driver, "usb:8087:0026:0002", linked, 965),
+            request("intel/ibt-1040-4150.ddc", tlv_driver, "usb:8087:0026:0002", linked, 3),
+        ]});
+        let observed = Inventory::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let plan = Plan::select(&observed).unwrap();
+        let chosen: Vec<_> = plan
+            .selections()
+            .iter()
+            .map(|s| {
+                (
+                    s.recipe.image.member,
+                    s.recipe.image.length,
+                    s.recipe.image.revision,
+                )
+            })
+            .collect();
+        assert_eq!(
+            chosen,
+            [
+                ("intel/ibt-17-16-1.sfi", 653852, INTEL_RSA_REVISION),
+                ("intel/ibt-17-16-1.ddc", 14, INTEL_RSA_REVISION),
+                ("intel/ibt-0180-0041.sfi", 826428, WIFI_FIRMWARE_REVISION),
+                ("intel/ibt-0180-0041.ddc", 9, WIFI_FIRMWARE_REVISION),
+                ("intel/ibt-0093-0291.sfi", 985652, WIFI_FIRMWARE_REVISION),
+                ("intel/ibt-0093-0291.ddc", 4, WIFI_FIRMWARE_REVISION),
+                ("intel/ibt-19-0-4.sfi", 801412, WIFI_FIRMWARE_REVISION),
+                ("intel/ibt-19-0-4.ddc", 9, WIFI_FIRMWARE_REVISION),
+                ("intel/ibt-1040-0041.sfi", 721052, WIFI_FIRMWARE_REVISION),
+                ("intel/ibt-1040-0041.ddc", 9, WIFI_FIRMWARE_REVISION),
+            ]
+        );
+        // Another AX201 loader name WHENCE links: the same file.
+        let mut other = value.clone();
+        other["requirements"][6]["name"] = serde_json::json!("intel/ibt-19-32-4.sfi");
+        other["requirements"][6]["target"]["revision"] =
+            serde_json::json!(ax201.replacen("37:13:00:04", "37:13:20:04", 1));
+        let other = Inventory::parse(&serde_json::to_vec(&other).unwrap()).unwrap();
+        let plan = Plan::select(&other).unwrap();
+        assert_eq!(
+            plan.selections()[6].recipe.image.member,
+            "intel/ibt-19-0-4.sfi"
+        );
+        for revision in [
+            rsa.replacen("37:11:10:01", "37:11:10:02", 1),
+            rsa.replacen("37:11:10:01", "37:11:00:01", 1),
+            rsa.replacen("37:11:10:01", "37:0b:10:01", 1),
+            rsa.replacen("37:11:10:01", "37:11:1g:01", 1),
+            rsa.replacen("37:11:10:01", "38:11:10:01", 1),
+        ] {
+            let mut changed = value.clone();
+            changed["requirements"][0]["target"]["revision"] = serde_json::json!(revision);
+            let changed = Inventory::parse(&serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert!(Plan::select(&changed).is_err(), "{revision}");
         }
     }
 
