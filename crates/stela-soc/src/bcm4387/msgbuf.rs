@@ -42,6 +42,13 @@ pub const SHARED_BYTES: u32 = 0x2000;
 
 pub const SHARED_VERSION: u32 = 7;
 const SHARED_DMA_INDEX: u32 = 0x1_0000;
+/// Device wake in band, with no GPIO for it (DHD's
+/// `PCIE_SHARED_INBAND_DS` and `PCIE_SHARED_NO_OOB_DW`): without the first,
+/// `createFirmwarePCIeIPC` wants a `function-device_wake` on the root port
+/// (0xfffffe0008f521d4..0x...8f52208), which no M2 Mac has, and fails
+/// ("device wake GPIO not available, and inband device wake not supported
+/// by endpoint, bailing").
+const SHARED_INBAND_WAKE: u32 = 0x4000_0000 | 0x2000_0000;
 const MAX_FLOWRINGS: u16 = 40;
 /// Common submission rings: control and receive-buffer post.
 const H2D_COMMON: u16 = 2;
@@ -50,8 +57,12 @@ const H2D_COMMON: u16 = 2;
 const D2H_COMMON: u16 = 3;
 const D2H_EXTRA: u16 = 4;
 
-/// The common rings: (id, items, item bytes), version 7 sizes
-/// (`msgbuf.h`; v7 completions are 24 and 40 bytes).
+/// The common rings' (items, item bytes) as the firmware first has them,
+/// version 7 sizes (`msgbuf.h`; v7 completions are 24 and 40 bytes). The
+/// host's own replace them: Apple's writes each ring's items, item bytes
+/// and address into its `ring_mem` (`fillRingEndpointMemory`,
+/// 0xfffffe0008f5471c), 128 items for the control rings and 256 for the
+/// others by default (`createStaticRings`, 0x...8f53538).
 const CONTROL_SUBMIT: (u16, u16) = (64, 40);
 const RXPOST: (u16, u16) = (512, 32);
 const CONTROL_COMPLETE: (u16, u16) = (64, 24);
@@ -86,7 +97,33 @@ mod kind {
     pub const D2H_RING_CREATE: u8 = 0x1c;
     pub const H2D_RING_CREATE_CMPLT: u8 = 0x1d;
     pub const D2H_RING_CREATE_CMPLT: u8 = 0x1e;
+    /// Mailbox data as version 7 sends it, on the control rings
+    /// (`fillControlSubmitRing`, 0xfffffe0008f53e00, the data at 8;
+    /// `drainControlCompleteRing`, 0x...8f551ec, at 12).
+    pub const H2D_MAILBOX: u8 = 0x23;
+    pub const D2H_MAILBOX: u8 = 0x24;
+    /// The host's time synchronization: a buffer for the firmware's
+    /// timestamps, and a timestamp of its own (0x...8f541f0, 0x...8f53f14)
+    /// with its completion (0x...8f55968).
+    pub const TIMESTAMP_BUF_POST: u8 = 0x25;
+    pub const HOST_TIMESTAMP: u8 = 0x26;
+    pub const HOST_TIMESTAMP_CMPLT: u8 = 0x27;
+    /// The deletion of a dynamic ring (0x...8f5f364, 0x...8f5f9c4).
+    pub const H2D_RING_DELETE: u8 = 0x2b;
+    pub const D2H_RING_DELETE: u8 = 0x2c;
+    pub const H2D_RING_DELETE_CMPLT: u8 = 0x2d;
+    pub const D2H_RING_DELETE_CMPLT: u8 = 0x2e;
 }
+
+/// The phase bit of a completion's flags (byte 2): set on a ring's first
+/// lap and changed on each next one. Apple's host files a fault for a
+/// control completion whose phase is not its ring's
+/// (`drainControlCompleteRing`, 0xfffffe0008f54940) and drops a receive
+/// completion's packet (`rxCompRingDrain`, 0x...8f20be8); its rings start
+/// at 1 (0x...8f72564) and change on their wrap (0x...8f728ac).
+const PHASE: u8 = 0x80;
+/// The longest message the model reads fields of: a transmit post.
+const MESSAGE_BYTES: usize = 48;
 
 /// Completion rings, by D2H index.
 const D2H_CONTROL: usize = 0;
@@ -157,6 +194,8 @@ struct Ring {
     /// completion ring.
     index: u16,
     active: bool,
+    /// A completion ring on an even lap: its items' phase bit is clear.
+    even_lap: bool,
     /// A ring of Apple's own (a debug submission ring) whose items the
     /// model takes and drops.
     sink: bool,
@@ -294,7 +333,11 @@ impl Dongle {
         self.base = base;
         let at = |offset: u32| base + offset;
         let mut shared = vec![0u8; 0x100];
-        put32(&mut shared, 0x00, SHARED_VERSION | SHARED_DMA_INDEX);
+        put32(
+            &mut shared,
+            0x00,
+            SHARED_VERSION | SHARED_DMA_INDEX | SHARED_INBAND_WAKE,
+        );
         put32(&mut shared, 0x14, at(CONSOLE));
         // `max_host_rxbufs` and `dma_rxoffset`.
         put16(&mut shared, 0x22, RXPOST.0);
@@ -435,9 +478,17 @@ impl Dongle {
         }
     }
 
-    /// A common ring's host address from its `ring_mem` (offset 8).
-    fn ring_base(&mut self, ram: &RamView<'_>, common: usize) -> u64 {
-        ram.read64(self.base + RING_MEM + common as u32 * 16 + 8)
+    /// A common ring as the host set it up in its `ring_mem`: items at 4,
+    /// item bytes at 6, the host address at 8. One with no items or no item
+    /// bytes is not set up, as one with no address.
+    fn common_ring(&self, ram: &RamView<'_>, common: usize, ring: &mut Ring) {
+        let at = self.base + RING_MEM + common as u32 * 16;
+        let size = ram.read32(at + 4);
+        (ring.items, ring.item_bytes) = (size as u16, (size >> 16) as u16);
+        ring.base = match ring.items == 0 || ring.item_bytes == 0 {
+            true => 0,
+            false => ram.read64(at + 8),
+        };
     }
 
     fn drain(
@@ -448,7 +499,7 @@ impl Dongle {
     ) -> Result<(), Refusal> {
         let mut ring = self.h2d[&id];
         if id < H2D_COMMON {
-            ring.base = self.ring_base(ram, usize::from(id));
+            self.common_ring(ram, usize::from(id), &mut ring);
         }
         if !ring.active || ring.base == 0 {
             return Ok(());
@@ -463,12 +514,15 @@ impl Dongle {
                 items = ring.items
             ));
         }
-        let mut item = vec![0u8; usize::from(ring.item_bytes)];
+        // Room for every field the model reads, however short the host's
+        // items are.
+        let bytes = usize::from(ring.item_bytes);
+        let mut item = vec![0u8; bytes.max(MESSAGE_BYTES)];
         let mut taken = 0;
         while ring.index != write && taken < ring.items {
             host.read(
                 ring.base + u64::from(ring.index) * u64::from(ring.item_bytes),
-                &mut item,
+                &mut item[..bytes],
             )?;
             ring.index = (ring.index + 1) % ring.items;
             taken += 1;
@@ -531,9 +585,8 @@ impl Dongle {
                         base: get64(item, 32),
                         items: get16(item, 28),
                         item_bytes: get16(item, 30),
-                        index: 0,
                         active: true,
-                        sink: false,
+                        ..Ring::default()
                     },
                 );
                 self.log.push(format!(
@@ -591,9 +644,9 @@ impl Dongle {
                                 base: get64(item, 16),
                                 items,
                                 item_bytes: bytes,
-                                index: 0,
                                 active: true,
                                 sink: true,
+                                ..Ring::default()
                             },
                         );
                     }
@@ -613,6 +666,36 @@ impl Dongle {
                 put16(&mut done, 10, id);
                 self.outbox.push_back((D2H_CONTROL, done));
             }
+            kind::H2D_RING_DELETE | kind::D2H_RING_DELETE => {
+                let id = get16(item, 8);
+                let reply = if item[0] == kind::H2D_RING_DELETE {
+                    if id >= H2D_COMMON {
+                        self.h2d.remove(&id);
+                    }
+                    kind::H2D_RING_DELETE_CMPLT
+                } else {
+                    kind::D2H_RING_DELETE_CMPLT
+                };
+                let mut done = header(reply, request);
+                put16(&mut done, 10, id);
+                self.outbox.push_back((D2H_CONTROL, done));
+            }
+            kind::H2D_MAILBOX => {
+                let data = get32(item, 8);
+                self.log.push(format!("WLAN host mailbox data {data:#x}\n"));
+                // D3 inform wants its acknowledgement; the chip never
+                // sleeps, so the rest asks nothing of it.
+                if data & 1 != 0 {
+                    let mut ack = header(kind::D2H_MAILBOX, 0);
+                    put32(&mut ack, 12, 1);
+                    self.outbox.push_back((D2H_CONTROL, ack));
+                }
+            }
+            // The firmware's own timestamps are never sent.
+            kind::TIMESTAMP_BUF_POST => {}
+            kind::HOST_TIMESTAMP => self
+                .outbox
+                .push_back((D2H_CONTROL, header(kind::HOST_TIMESTAMP_CMPLT, request))),
             other => {
                 let name = format!("message {other:#04x}");
                 if !self.unknown.contains(&name) {
@@ -1071,21 +1154,31 @@ impl Dongle {
             }
             let mut ring = self.d2h[index];
             if index < usize::from(D2H_COMMON) {
-                ring.base = self.ring_base(ram, usize::from(H2D_COMMON) + index);
+                self.common_ring(ram, usize::from(H2D_COMMON) + index, &mut ring);
+            }
+            if ring.base == 0 {
+                blocked[index] = true;
+                kept.push_back((index, message));
+                continue;
             }
             let read_at = self.index_address(ram, 0x2c, D2H_R, index);
             let read = self.read_index(ram, read_at, host)?;
             let next = (ring.index + 1) % ring.items;
-            if ring.base == 0 || next == read {
+            if next == read {
                 blocked[index] = true;
                 kept.push_back((index, message));
                 continue;
+            }
+            match ring.even_lap {
+                true => message[2] &= !PHASE,
+                false => message[2] |= PHASE,
             }
             message.resize(usize::from(ring.item_bytes), 0);
             host.write(
                 ring.base + u64::from(ring.index) * u64::from(ring.item_bytes),
                 &message,
             )?;
+            ring.even_lap ^= next == 0;
             ring.index = next;
             self.d2h[index] = ring;
             written[index] = true;

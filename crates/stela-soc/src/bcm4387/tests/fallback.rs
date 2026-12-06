@@ -108,14 +108,14 @@ fn an_unanswerable_message_falls_back_and_unjoins_the_guest() {
     let _ = host.events();
     // A message type the model has no answer for.
     let mut odd = vec![0u8; 40];
-    odd[0] = 0x26;
+    odd[0] = 0x30;
     host.control(&odd);
     host.doorbell();
     assert!(!host.chip.active());
     assert!(!host.chip.linked());
     let log = host.chip.take_trace().concat();
     assert!(
-        log.contains("WIFI NATIVE fallback: macOS's Wi-Fi driver sent message 0x26"),
+        log.contains("WIFI NATIVE fallback: macOS's Wi-Fi driver sent message 0x30"),
         "{log}"
     );
     let kinds: Vec<u32> = host.events().iter().map(|event| event.kind).collect();
@@ -132,7 +132,7 @@ fn an_unanswerable_message_falls_back_and_unjoins_the_guest() {
     host.chip.fail(String::from("later"));
     assert_eq!(
         host.chip.fallback(),
-        Some("macOS's Wi-Fi driver sent message 0x26, which the chip model cannot answer")
+        Some("macOS's Wi-Fi driver sent message 0x30, which the chip model cannot answer")
     );
 }
 

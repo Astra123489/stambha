@@ -40,7 +40,8 @@ const RINGS: [u64; 5] = [
     HOST + 0x15000,
     HOST + 0x20000,
 ];
-const ITEMS: [(u16, u16); 5] = [(64, 40), (512, 32), (64, 24), (512, 24), (512, 40)];
+/// The rings as Apple's driver sizes them (`createStaticRings`).
+const ITEMS: [(u16, u16); 5] = [(128, 40), (256, 32), (128, 24), (256, 24), (256, 40)];
 const IOCTL_IN: u64 = HOST + 0x40000;
 const IOCTL_OUT: u64 = HOST + 0x41000;
 const EVENTS: u64 = HOST + 0x42000;
@@ -53,6 +54,9 @@ struct Host {
     memory: Memory,
     h2d_write: [u16; 8],
     d2h_read: [u16; 8],
+    /// The phase bit each completion ring's next item has, as Apple's
+    /// `AppleBCMWLANPCIeCompletionRing` keeps it.
+    d2h_phase: [u8; 8],
     request: u32,
 }
 
@@ -63,6 +67,7 @@ impl Host {
             memory: Memory(vec![0; 0x80000]),
             h2d_write: [0; 8],
             d2h_read: [0; 8],
+            d2h_phase: [0x80; 8],
             request: 0x100,
         }
     }
@@ -155,14 +160,15 @@ impl Host {
         shared
     }
 
-    /// Give the rings their memory and the index arrays their addresses.
+    /// Give the rings their sizes and memory (`fillRingEndpointMemory`) and
+    /// the index arrays their addresses (`initRingInfo`).
     fn rings(&mut self, shared: u32) {
         let info = self.r2(shared + 0x30);
         let memory = self.r2(info);
         for (index, base) in RINGS.into_iter().enumerate() {
             let at = memory + index as u32 * 16;
-            assert_eq!(self.r2(at + 4) & 0xffff, u32::from(ITEMS[index].0));
-            assert_eq!(self.r2(at + 4) >> 16, u32::from(ITEMS[index].1));
+            let (items, bytes) = ITEMS[index];
+            self.w2(at + 4, u32::from(items) | u32::from(bytes) << 16);
             self.w2_64(at + 8, base);
         }
         self.w2_64(info + 0x14, H2D_W);
@@ -184,7 +190,7 @@ impl Host {
     }
 
     fn control(&mut self, message: &[u8]) {
-        self.submit(0, RINGS[0], 64, 40, message);
+        self.submit(0, RINGS[0], ITEMS[0].0, ITEMS[0].1, message);
     }
 
     fn doorbell(&mut self) {
@@ -202,8 +208,16 @@ impl Host {
             let mut item = vec![0u8; usize::from(bytes)];
             let at = RINGS[2 + index] + u64::from(self.d2h_read[index]) * u64::from(bytes);
             self.memory.read(at, &mut item).unwrap();
+            assert_eq!(
+                item[2] & 0x80,
+                self.d2h_phase[index],
+                "phase bit out of sync"
+            );
             out.push(item);
             self.d2h_read[index] = (self.d2h_read[index] + 1) % items;
+            if self.d2h_read[index] == 0 {
+                self.d2h_phase[index] ^= 0x80;
+            }
         }
         let value = u32::from(self.d2h_read[index]);
         self.put(D2H_R + 4 * index as u64, &value.to_le_bytes());
@@ -258,6 +272,11 @@ fn the_chip_identifies_takes_its_firmware_and_publishes_its_shared_structure() {
     let shared = host.boot();
     assert_eq!(host.r2(shared) & 0xff, SHARED_VERSION);
     assert_ne!(host.r2(shared) & 0x1_0000, 0, "DMA'd indices");
+    assert_eq!(
+        host.r2(shared) & 0x6000_0000,
+        0x6000_0000,
+        "device wake in band: no M2 Mac has its GPIO"
+    );
     assert!(!host.chip.interrupt(), "masked until the host unmasks");
     host.w0(0x2c34, u32::MAX);
     assert!(host.chip.interrupt(), "the boot doorbell");
@@ -317,8 +336,59 @@ fn halting_the_arm_core_stops_the_firmware_and_the_next_run_starts_it_anew() {
     // host's indices starting from zero.
     host.h2d_write = [0; 8];
     host.d2h_read = [0; 8];
+    host.d2h_phase = [0x80; 8];
     host.memory.0[..0x400].fill(0);
     host.rings(again);
+    assert_eq!(host.ioctl(262, b"cur_etheraddr\0", 6), (0, MAC.to_vec()));
+}
+
+/// The rings have the sizes the host wrote, and each completion the phase
+/// of its ring's lap, over several laps of both control rings.
+#[test]
+fn the_rings_wrap_where_the_host_ends_them_and_change_phase_there() {
+    let mut host = Host::new();
+    let shared = host.boot();
+    host.rings(shared);
+    for _ in 0..3 * ITEMS[0].0 {
+        assert_eq!(host.ioctl(262, b"cur_etheraddr\0", 6), (0, MAC.to_vec()));
+    }
+    assert!(host.chip.active(), "{:?}", host.chip.fallback());
+}
+
+/// What Apple's driver sends beyond brcmfmac's messages is answered: D3
+/// inform as mailbox data, the deletion of dynamic rings and its time
+/// synchronization.
+#[test]
+fn mailbox_data_ring_deletion_and_time_sync_are_answered() {
+    let mut host = Host::new();
+    let shared = host.boot();
+    host.rings(shared);
+    let send = |host: &mut Host, kind: u8, request: u32, word: u32| {
+        let mut message = vec![0u8; 40];
+        message[0] = kind;
+        message[4..8].copy_from_slice(&request.to_le_bytes());
+        message[8..12].copy_from_slice(&word.to_le_bytes());
+        host.control(&message);
+        host.doorbell();
+        host.completions(0)
+    };
+    let word = |item: &[u8], at: usize| u32::from_le_bytes(item[at..at + 4].try_into().unwrap());
+    let ack = send(&mut host, 0x23, 0, 1);
+    assert_eq!((ack.len(), ack[0][0], word(&ack[0], 12)), (1, 0x24, 1));
+    assert!(send(&mut host, 0x23, 0, 0x40).is_empty(), "device wake");
+    for (request, done) in [(0x2b, 0x2d), (0x2c, 0x2e)] {
+        let items = send(&mut host, request, 0x77_0012, 45);
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0][0], word(&items[0], 4)), (done, 0x77_0012));
+        assert_eq!(word(&items[0], 8), 45 << 16, "status 0, the ring's ID");
+    }
+    assert!(send(&mut host, 0x25, 0x13, 0x800).is_empty());
+    let stamp = send(&mut host, 0x26, 0x14, 0);
+    assert_eq!(
+        (stamp.len(), stamp[0][0], word(&stamp[0], 4)),
+        (1, 0x27, 0x14)
+    );
+    assert!(host.chip.active(), "{:?}", host.chip.fallback());
     assert_eq!(host.ioctl(262, b"cur_etheraddr\0", 6), (0, MAC.to_vec()));
 }
 
