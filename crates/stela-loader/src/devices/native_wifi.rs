@@ -18,13 +18,9 @@
 //!   `AppleMultiFunctionManager` calls for the WLAN, and that stage binds
 //!   no WLAN client: without the property the controller trains port 0
 //!   itself.
-//! - With `--wifi-native` port 0 keeps both, as on a Mac: the WLAN clients
-//!   bind, and the port is theirs to enable. `AppleOLYHAL::start` turns
-//!   the port on through `AppleMultiFunctionManager`, whose `chipReset`
-//!   (27.2 j475d kernelcache 0xfffffe0009aea03c) calls `PrtC` and retries
-//!   it ten times, 1 s apart, each after a WLAN `REG_ON` off and on (SMC
-//!   `gP0d`, the twenty writes test 6 logged from 40.7 s to 51.9 s). A
-//!   port the controller already trained refuses each call:
+//! - With `--wifi-native` port 0 keeps both, as on a Mac: `AppleOLYHAL`
+//!   binds, and the port is its to enable, in `start`, through `PrtC`. A
+//!   port the controller already trained refuses the call:
 //!   `AppleEmbeddedPCIEPort::enableGated` (0x...9465128) answers "trying to
 //!   enable the port that is already enabled" with kIOReturnAborted. So
 //!   `AppleOLYHAL::start` failed ("BCMWLAN Device did Not Enumerate") and
@@ -48,9 +44,24 @@
 //!   `function-dart_*` reach a DART and the function's DMA a stream.
 //! - With `--wifi-native-port` the Wi-Fi child stays hidden and the port
 //!   presents a neutral function no driver claims. With `--wifi-native` the
-//!   child keeps `wlan-pcie,bcm4387`, and `/amfm` and `/arm-io/wlan` lose
-//!   `AAPL,ignore` so that `AppleBCMWLANBusInterfacePCIe`, `AppleOLYHAL` and
-//!   `AppleMultiFunctionManager` bind as on a Mac.
+//!   child keeps `wlan-pcie,bcm4387`, and `/arm-io/wlan` loses
+//!   `AAPL,ignore` so that `AppleBCMWLANBusInterfacePCIe` and `AppleOLYHAL`
+//!   bind as on a Mac.
+//! - With `--wifi-native` `AppleOLYHAL` powers the chip and its port
+//!   itself, not through `AppleMultiFunctionManager`: `/amfm` stays hidden,
+//!   `/arm-io/wlan` loses `amfm-managed-port-control`, by which both
+//!   `withProvider`s (mac14g kernelcache 0xfffffe0009b550f0,
+//!   0x...9b5fe60) choose, and gets `/amfm`'s `function-reg_on` and
+//!   `function-pcie_port_control`. A managed port panics macOS when the
+//!   Wi-Fi driver cannot start: `requestDextInitFailureChipReset`
+//!   (0x...9b5b9ec) power cycles the chip for each failed start that asks
+//!   for it and panics at the eleventh, and a link kept down to stop it
+//!   panics `AppleMultiFunctionManager`. An unmanaged port logs "leaving
+//!   WiFi down" (0x...9b5bc44) and macOS goes on, on the USB Ethernet
+//!   bridge. `ignore-missing-endpoint` rules out `start`'s own panic for a
+//!   port that does not train (0x...9b57c24). No M2 Mac's tree has its
+//!   WLAN unmanaged. [Inference: the DriverKit driver takes both modes, as
+//!   the kernelcache's build of it does; the hardware boot settles it.]
 use super::{COMPATIBLE, IGNORE, PHANDLE};
 use crate::apple_device_tree::{DeviceTree, Node};
 use alloc::{format, string::String, vec::Vec};
@@ -61,6 +72,13 @@ const PORT0: &str = "/arm-io/apcie/pci-bridge0";
 const FUNCTION: &str = "wlan";
 const AMFM: &str = "/amfm";
 const SAC: &str = "function-sac";
+/// Has `AppleOLYHAL` leave the chip's power and port to
+/// `AppleMultiFunctionManager`.
+const MANAGED: &str = "amfm-managed-port-control";
+/// The platform functions `AppleOLYHAL` powers the chip and enables its
+/// port by when they are its own, as `/amfm` has them.
+const POWER: [&str; 2] = ["function-reg_on", "function-pcie_port_control"];
+const MISSING_ENDPOINT: &str = "ignore-missing-endpoint";
 /// The Wi-Fi module's platform, which macOS finds the firmware by, and the
 /// M2 MacBook Air's, whose BCM4387 module the chip's OTP names
 /// (`stela_soc::bcm4387::otp`); the Mac mini M2's own `miyake` has firmware
@@ -194,7 +212,7 @@ fn admit(tree: &mut DeviceTree, stage: NativeWifi) -> core::result::Result<Vec<S
     set_compatible(port, PORT0, b"apcie-bridge\0", &mut notes)?;
     // Only the port stage, which binds no WLAN client to enable the port,
     // has the controller train it at boot; the chip stage leaves it to
-    // `AppleMultiFunctionManager`, as on a Mac (module documentation).
+    // `AppleOLYHAL` (module documentation).
     if stage == NativeWifi::Port {
         for name in MANUAL {
             if port.remove_property(name).is_some() {
@@ -258,17 +276,29 @@ fn admit(tree: &mut DeviceTree, stage: NativeWifi) -> core::result::Result<Vec<S
         &mut notes,
     )?;
     if stage == NativeWifi::Chip {
-        for path in [AMFM, WLAN] {
-            let node = tree
-                .node_mut(path)
-                .ok_or_else(|| format!("{path} is not in the tree"))?;
-            if node.remove_property(IGNORE).is_some() {
-                notes.push(format!("{path} -{IGNORE}"));
-            }
+        let mut power = Vec::new();
+        for name in POWER {
+            let function = tree
+                .property(AMFM, name)
+                .ok_or_else(|| format!("{AMFM} has no {name}"))?;
+            power.push((name, function.value.clone()));
         }
-        tree.node_mut(WLAN)
-            .expect("checked above")
-            .set_property(MODULE, format!("{PLATFORM}\0").into_bytes())
+        let wlan = tree
+            .node_mut(WLAN)
+            .ok_or_else(|| format!("{WLAN} is not in the tree"))?;
+        if wlan.remove_property(IGNORE).is_some() {
+            notes.push(format!("{WLAN} -{IGNORE}"));
+        }
+        if wlan.remove_property(MANAGED).is_some() {
+            notes.push(format!("{WLAN} -{MANAGED}"));
+        }
+        power.push((MISSING_ENDPOINT, Vec::new()));
+        for (name, value) in power {
+            wlan.set_property(name, value)
+                .map_err(|error| format!("{WLAN}: {error:?}"))?;
+            notes.push(format!("{WLAN} +{name}"));
+        }
+        wlan.set_property(MODULE, format!("{PLATFORM}\0").into_bytes())
             .map_err(|error| format!("{WLAN}: {error:?}"))?;
         notes.push(format!("{WLAN} {MODULE} {PLATFORM}"));
         // J473AP's `/arm-io/wlan` names `/sacm` (`sacm,1`) in its

@@ -133,6 +133,15 @@ fn j473() -> DeviceTree {
                 "function-pcie_port_control",
                 &cells(&[APCIE_PHANDLE, u32::from_be_bytes(*b"PrtC"), 0x36]),
             ),
+            (
+                "function-reg_on",
+                &cells(&[
+                    0x91,
+                    u32::from_be_bytes(*b"pKW4"),
+                    u32::from_be_bytes(*b"gP0d"),
+                    0x80_0000,
+                ]),
+            ),
         ],
         vec![],
     );
@@ -280,9 +289,9 @@ fn the_port_stage_presents_port_0_alone_with_a_hidden_function() {
     assert!(hidden.iter().any(|entry| entry == AMFM));
 }
 
-/// The chip stage binds `AppleOLYHAL` and `AppleMultiFunctionManager`,
-/// which enable port 0 themselves through its `PrtC` function, so the port
-/// keeps `manual-enable` and `manual-enable-s2r` as on a Mac. Without them
+/// The chip stage binds `AppleOLYHAL`, which enables port 0 itself through
+/// its `PrtC` function, so the port keeps `manual-enable` and
+/// `manual-enable-s2r` as on a Mac. Without them
 /// (test 6) the controller trained the port at boot, every `PrtC` enable
 /// was refused as already enabled, `AppleOLYHAL::start` failed, and its
 /// second start, with the function already published, panicked on its
@@ -298,13 +307,39 @@ fn the_chip_stage_leaves_port_0_for_its_wlan_clients_to_enable() {
         !notes.iter().any(|note| note.contains("manual-enable")),
         "{notes:?}"
     );
-    // The client that enables it, and the platform function it calls.
-    assert!(tree.property(AMFM, IGNORE).is_none());
+    // The platform function its client calls.
     assert!(
-        tree.property(AMFM, "function-pcie_port_control")
+        tree.property(WLAN, "function-pcie_port_control")
             .is_some_and(|p| p.value.get(..4) == Some(&APCIE_PHANDLE.to_le_bytes()[..]))
     );
     assert_eq!(compatible(&tree, APCIE), Some(b"apcie,t8112\0".as_slice()));
+}
+
+/// The chip stage has `AppleOLYHAL` power the chip and its port itself, by
+/// `/amfm`'s own functions, and not through `AppleMultiFunctionManager`,
+/// with which a Wi-Fi driver that cannot start ends in a panic after ten
+/// power cycles instead of "leaving WiFi down". A tree whose `/amfm` lacks
+/// either function keeps the path hidden.
+#[test]
+fn the_chip_stage_has_olyhal_power_the_chip_so_a_failed_start_is_no_panic() {
+    let mut tree = j473();
+    let mut hidden = hide_unmodeled(&mut tree);
+    let admitted = (tree.clone(), hidden.clone());
+    admit_native_wifi(&mut tree, NativeWifi::Chip, &mut hidden).unwrap();
+    assert!(tree.property(WLAN, "amfm-managed-port-control").is_none());
+    assert!(tree.property(AMFM, IGNORE).is_some(), "no second owner");
+    assert!(hidden.iter().any(|entry| entry == AMFM));
+    for name in ["function-reg_on", "function-pcie_port_control"] {
+        let own = tree.property(AMFM, name).unwrap();
+        assert_eq!(tree.property(WLAN, name).unwrap().value, own.value);
+        let (mut tree, mut hidden) = admitted.clone();
+        tree.node_mut(AMFM).unwrap().remove_property(name);
+        let before = tree.clone();
+        let error = admit_native_wifi(&mut tree, NativeWifi::Chip, &mut hidden).unwrap_err();
+        assert_eq!(error, format!("/amfm has no {name}"));
+        assert_eq!(tree, before);
+    }
+    assert!(tree.property(WLAN, "ignore-missing-endpoint").is_some());
 }
 
 #[test]
@@ -316,7 +351,6 @@ fn the_chip_stage_also_presents_the_function_and_its_platform_clients() {
         compatible(&tree, "/arm-io/apcie/pci-bridge0/wlan"),
         Some(b"wlan-pcie,bcm4387\0wlan-pcie,bcm\0".as_slice())
     );
-    assert!(tree.property(AMFM, IGNORE).is_none());
     assert!(tree.property(WLAN, IGNORE).is_none());
     assert!(
         tree.property(WLAN, "function-sac").is_none(),
@@ -331,7 +365,7 @@ fn the_chip_stage_also_presents_the_function_and_its_platform_clients() {
     assert!(
         !hidden
             .iter()
-            .any(|entry| entry == AMFM || entry == WLAN || entry.ends_with("/wlan"))
+            .any(|entry| entry == WLAN || entry.ends_with("/wlan"))
     );
 }
 
