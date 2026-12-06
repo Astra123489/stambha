@@ -41,6 +41,14 @@
 //!   function trains at once: 0x208 bit 0 (`PORT_LINKSTS_UP`) sets and 0x100
 //!   bit 12 (link up, `isLinkUpInterrupt` 0x...9fa164c) raises the port's
 //!   interrupt; `getLinkUp` (0x...9fa4188) reads 0x208 bit 0.
+//! - A port goes down (`AppleEmbeddedPCIEPort::disableRootPort`,
+//!   0xfffffe000945db0c) through the PME_Turn_Off handshake:
+//!   `AppleT811xPCIePort::requestPMEToBroadcast` (0x...9fa42b4) sets 0x11 in
+//!   port 0x8c, `receivedPMEToAck` (0x...9fa4344) waits for the hardware to
+//!   clear bit 0, and `isLinkInL2` (0x...9fa4214) for 0x208 bit 6; each wait
+//!   gives up after 10 ms (`waitForPMETOAck` 0x...945e30c, `waitForL2Entry`
+//!   0x...945e608). A trained link acknowledges at once and enters L2 until
+//!   PERST# or the LTSSM's stop takes it down; an untrained one never does.
 //! - `_updateRIDToSIDMappings` (0x...9fa43d0) writes 0x828 + 4i
 //!   (`PORT_RID2SID`): bit 31 valid, the DART stream at bit 16, the requester
 //!   ID below. A function's DMA takes the stream its requester ID maps to.
@@ -84,12 +92,18 @@ const PHY_ACK_SHIFT: u32 = 2;
 /// A root port's register block (`reg[5n + 6]`).
 const PORT_BYTES: u64 = 0x8000;
 const PORT_LTSSMCTL: u64 = 0x80;
+/// PME_Turn_Off request: bit 0 sends it, the hardware clears it on the
+/// endpoint's PME_TO_Ack.
+const PORT_PME: u64 = 0x8c;
+const PME_TURN_OFF: u32 = 1;
 const PORT_INTSTAT: u64 = 0x100;
 const PORT_INTMSK: u64 = 0x104;
 const PORT_INTMSKSET: u64 = 0x108;
 const PORT_INTMSKCLR: u64 = 0x10c;
 const PORT_MSICFG: u64 = 0x124;
 const PORT_LINKSTS: u64 = 0x208;
+/// Link status: the link is in L2.
+const LINKSTS_L2: u32 = 1 << 6;
 const PORT_APPCLK: u64 = 0x800;
 const PORT_STATUS: u64 = 0x804;
 const PORT_PERST: u64 = 0x814;
@@ -129,6 +143,8 @@ struct Port {
     status: u32,
     mask: u32,
     link_up: bool,
+    /// The endpoint acknowledged PME_Turn_Off: the link is in L2.
+    l2: bool,
     root: Box<ConfigSpace>,
     function: Option<Box<dyn Function>>,
     irq_level: bool,
@@ -170,6 +186,7 @@ impl Port {
             status: 0,
             mask: INT_MASK_RESET,
             link_up: false,
+            l2: false,
             root,
             function,
             irq_level: false,
@@ -187,7 +204,7 @@ impl Port {
         match offset {
             PORT_INTSTAT => self.status,
             PORT_INTMSK => self.mask,
-            PORT_LINKSTS => u32::from(self.link_up),
+            PORT_LINKSTS => u32::from(self.link_up) | if self.l2 { LINKSTS_L2 } else { 0 },
             PORT_STATUS => self.held(PORT_APPCLK) & 1,
             _ => self.held(offset),
         }
@@ -221,6 +238,17 @@ impl Port {
                         ));
                         if value & 1 == 0 {
                             self.link_down(log, "PERST#");
+                        }
+                    }
+                    PORT_PME if value & PME_TURN_OFF != 0 && self.link_up => {
+                        self.held.insert(PORT_PME, value & !PME_TURN_OFF);
+                        if !self.l2 {
+                            self.l2 = true;
+                            log.line(format!(
+                                "APCIE port {} PME_Turn_Off acknowledged, link in L2
+",
+                                self.index
+                            ));
                         }
                     }
                     PORT_LTSSMCTL if value & 1 != 0 && !self.link_up => self.train(log),
@@ -280,6 +308,7 @@ impl Port {
             return;
         }
         self.link_up = false;
+        self.l2 = false;
         self.status |= INT_LINK_DOWN;
         self.root
             .set16(ROOT_EXPRESS + LINK_STATUS, self.speed as u16 | 1 << 4);
