@@ -280,6 +280,33 @@ fn the_port_stage_presents_port_0_alone_with_a_hidden_function() {
     assert!(hidden.iter().any(|entry| entry == AMFM));
 }
 
+/// The chip stage binds `AppleOLYHAL` and `AppleMultiFunctionManager`,
+/// which enable port 0 themselves through its `PrtC` function, so the port
+/// keeps `manual-enable` and `manual-enable-s2r` as on a Mac. Without them
+/// (test 6) the controller trained the port at boot, every `PrtC` enable
+/// was refused as already enabled, `AppleOLYHAL::start` failed, and its
+/// second start, with the function already published, panicked on its
+/// NULL port interface.
+#[test]
+fn the_chip_stage_leaves_port_0_for_its_wlan_clients_to_enable() {
+    let mut tree = j473();
+    let mut hidden = hide_unmodeled(&mut tree);
+    let notes = admit_native_wifi(&mut tree, NativeWifi::Chip, &mut hidden).unwrap();
+    assert!(tree.property(PORT0, "manual-enable").is_some());
+    assert!(tree.property(PORT0, "manual-enable-s2r").is_some());
+    assert!(
+        !notes.iter().any(|note| note.contains("manual-enable")),
+        "{notes:?}"
+    );
+    // The client that enables it, and the platform function it calls.
+    assert!(tree.property(AMFM, IGNORE).is_none());
+    assert!(
+        tree.property(AMFM, "function-pcie_port_control")
+            .is_some_and(|p| p.value.get(..4) == Some(&APCIE_PHANDLE.to_le_bytes()[..]))
+    );
+    assert_eq!(compatible(&tree, APCIE), Some(b"apcie,t8112\0".as_slice()));
+}
+
 #[test]
 fn the_chip_stage_also_presents_the_function_and_its_platform_clients() {
     let mut tree = j473();

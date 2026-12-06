@@ -1605,6 +1605,66 @@ fn original_mac_mini_m2_admission_is_unchanged_by_the_t602x_rows() {
     assert!(parsed.memory_cache.is_some() && parsed.t6020_memory.is_none());
 }
 
+/// The Mac mini M2's tree with macOS's own Wi-Fi chip presented leaves port
+/// 0 to the clients that enable it on a Mac: it keeps `manual-enable` and
+/// `manual-enable-s2r`, `/arm-io/wlan` (which `AppleOLYHAL` binds) keeps
+/// `amfm-managed-port-control`, and `/amfm` is presented with its
+/// `function-pcie_port_control` naming the presented root complex. Test 6
+/// stripped both properties: the controller trained the port at boot,
+/// `AppleMultiFunctionManager`'s every `PrtC` enable was refused as
+/// already enabled, `AppleOLYHAL::start` failed, and its second start,
+/// with the function already published, read its NULL port interface and
+/// panicked. The port stage, which binds no WLAN client, still has the
+/// controller train the port.
+#[test]
+#[ignore = "oracle: STELA_TEST_M2_DT_DIR"]
+fn original_mac_mini_m2_leaves_the_wifi_port_to_its_clients() {
+    let directory = std::env::var("STELA_TEST_M2_DT_DIR").unwrap();
+    let input = std::fs::read(format!("{directory}/j473ap.adt")).unwrap();
+    const PORT0: &str = "/arm-io/apcie/pci-bridge0";
+    for (stage, manual) in [(NativeWifi::Chip, true), (NativeWifi::Port, false)] {
+        let mut tree = DeviceTree::parse(&input).unwrap();
+        let mut hidden = admitted(&mut tree, 0x8112, 0x24, 0x8_0000_0000);
+        assert!(tree.property(PORT0, "manual-enable").is_some());
+        let notes =
+            admit_native_wifi_checked(&mut tree, stage, &mut hidden, board_accepts).unwrap();
+        for name in ["manual-enable", "manual-enable-s2r"] {
+            assert_eq!(
+                tree.property(PORT0, name).is_some(),
+                manual,
+                "{stage:?} {name}"
+            );
+            assert_eq!(
+                notes.contains(&format!("{PORT0} -{name}")),
+                !manual,
+                "{stage:?} {name}"
+            );
+        }
+    }
+    let mut tree = DeviceTree::parse(&input).unwrap();
+    let mut hidden = admitted(&mut tree, 0x8112, 0x24, 0x8_0000_0000);
+    admit_native_wifi_checked(&mut tree, NativeWifi::Chip, &mut hidden, board_accepts).unwrap();
+    assert!(tree.property("/amfm", IGNORE).is_none());
+    assert!(tree.property("/arm-io/wlan", IGNORE).is_none());
+    assert!(
+        tree.property("/arm-io/wlan", "amfm-managed-port-control")
+            .is_some()
+    );
+    let control = tree
+        .property("/amfm", "function-pcie_port_control")
+        .expect("AMFM's port control")
+        .value
+        .clone();
+    assert_eq!(&control[4..8], b"CtrP", "the PrtC function");
+    let provider = u32::from_le_bytes(control[..4].try_into().unwrap());
+    let path = path_of(&tree.root, "", provider).expect("its provider");
+    assert_eq!(path, "/arm-io/apcie");
+    assert_eq!(
+        tree.property(&path, COMPATIBLE).map(|p| p.value.as_slice()),
+        Some(b"apcie,t8112\0".as_slice())
+    );
+}
+
 /// The Mac mini M2's tree with macOS's own Wi-Fi hardware presented, as a
 /// boot whose guest network rides a Wi-Fi chip has it by default, parses as
 /// the engine's board with port 0's function behind `dart-apcie0`, whose
