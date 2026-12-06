@@ -221,6 +221,12 @@ impl Bcm4387 {
         config.power_management(None, 0x40);
         config.msi(Some(0x40), 0x58);
         config.express(Some(0x58), 0x68, 0, 2, 0);
+        // The chip resets its function on its own (FLR): macOS's recovery
+        // after a Wi-Fi driver crash asks for one (`AppleOLYHAL::
+        // resetChipWithFLR`, 0xfffffe0009b5c9f4, which panics when the reset
+        // fails), and IOPCIFamily refuses it to a function that does not
+        // advertise it ("Function %u:%u:%u does not support FLR").
+        config.function_level_reset_capable();
         config.set16(0x68 + 0x12, 2 | 1 << 4);
         // The backplane window registers and the rest of the vendor block.
         config.writable_range(0x70, 0x100);

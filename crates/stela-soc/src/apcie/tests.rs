@@ -338,6 +338,60 @@ fn rid2sid_gives_the_function_its_stream_and_perst_resets_it() {
     assert_eq!(bench.read(Bench::cfg(1, 0, 4), Width::Half), 0);
 }
 
+/// The BCM4387 advertises Function Level Reset, which macOS's recovery
+/// after a Wi-Fi driver crash asks of it through device control
+/// (`AppleOLYHAL::resetChipWithFLR`): the function starts over, its
+/// configuration back at power-on, while the link stays up. A function that
+/// does not advertise it ignores the bit.
+#[test]
+fn a_function_level_reset_starts_the_chip_over_and_keeps_the_link() {
+    let mut bench = Bench::new();
+    bench.apcie = Apcie::new(&controller(), |_| {
+        Some(Box::new(crate::bcm4387::Bcm4387::new([2, 0, 0, 0, 0, 1])) as Box<dyn Function>)
+    });
+    bench.root_complex();
+    bench.write(Bench::cfg(0, 0, 0x18), Width::Word, 0x0001_0100);
+    bench.port();
+    let function = Bench::cfg(1, 0, 0);
+    // The chip's Express capability at 0x68: device capabilities' FLR bit.
+    assert_eq!(bench.read(function + 0x68, Width::Byte), 0x10);
+    assert_ne!(bench.r32(function + 0x6c) & 1 << 28, 0, "FLR capable");
+    bench.w32(function + 0x10, 0xa000_0004);
+    bench.write(function + 4, Width::Half, 6);
+    // Initiate FLR (device control bit 15), as IOPCIFamily writes it.
+    bench.write(function + 0x70, Width::Half, 1 << 15);
+    assert_eq!(bench.read(function + 4, Width::Half), 0, "command cleared");
+    assert_eq!(bench.r32(function + 0x10), 4, "BAR0 back at power-on");
+    assert_eq!(bench.read(function + 0x70, Width::Half) & 1 << 15, 0);
+    assert_eq!(bench.r32(PORT0 + 0x208) & 1, 1, "the link stays up");
+    let (log, _) = bench.apcie.take_log();
+    assert!(
+        log.iter()
+            .any(|line| line == "APCIE 01:00.0 behind port 0 function level reset\n"),
+        "{log:?}"
+    );
+    let chip = bench
+        .apcie
+        .function_mut(0)
+        .unwrap()
+        .as_any_mut()
+        .downcast_mut::<crate::bcm4387::Bcm4387>()
+        .unwrap();
+    assert!(
+        chip.take_trace()
+            .concat()
+            .contains("WLAN chip reset (1 so far)")
+    );
+    // The placeholder advertises no FLR: the bit does nothing.
+    let mut bench = Bench::new();
+    bench.root_complex();
+    bench.write(Bench::cfg(0, 0, 0x18), Width::Word, 0x0001_0100);
+    bench.port();
+    bench.write(function + 4, Width::Half, 6);
+    bench.write(function + 0x78, Width::Half, 1 << 15);
+    assert_eq!(bench.read(function + 4, Width::Half), 6);
+}
+
 #[test]
 fn registers_are_32_bit_and_configuration_reads_are_at_most_32_bit() {
     let mut bench = Bench::new();

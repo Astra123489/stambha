@@ -508,6 +508,14 @@ impl Apcie {
             let index = port.index;
             let was_on = port.memory_on;
             if let Some(function) = port.function_at(bus, device, number) {
+                if function.config().initiates_flr(register, width, value) {
+                    function.reset();
+                    port.memory_on = false;
+                    self.log.line(format!(
+                        "APCIE {bus:02x}:00.0 behind port {index} function level reset\n"
+                    ));
+                    return;
+                }
                 let msi_before = function.config().msi_data();
                 function.config_mut().write(register, width, value);
                 let config = function.config();

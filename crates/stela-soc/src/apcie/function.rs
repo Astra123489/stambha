@@ -45,7 +45,8 @@ pub trait Function: Any {
     fn interrupt(&self) -> bool {
         false
     }
-    /// PERST# or a link down reset the function to its power-on state.
+    /// PERST#, a link down or a Function Level Reset its configuration space
+    /// initiated reset the function to its power-on state.
     fn reset(&mut self) {}
     /// Whether the function has DMA work for [`Function::service`].
     fn pending(&self) -> bool {
