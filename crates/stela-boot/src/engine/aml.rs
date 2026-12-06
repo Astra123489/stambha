@@ -1228,6 +1228,9 @@ static BRIGHTNESS: [AtomicU32; BACKLIGHTS] = [const { AtomicU32::new(0) }; BACKL
 static BRIGHTNESS_SEEN: AtomicU32 = AtomicU32::new(0);
 /// `--brightness-keys`: the brightness notifications are followed.
 static BRIGHTNESS_KEYS: AtomicBool = AtomicBool::new(false);
+/// The notifications, by device and value, the boot log has named.
+static NOTIFY_NAMED: stela_boot_core::panel_backlight::Named<32> =
+    stela_boot_core::panel_backlight::Named::new();
 
 /// Follow the brightness notifications (`--brightness-keys`).
 pub(super) fn follow_brightness_keys(on: bool) {
@@ -1614,10 +1617,19 @@ impl HostAcpi {
                     output::arguments(format_args!("HOST ACPI power button refused: {error:?}\n"));
                 }
                 self.attach_power_buttons();
-                match self.session.notify_all(|_, value| {
+                match self.session.notify_all(|path, value| {
                     POWER_CHANGED.store(true, Ordering::Release);
                     if stela_drivers::probe::backlight::switches(value) {
                         BRIGHTNESS_SEEN.store(value, Ordering::Release);
+                    }
+                    // The source of each brightness key press, and any other
+                    // notification a hotkey could arrive as, named once.
+                    let path = path.as_deref();
+                    if NOTIFY_NAMED.first(path.unwrap_or(""), value) {
+                        output::arguments(format_args!(
+                            "{}\n",
+                            stela_boot_core::panel_backlight::notify_line(path, value)
+                        ));
                     }
                 }) {
                     Ok(notification) => *self.notification.borrow_mut() = Some(notification),
@@ -2381,6 +2393,41 @@ impl HostAcpi {
                 }
                 Err(error) => output::arguments(format_args!(
                     "HOST ACPI backlight {path}: notify handler refused: {error:?}\n"
+                )),
+            }
+        }
+        // Linux's ACPI video driver starts each video bus with `_DOS`; a
+        // Windows 2012 or later firmware not told so may never notify the
+        // outputs followed here on a brightness key (dev64's Dell).
+        let win8 = self.session.osi_windows() >= stela_boot_core::panel_backlight::OSI_WINDOWS_2012;
+        let started = backlight::start_buses(
+            &self.session,
+            kept.iter().map(|(control, _)| control.path.as_str()),
+            win8,
+        );
+        for start in started {
+            let path = &start.path;
+            match (start.argument, start.result) {
+                (Some(argument), Ok(())) => output::arguments(format_args!(
+                    "HOST ACPI video bus {path}: _DOS({argument}) as Linux's ACPI video driver \
+                     starts it: {}\n",
+                    if argument & 4 != 0 {
+                        "the firmware leaves the panel's brightness to the OS and notifies its \
+                         brightness keys"
+                    } else {
+                        "the firmware, which asked _OSI of no Windows 2012 or later, keeps \
+                         changing the brightness itself on its keys"
+                    }
+                )),
+                (None, Ok(())) => output::arguments(format_args!(
+                    "HOST ACPI video bus {path}: no _DOS, so the firmware alone decides how its \
+                     brightness keys arrive\n"
+                )),
+                (argument, Err(error)) => output::arguments(format_args!(
+                    "HOST ACPI video bus {path}: _DOS({}) refused (status {:#x}), so the \
+                     firmware may keep its brightness keys\n",
+                    argument.map_or(String::from("-"), |argument| alloc::format!("{argument}")),
+                    error.0
                 )),
             }
         }

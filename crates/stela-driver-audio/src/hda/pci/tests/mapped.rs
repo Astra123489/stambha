@@ -261,6 +261,60 @@ fn dsp_profiles_of_listed_intel_ids_are_admitted_as_plain_hd_audio() {
     assert!(!identity(INTEL, 0x51ca, CLASS).unwrap().dsp_class());
 }
 
+/// dev64's Dell (8086:51ca in 04/01/00): the firmware leaves the processing
+/// pipe's global and interrupt enables set in PPCTL with no engine decoupled,
+/// which Linux's snd_hda_intel drives as plain HD Audio without touching
+/// PPCTL. A decoupled engine still belongs to the DSP.
+#[test]
+fn firmware_processing_enable_without_decoupled_engines_is_admitted() {
+    for (ppctl, admitted) in [
+        (0xc000_0000u32, true),
+        (1 << 30, true),
+        (1 << 31, true),
+        ((1 << 30) | (1 << 4), false),
+        (1, false),
+    ] {
+        let (mut function, timer, bar) = modern_pci_model_for(0x51ca);
+        function.class = [4, 1, 0];
+        function.config().words[2] = 0x0401_0000;
+        let registers = MappedModel::new();
+        registers.set(0x14, 0x500);
+        registers.set(0x500, 0x1003_0000);
+        registers.set(0x504, ppctl);
+        // SAFETY: The PCI function and mapped byte vector are owned by this test; Rc
+        // aliases are used sequentially. No firmware or background DMA can race them.
+        let result = unsafe {
+            prepare_with_registers(
+                &mut function,
+                bar,
+                &timer,
+                Ownership::ExclusiveLegacy,
+                registers.clone(),
+            )
+        };
+        if admitted {
+            assert!(result.is_ok(), "PPCTL {ppctl:#x}");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(AttachError::MmioPreflight(crate::Error::ProcessingOwned {
+                        offset: 0x504,
+                        value,
+                    })) if value == ppctl
+                ),
+                "PPCTL {ppctl:#x}"
+            );
+        }
+        drop(result);
+        // Preflight never writes PPCTL.
+        assert_eq!(
+            u32::from_le_bytes(registers.bytes.borrow()[0x504..0x508].try_into().unwrap()),
+            ppctl
+        );
+    }
+}
+
 #[test]
 fn failed_interrupt_reads_rejected() {
     for offset in [0x60, 0xb0] {
@@ -330,8 +384,11 @@ fn active_dma_blocks_preparation() {
         ),
         (
             0x504,
-            1 << 30,
-            AttachError::MmioPreflight(crate::Error::ProcessingOwned { offset: 0x504 }),
+            (1 << 30) | 1,
+            AttachError::MmioPreflight(crate::Error::ProcessingOwned {
+                offset: 0x504,
+                value: (1 << 30) | 1,
+            }),
         ),
         (
             0x500,

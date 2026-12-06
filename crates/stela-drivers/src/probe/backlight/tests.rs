@@ -413,6 +413,123 @@ mod namespace {
         session.shutdown().unwrap();
     }
 
+    /// A video bus whose `_DOS` keeps its argument, with a panel output, and
+    /// a brightness key's method that notifies the panel only once the OS
+    /// took the brightness keys (`_DOS` bit 2), as ACPI's `_DOS` describes;
+    /// otherwise the firmware changes the brightness itself, as a Dell
+    /// laptop's does through the GPU's OpRegion. A second bus has no `_DOS`.
+    fn started_buses() -> Vec<u8> {
+        let levels: Vec<Vec<u8>> = [100, 40, 10, 40, 70, 100]
+            .into_iter()
+            .map(aml::integer)
+            .collect();
+        let output = |name: &str| {
+            aml::device(
+                name,
+                &[
+                    aml::named("_ADR", &aml::integer(0x400)),
+                    aml::named("BLVL", &aml::integer(40)),
+                    aml::named("_BCL", &aml::package_of(&levels)),
+                    aml::method("_BCM", 1, &aml::store(&[aml::ARG0], &aml::name("BLVL"))),
+                ]
+                .concat(),
+            )
+        };
+        aml::scope(
+            "\\_SB_",
+            &[
+                aml::device(
+                    "GFX0",
+                    &[
+                        aml::named("_ADR", &aml::integer(0x0002_0000)),
+                        aml::named("DSEN", &aml::integer(0x55)),
+                        aml::method("_DOS", 1, &aml::store(&[aml::ARG0], &aml::name("DSEN"))),
+                        output("LCD_"),
+                    ]
+                    .concat(),
+                ),
+                aml::device(
+                    "GFX1",
+                    &[
+                        aml::named("_ADR", &aml::integer(0x0003_0000)),
+                        output("LCD_"),
+                    ]
+                    .concat(),
+                ),
+                aml::method(
+                    "BRUP",
+                    0,
+                    &aml::if_equal(
+                        &aml::name("\\_SB_.GFX0.DSEN"),
+                        &aml::integer(4),
+                        &aml::notify("\\_SB_.GFX0.LCD_", &aml::integer(0x86)),
+                    ),
+                ),
+            ]
+            .concat(),
+        )
+    }
+
+    /// dev64's Dell (0.6.5 test 5): its LCD_ notifications were followed but
+    /// none came on a brightness key, `_DOS` never having been evaluated.
+    #[test]
+    fn started_buses_have_the_firmware_notify_brightness_keys() {
+        static NOTIFIED: AtomicU32 = AtomicU32::new(0);
+        let _serial = TEST_SERIAL.lock().unwrap();
+        // SAFETY: the fixture owns every ACPICA service; serialized singleton.
+        let session = unsafe {
+            Session::start(
+                test_support::dsdt_fixture(&started_buses()),
+                Mode::InterpreterOnly,
+            )
+        }
+        .unwrap();
+        let found = controls(&session).unwrap();
+        let paths: Vec<&str> = found
+            .controls
+            .iter()
+            .map(|control| control.path.as_str())
+            .collect();
+        assert_eq!(paths, ["\\_SB_.GFX0.LCD_", "\\_SB_.GFX1.LCD_"]);
+        let notification = found.controls[0]
+            .handle()
+            .notify(|value| NOTIFIED.store(value, Ordering::Release))
+            .unwrap();
+        let started = start_buses(&session, paths.iter().copied(), true);
+        assert_eq!(
+            started,
+            [
+                BusStart {
+                    path: String::from("\\_SB_.GFX0"),
+                    argument: Some(4),
+                    result: Ok(()),
+                },
+                BusStart {
+                    path: String::from("\\_SB_.GFX1"),
+                    argument: None,
+                    result: Ok(()),
+                },
+            ]
+        );
+        let dsen = session.handle("\\_SB.GFX0.DSEN").unwrap();
+        assert_eq!(dsen.evaluate(None, &[]).unwrap(), Some(Value::Integer(4)));
+        session
+            .handle("\\_SB.BRUP")
+            .unwrap()
+            .invoke(None, &[])
+            .unwrap();
+        // SAFETY: serialized test process context outside an AML frame.
+        unsafe { acpi_os_wait_events_complete() };
+        assert_eq!(NOTIFIED.load(Ordering::Acquire), NOTIFY_INC);
+        // Before Windows 2012 the firmware keeps the brightness keys.
+        let started = start_buses(&session, ["\\_SB_.GFX0.LCD_"], false);
+        assert_eq!(started[0].argument, Some(0));
+        assert_eq!(dsen.evaluate(None, &[]).unwrap(), Some(Value::Integer(0)));
+        drop(notification);
+        drop(found);
+        session.shutdown().unwrap();
+    }
+
     /// `STELA_TEST_DSDT` names the ASUS TUF A16 FA608PP's DSDT; skipped
     /// without one. Fn+F8's EC query `_Q17` notifies the iGPU's panel
     /// output `LCD` with 0x86 (`BRTN`), and `LCD`, which `VGA`'s `_DOD`
