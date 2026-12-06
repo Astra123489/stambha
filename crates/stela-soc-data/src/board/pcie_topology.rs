@@ -27,6 +27,8 @@ use crate::Result;
 use alloc::{format, vec::Vec};
 use stela_contracts::refuse;
 
+/// The root complex's node.
+pub(super) const PATH: &str = "/arm-io/apcie";
 /// The root complex's `compatible`.
 pub const APCIE: &str = "apcie,t8112";
 /// A root port's `compatible`, which `ApplePCIEHostBridge`'s `IONameMatch`
@@ -117,7 +119,6 @@ pub(super) fn pcie_controller(
     let Some(node) = io.child("apcie").filter(|node| node.compatible(APCIE)) else {
         return Ok(None);
     };
-    const PATH: &str = "/arm-io/apcie";
     let reg = node
         .pairs("reg")
         .ok_or_else(|| refuse!("{PATH} has no reg", PATH))?;

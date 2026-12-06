@@ -1738,6 +1738,18 @@ fn original_mac_mini_m2_parses_with_its_own_wifi_hardware_presented() {
             .expect("PMGR")
             .apply_admission(&bytes, &hidden)
             .unwrap_or_else(|e| panic!("{stage:?}: {e}"));
+        // The root complex takes the power edges of all it presents.
+        let owner = board::PowerOwner::Mmio(parsed.pcie.as_ref().unwrap().config.0);
+        for path in ["", "/pci-bridge0", "/pci-bridge0/wlan"] {
+            let path = format!("/arm-io/apcie{path}");
+            let states = parsed.power_states.as_ref().unwrap();
+            let resource = states.resources.iter().find(|r| r.name == path);
+            assert_eq!(resource.unwrap().owner, Some(owner), "{stage:?} {path}");
+        }
+        if stage == NativeWifi::Chip {
+            let address = tree.property("/arm-io/wlan", "local-mac-address").unwrap();
+            assert!(address.value.len() == 6 && address.value != [0; 6]);
+        }
     }
     // A mapper the board refuses (here a two-word `reg`) turns the path off
     // and the boot goes on with the tree as admitted, root complex hidden.

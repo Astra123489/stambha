@@ -389,6 +389,35 @@ fn the_chip_stage_also_presents_the_function_and_its_platform_clients() {
     );
 }
 
+/// The driver's start fails without a usable address (boot 44): zeros, as
+/// prepared trees have, or none, become a local one, a real one stays, and
+/// the host station's replaces either.
+#[test]
+fn the_chip_stage_gives_the_wifi_interface_an_address_its_driver_takes() {
+    const NAME: &str = "local-mac-address";
+    let read = |tree: &DeviceTree| tree.property(WLAN, NAME).map(|p| p.value.clone());
+    let own = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+    for (given, expected) in [
+        (None, DEFAULT_ADDRESS),
+        (Some([0; 6]), DEFAULT_ADDRESS),
+        (Some([0xff; 6]), DEFAULT_ADDRESS),
+        (Some(own), own),
+    ] {
+        let mut tree = j473();
+        if let Some(given) = given {
+            tree.set_property(WLAN, NAME, given.to_vec()).unwrap();
+        }
+        let mut hidden = hide_unmodeled(&mut tree);
+        admit_native_wifi(&mut tree, NativeWifi::Chip, &mut hidden).unwrap();
+        assert_eq!(read(&tree), Some(expected.to_vec()), "{given:?}");
+        assert!(!set_wifi_address(&mut tree, [0; 6]));
+        assert_eq!(read(&tree), Some(expected.to_vec()));
+        let station = [0x74, 1, 2, 3, 4, 5];
+        assert!(set_wifi_address(&mut tree, station));
+        assert_eq!(read(&tree), Some(station.to_vec()));
+    }
+}
+
 #[test]
 fn a_tree_without_the_controller_is_left_unchanged() {
     let mut tree = j473();

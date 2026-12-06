@@ -277,11 +277,8 @@ fn the_chip_identifies_takes_its_firmware_and_publishes_its_shared_structure() {
         0x6000_0000,
         "device wake in band: no M2 Mac has its GPIO"
     );
-    assert!(!host.chip.interrupt(), "masked until the host unmasks");
-    host.w0(0x2c34, u32::MAX);
-    assert!(host.chip.interrupt(), "the boot doorbell");
-    host.w0(0x2c30, u32::MAX);
-    assert!(!host.chip.interrupt());
+    assert!(host.chip.take_message(), "the boot message");
+    assert!(!host.chip.take_message());
     // The firmware image stays where it was written.
     assert_eq!(host.r2(RAM_BASE + 0x100), 0xdead_0100);
 }
@@ -520,7 +517,17 @@ fn an_iovar_is_answered_through_the_control_rings() {
         (0, vec![0, 0, 0, 0]),
         "set iovars read back"
     );
-    assert!(host.chip.interrupt(), "completions ring the doorbell");
+    // The mask as `createFirmwarePCIeIPC` sets it; the status is never
+    // cleared, and each answer still interrupts.
+    host.w0(0x2c34, 0);
+    let _ = host.chip.take_message();
+    assert_eq!(host.ioctl(262, b"mpc\0", 4).0, 0);
+    assert!(!host.chip.take_message(), "masked");
+    host.w0(0x2c34, 0x1_0100);
+    for _ in 0..2 {
+        assert_eq!(host.ioctl(262, b"mpc\0", 4).0, 0);
+        assert!(host.chip.take_message(), "completions ring the host");
+    }
 }
 
 #[test]

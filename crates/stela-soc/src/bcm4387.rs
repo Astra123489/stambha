@@ -122,6 +122,8 @@ const D2H_DOORBELLS: u32 = 0x3 | 0x3_0000;
 pub enum Request {
     /// Scan, answering with [`Bcm4387::scan_result`] and [`Bcm4387::scan_done`].
     Scan { sync_id: u16 },
+    /// End the scans not yet answered ([`Bcm4387::scan_aborted`]).
+    AbortScans,
     /// Join `ssid` (and `bssid` when nonzero) with the key the guest gave.
     Join {
         ssid: Vec<u8>,
@@ -174,6 +176,8 @@ pub struct Bcm4387 {
     halted: bool,
     mailbox_status: u32,
     mailbox_mask: u32,
+    /// An interrupt message waits to be sent ([`Self::raise`]).
+    message: bool,
     doorbell: bool,
     dongle: Option<msgbuf::Dongle>,
     mac: [u8; 6],
@@ -213,6 +217,7 @@ impl Bcm4387 {
             halted: false,
             mailbox_status: 0,
             mailbox_mask: 0,
+            message: false,
             doorbell: false,
             dongle: None,
             mac,
@@ -327,6 +332,13 @@ impl Bcm4387 {
     pub fn scan_done(&mut self, sync_id: u16) {
         if let Some(dongle) = &mut self.dongle {
             dongle.scan_done(sync_id);
+        }
+    }
+
+    /// The guest aborted scan `sync_id`.
+    pub fn scan_aborted(&mut self, sync_id: u16) {
+        if let Some(dongle) = &mut self.dongle {
+            dongle.scan_aborted(sync_id);
         }
     }
 
@@ -476,6 +488,10 @@ impl Bcm4387 {
         self.ram_write(SHARED_WORD, &shared.to_le_bytes());
         self.dongle = Some(dongle);
         self.raise();
+        // The boot ROM's message, which the mask does not hold back:
+        // `loadChipImage` waits 1 s for it before it looks at the RAM
+        // (0x1001933c4, `isBootMSISupported`).
+        self.message = true;
         let (module, vendor, version) = otp::MODULE;
         self.note(format!(
             "WLAN chip booted: {} RAM bytes written, NVRAM token {nvram:#010x}, shared at \
@@ -558,8 +574,13 @@ impl Bcm4387 {
         }
     }
 
+    /// The firmware rings the host: each ring is a message of its own
+    /// while the mask lets one of its doorbells through, whatever the
+    /// status already holds. macOS's `InterruptOccurredHelper` (DriverKit
+    /// driver, 0x1001b0ee0) neither reads nor clears the status.
     fn raise(&mut self) {
         self.mailbox_status |= D2H_DOORBELLS;
+        self.message |= self.mailbox_mask & D2H_DOORBELLS != 0;
     }
 
     // Backplane.
@@ -757,8 +778,8 @@ impl Function for Bcm4387 {
         }
     }
 
-    fn interrupt(&self) -> bool {
-        self.mailbox_status & self.mailbox_mask != 0
+    fn take_message(&mut self) -> bool {
+        core::mem::take(&mut self.message)
     }
 
     /// The chip starts over; what decides its fallback carries across,

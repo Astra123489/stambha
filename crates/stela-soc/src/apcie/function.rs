@@ -40,9 +40,9 @@ pub trait Function: Any {
         width: Width,
         value: u64,
     ) -> Result<(), Refusal>;
-    /// Whether the function's interrupt condition holds. Its MSI line is
-    /// asserted while it does and software enabled MSI.
-    fn interrupt(&self) -> bool {
+    /// Whether the function sends an interrupt message (MSI) now; asking
+    /// takes it.
+    fn take_message(&mut self) -> bool {
         false
     }
     /// PERST#, a link down or a Function Level Reset its configuration space

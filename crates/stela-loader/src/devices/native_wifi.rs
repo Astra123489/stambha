@@ -96,6 +96,14 @@ const MISSING_ENDPOINT: &str = "ignore-missing-endpoint";
 const MODULE: &str = "module-instance";
 const PLATFORM: &str = "hokkaido";
 const WLAN: &str = "/arm-io/wlan";
+/// The Wi-Fi address. `AppleBCMWLANProvisioningManager::validateData` fails
+/// the driver's start without one ("AppleBCMWLANCore::start failed at line
+/// 2497", boot 44): it must be 6 bytes, not zero and not multicast
+/// (`gatherMacAddress`), where the prepared tree has six zeros.
+const ADDRESS: &str = "local-mac-address";
+/// The address until the boot gives the host station's
+/// ([`set_wifi_address`]): locally administered, as `stela_soc`'s chip has.
+const DEFAULT_ADDRESS: [u8; 6] = [0x02, 0x53, 0x54, 0x4d, 0x42, 0x01];
 const MANUAL: [&str; 3] = [
     "manual-enable",
     "manual-enable-s2r",
@@ -322,6 +330,13 @@ fn admit(tree: &mut DeviceTree, stage: NativeWifi) -> core::result::Result<Vec<S
         wlan.set_property(MODULE, format!("{PLATFORM}\0").into_bytes())
             .map_err(|error| format!("{WLAN}: {error:?}"))?;
         notes.push(format!("{WLAN} {MODULE} {PLATFORM}"));
+        if !tree
+            .property(WLAN, ADDRESS)
+            .is_some_and(|p| usable_address(&p.value))
+        {
+            set_address(tree, DEFAULT_ADDRESS)?;
+            notes.push(format!("{WLAN} {ADDRESS}"));
+        }
         // J473AP's `/arm-io/wlan` names `/sacm` (`sacm,1`) in its
         // `function-sac`; nothing models that block, so a platform function
         // looked up there would wait for a provider that never starts. The
@@ -343,6 +358,23 @@ fn admit(tree: &mut DeviceTree, stage: NativeWifi) -> core::result::Result<Vec<S
         }
     }
     Ok(notes)
+}
+
+/// Whether macOS's Wi-Fi driver takes `address` as the interface's.
+fn usable_address(address: &[u8]) -> bool {
+    address.len() == 6 && address[0] & 1 == 0 && address.iter().any(|&byte| byte != 0)
+}
+
+fn set_address(tree: &mut DeviceTree, address: [u8; 6]) -> core::result::Result<(), String> {
+    tree.set_property(WLAN, ADDRESS, address.to_vec())
+        .map_err(|error| format!("{WLAN}: {error:?}"))
+}
+
+/// Give macOS's Wi-Fi interface the host station's `address`, in a tree
+/// [`admit_native_wifi`] gave the chip. Returns whether it did: an address
+/// the driver would refuse leaves the tree's own.
+pub fn set_wifi_address(tree: &mut DeviceTree, address: [u8; 6]) -> bool {
+    usable_address(&address) && set_address(tree, address).is_ok()
 }
 
 /// Give `node` `compatible` `value`, noting it when it changes.

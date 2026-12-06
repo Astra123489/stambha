@@ -219,3 +219,77 @@ fn the_chips_fallback_plugs_the_usb_adapter_in_again() {
         "{log}"
     );
 }
+
+/// macOS gates the root complex's PMGR domains when it powers off. The
+/// write was refused ("lifecycle sinks missing for /arm-io/apcie"); now the
+/// link goes down, the port returns to its power-on registers, and the
+/// chip is there again when the power is back.
+#[test]
+fn powering_the_root_complex_off_takes_the_link_down_and_resets_the_port() {
+    const SUPPLY: u64 = 0x2_3b70_0450;
+    const PORT0: u64 = 0x6_8100_0000;
+    const ECAM: u64 = 0x6_9000_0000;
+    let mut d = with_network();
+    let dart = d
+        .add_dart(
+            Range {
+                physical: DART,
+                bytes: 0x4000,
+            },
+            16,
+            None,
+            None,
+        )
+        .unwrap();
+    d.add_pcie(&controller(), &[(0, dart)]).unwrap();
+    for device in &d.power_devices {
+        assert!(!device.retention);
+    }
+    use stela_soc_data::board::PowerResource;
+    let gate = coverage::DomainId { die: 0, device: 1 };
+    let resource = |name: &str, owner| PowerResource {
+        clock_role: stela_soc_data::board::ClockRole::Consumer,
+        name: name.into(),
+        clocks: vec![gate],
+        power: vec![],
+        owner: Some(owner),
+        admission: coverage::Admission::Required,
+    };
+    let states = stela_soc_data::board::fixture_support::power_states_fixture(
+        vec![(SUPPLY, 4)],
+        vec![SUPPLY],
+        vec![coverage::Domain {
+            name: String::new(),
+            id: gate,
+            address: Some(SUPPLY),
+            parents: [None; 4],
+        }],
+        vec![
+            resource("/arm-io/apcie", PowerOwner::Mmio(ECAM)),
+            resource("/arm-io/apcie/pci-bridge0", PowerOwner::Mmio(ECAM)),
+        ],
+    );
+    d.add_power_states(
+        &[Range {
+            physical: SUPPLY,
+            bytes: 4,
+        }],
+        &[SUPPLY],
+    )
+    .unwrap();
+    d.connect_power_resources(&states, &[vec![dart]], &[false])
+        .unwrap();
+    assert!(d.power_refusals().is_empty());
+    enumerate(&mut d);
+    assert_eq!(d.read(0, PORT0 + 0x208, 4, 0).unwrap() & 1, 1);
+    d.write(0, SUPPLY, 4, 0, 0).unwrap();
+    assert_eq!(d.read(0, PORT0 + 0x208, 4, 0).unwrap() & 1, 0);
+    assert_eq!(d.read(0, PORT0 + 0x828, 4, 0).unwrap(), 0);
+    d.write(0, SUPPLY, 4, 0xf, 0).unwrap();
+    enumerate(&mut d);
+    assert_eq!(
+        d.read(0, ECAM + (1 << 20), 4, 0).unwrap() & 0xffff,
+        0x14e4,
+        "the chip answers again"
+    );
+}

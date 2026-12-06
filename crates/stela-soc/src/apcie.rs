@@ -71,7 +71,8 @@ use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec}
 use config::ConfigSpace;
 use function::Function;
 use stela_contracts::bus::{
-    Access, AdvancePolicy, Direction, MmioDevice, MmioError, Width, refuse,
+    Access, AdvancePolicy, Direction, Lifecycle, LifecycleState, MmioDevice, MmioError, Width,
+    refuse,
 };
 use stela_contracts::interrupt::{AicInput, Wire};
 use stela_soc_data::board::{PcieController, PciePort};
@@ -134,6 +135,7 @@ const LOG_LINES: usize = 256;
 
 /// One root port.
 struct Port {
+    described: PciePort,
     index: u32,
     registers: u64,
     phy_glue: u64,
@@ -148,7 +150,6 @@ struct Port {
     root: Box<ConfigSpace>,
     function: Option<Box<dyn Function>>,
     irq_level: bool,
-    msi_line: Option<AicInput>,
     announced: bool,
     memory_on: bool,
 }
@@ -177,6 +178,7 @@ impl Port {
         // ends at 0x100.
         root.writable_range(0x104, config::BYTES as u16);
         Self {
+            described: port.clone(),
             index: port.index,
             registers: port.registers,
             phy_glue: port.phy_glue,
@@ -190,10 +192,23 @@ impl Port {
             root,
             function,
             irq_level: false,
-            msi_line: None,
             announced: false,
             memory_on: false,
         }
+    }
+
+    /// Power off or a block reset: the port and its root port return to
+    /// their power-on state, the link down with no event, and the function
+    /// is reset as PERST# resets it. The interrupt keeps the level it drove
+    /// for [`Apcie::update_wires`] to lower.
+    fn power_on_reset(&mut self) {
+        let mut function = self.function.take();
+        if let Some(function) = &mut function {
+            function.reset();
+        }
+        let level = self.irq_level;
+        *self = Self::new(&self.described, function);
+        self.irq_level = level;
     }
 
     fn held(&self, offset: u64) -> u32 {
@@ -374,6 +389,7 @@ pub struct Apcie {
     ports: Vec<Port>,
     log: Log,
     unclaimed: u32,
+    lifecycle: LifecycleState,
 }
 
 impl Apcie {
@@ -411,6 +427,13 @@ impl Apcie {
             ports,
             log,
             unclaimed: 0,
+            lifecycle: LifecycleState {
+                powered: true,
+                clocked: true,
+                quiesced: false,
+                reset: false,
+                retention: false,
+            },
         }
     }
 
@@ -442,8 +465,8 @@ impl Apcie {
             .and_then(|()| port.stream(u16::from(port.secondary()) << 8))
     }
 
-    /// Bring the port interrupts and MSI lines to the functions' and
-    /// registers' state.
+    /// Bring the port interrupts to the registers' state and send the
+    /// functions' messages.
     pub fn update_wires(&mut self, access: &mut Access<'_>) {
         for port in &mut self.ports {
             let level = port.status & !port.mask != 0;
@@ -452,21 +475,25 @@ impl Apcie {
                 access.interrupts.set_level(Wire::Aic(port.irq), level);
             }
             let msi_on = port.held(PORT_MSICFG) & 1 != 0;
-            let line = port.function.as_ref().and_then(|function| {
-                let config = function.config();
-                let master = config.read16(config::COMMAND) & config::COMMAND_MASTER != 0;
-                let data = config.msi_data()?;
-                (port.link_up && msi_on && master && function.interrupt())
-                    .then(|| AicInput::new(0, (self.msi_offset + u32::from(data)) as u16))
-            });
-            if line != port.msi_line {
-                if let Some(old) = port.msi_line {
-                    access.interrupts.set_level(Wire::Aic(old), false);
-                }
-                if let Some(new) = line {
-                    access.interrupts.set_level(Wire::Aic(new), true);
-                }
-                port.msi_line = line;
+            let Some(function) = port.function.as_mut() else {
+                continue;
+            };
+            // A message the port or the function may not send yet is lost,
+            // as on PCIe.
+            if !function.take_message() {
+                continue;
+            }
+            let config = function.config();
+            let master = config.read16(config::COMMAND) & config::COMMAND_MASTER != 0;
+            if let Some(data) = config.msi_data()
+                && port.link_up
+                && msi_on
+                && master
+            {
+                // The AIC latches the rise (`Aic2::message_inputs`).
+                let line = AicInput::new(0, (self.msi_offset + u32::from(data)) as u16);
+                access.interrupts.set_level(Wire::Aic(line), true);
+                access.interrupts.set_level(Wire::Aic(line), false);
             }
         }
     }
@@ -684,7 +711,36 @@ fn all_ones(width: Width) -> u32 {
     width.mask() as u32
 }
 
+/// The PMGR's `APCIE_*` domains: macOS gates them at power off.
+impl Lifecycle for Apcie {
+    fn check_lifecycle(&self, _: LifecycleState) -> Result<(), stela_contracts::Refusal> {
+        Ok(())
+    }
+
+    fn set_lifecycle(&mut self, proposed: LifecycleState, access: &mut Access<'_>) {
+        let off = self.lifecycle.powered && !proposed.powered && !proposed.retention;
+        if off || !self.lifecycle.reset && proposed.reset {
+            self.common_held.clear();
+            self.held.clear();
+            for port in &mut self.ports {
+                port.power_on_reset();
+            }
+            self.log.line(String::from(if off {
+                "APCIE powered off\n"
+            } else {
+                "APCIE reset\n"
+            }));
+        }
+        self.lifecycle = proposed;
+        self.update_wires(access);
+    }
+}
+
 impl MmioDevice for Apcie {
+    fn lifecycle(&mut self) -> Option<&mut dyn Lifecycle> {
+        Some(self)
+    }
+
     fn advance_policy(&self) -> AdvancePolicy {
         AdvancePolicy::Passive
     }

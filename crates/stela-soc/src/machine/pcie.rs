@@ -83,6 +83,12 @@ impl AppleDevices {
                 .map(device, physical, bytes, physical)
                 .map_err(|error| refuse!("PCIe window placement: {error}", ?error))?;
         }
+        self.register_power_device(controller.config.0, device, false)?;
+        if let Some(Controller::V2(id)) = self.aic
+            && let Some(aic) = self.bus.device_mut::<Aic2>(id)
+        {
+            aic.message_inputs(controller.msi_offset, controller.msi_vectors);
+        }
         self.pcie = Some(PcieMaster {
             apcie: device,
             darts: darts.iter().map(|&(port, dart)| (port, dart.0)).collect(),
