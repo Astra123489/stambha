@@ -227,7 +227,6 @@ pub fn devices_with_memory<C: ConsoleSink + 'static>(
         )?;
     }
     let restore_usb = add_usbs(&mut devices, board, &darts, usb, input, restore, log)?;
-    add_pcie(&mut devices, board, &darts, log)?;
     if let Some(aes) = board.aes {
         let ranges: Vec<Range> = aes
             .ranges
@@ -246,6 +245,9 @@ pub fn devices_with_memory<C: ConsoleSink + 'static>(
         )?;
     }
     add_soc_banks(&mut devices, board)?;
+    // After the SoC's banks: the PMGR's fabric bridge for the root complex
+    // lies in one of its register windows, which owns what the bridge leaves.
+    add_pcie(&mut devices, board, &darts, log)?;
     add_memory_controllers(&mut devices, board, programmed, native_memory, log)?;
     log(format_args!(
         "DEVICES uart={:#x}+{:#x} irq={} wdt={:#x}+{:#x} irq={} aic={:#x} nr_irq={} \
@@ -282,8 +284,8 @@ pub fn devices_with_memory<C: ConsoleSink + 'static>(
 
 /// Whether `board`'s PCIe root complex places among the devices it shares
 /// the bus with: on a scratch machine, the board's DARTs, its PMGR power
-/// states, the root complex with each port's DART route, and the SoC's
-/// register banks, in [`devices_with_memory`]'s order. A boot checks the
+/// states, the SoC's register banks and the root complex with each port's
+/// DART route, in [`devices_with_memory`]'s order. A boot checks the
 /// native Wi-Fi tree with this before taking it, so a window of the root
 /// complex another bank claims turns the path off instead of stopping
 /// "Setting up the Mac's hardware".
@@ -292,8 +294,8 @@ pub fn pcie_placement(board: &Board) -> Result<()> {
     let mut devices = AppleDevices::for_boot_processor(boot);
     let darts = Darts::place(&mut devices, board)?;
     add_power_states(&mut devices, board, &mut |_| {})?;
-    add_pcie(&mut devices, board, &darts, &mut |_| {})?;
-    add_soc_banks(&mut devices, board)
+    add_soc_banks(&mut devices, board)?;
+    add_pcie(&mut devices, board, &darts, &mut |_| {})
 }
 
 /// The PCIe root complex, each port's function reaching RAM through its

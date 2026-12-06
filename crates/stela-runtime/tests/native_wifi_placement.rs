@@ -64,27 +64,167 @@ fn mac_mini_m2_places_without_its_own_wifi_hardware() {
     boot_accepts(&tree, &hidden).unwrap();
 }
 
-/// Test 5's stop: with the Wi-Fi path the root complex's last window and
-/// the PMGR's fabric bridge for the root complex claimed the same bytes
-/// ("bridge placement: Overlap"), which stopped every native Wi-Fi boot at
-/// "Setting up the Mac's hardware". The boot's check sees it and leaves the
-/// tree and hidden-device ledger as `--no-wifi-native` has them.
+/// Both Wi-Fi stages place on the real tree: the root complex's window at
+/// 0x6_8c00_0000 owns what the PMGR's fabric bridge for the root complex
+/// leaves, where test 5 stopped with "bridge placement: Overlap".
 #[test]
 #[ignore = "oracle: STELA_TEST_M2_DT_DIR"]
-fn mac_mini_m2_wifi_path_that_does_not_place_falls_back() {
+fn mac_mini_m2_places_its_own_wifi_hardware() {
     for stage in [NativeWifi::Chip, NativeWifi::Port] {
         let mut tree = j473();
         let mut hidden = admitted(&mut tree);
         let mut edited = tree.clone();
         let mut edited_hidden = hidden.clone();
         admit_native_wifi(&mut edited, stage, &mut edited_hidden).unwrap();
-        let error = boot_accepts(&edited, &edited_hidden).unwrap_err();
-        assert!(error.contains("bridge placement"), "{stage:?}: {error}");
+        boot_accepts(&edited, &edited_hidden).unwrap_or_else(|e| panic!("{stage:?}: {e}"));
+        admit_native_wifi_checked(&mut tree, stage, &mut hidden, boot_accepts).unwrap();
+        assert_eq!((tree, hidden), (edited, edited_hidden));
+    }
+}
+
+/// A Wi-Fi tree whose root complex does not place (here its ECAM window
+/// moved over its common block) turns the path off: the tree and
+/// hidden-device ledger stay as `--no-wifi-native` has them.
+#[test]
+#[ignore = "oracle: STELA_TEST_M2_DT_DIR"]
+fn mac_mini_m2_wifi_path_that_does_not_place_falls_back() {
+    for stage in [NativeWifi::Chip, NativeWifi::Port] {
+        let mut tree = j473();
+        let mut hidden = admitted(&mut tree);
+        let mut reg = tree.property("/arm-io/apcie", "reg").unwrap().value.clone();
+        let common = reg[16..24].to_vec();
+        reg[..8].copy_from_slice(&common);
+        tree.set_property("/arm-io/apcie", "reg", reg).unwrap();
         let before = (tree.clone(), hidden.clone());
         let reason =
             admit_native_wifi_checked(&mut tree, stage, &mut hidden, boot_accepts).unwrap_err();
-        assert!(reason.contains("bridge placement"), "{stage:?}: {reason}");
+        assert!(
+            reason.contains("PCIe window placement"),
+            "{stage:?}: {reason}"
+        );
         assert_eq!((tree.clone(), hidden.clone()), before);
         boot_accepts(&tree, &hidden).unwrap();
+    }
+}
+
+/// The boot's whole mount (`mount::devices`) of the Wi-Fi tree up to its
+/// memory controllers, which need the boot's own RAM owners, with stand-in
+/// host inputs: an SSD of zeros, no cables, zero entropy and a USB-C HPM
+/// image (`STELA_TEST_HPM_IMAGE`, any M2 board's) for each HPM. Test 5
+/// stopped here with the root complex's window and the PMGR's fabric bridge
+/// both claiming 0x6_8c00_0000.
+#[test]
+#[ignore = "oracle: STELA_TEST_M2_DT_DIR and STELA_TEST_HPM_IMAGE"]
+fn mac_mini_m2_mounts_with_its_own_wifi_hardware() {
+    use stela_soc::machine::{
+        ConsoleBusy, ConsoleSink, Scanout, ScanoutFormat, ScanoutMode, UsbCables,
+    };
+    struct Discard;
+    /// An SSD of zeros, as `stela-dev boot check` mounts, that drops writes.
+    struct Sparse {
+        identity: stela_drivers::block::Identity,
+    }
+    impl stela_drivers::block::BlockDevice for Sparse {
+        fn identity(&self) -> &stela_drivers::block::Identity {
+            &self.identity
+        }
+        fn read(
+            &mut self,
+            lba: u64,
+            buffer: &mut [u8],
+        ) -> Result<(), stela_drivers::block::BlockError> {
+            self.identity.check(lba, buffer.len())?;
+            buffer.fill(0);
+            Ok(())
+        }
+        fn write(&mut self, lba: u64, data: &[u8]) -> Result<(), stela_drivers::block::BlockError> {
+            self.identity.check_write(lba, data.len()).map(drop)
+        }
+    }
+    impl ConsoleSink for Discard {
+        fn transmit(&mut self, _: u8) -> Result<(), ConsoleBusy> {
+            Ok(())
+        }
+    }
+    impl Scanout for Discard {
+        fn mode(&self) -> ScanoutMode {
+            ScanoutMode {
+                width: 1920,
+                height: 1080,
+                format: ScanoutFormat::Bgra8888,
+            }
+        }
+        fn present(&mut self, _: &[u8]) -> Result<(), stela_contracts::Refusal> {
+            Ok(())
+        }
+    }
+    let hpm = std::fs::read(std::env::var("STELA_TEST_HPM_IMAGE").unwrap()).unwrap();
+    let firmware = |name: &str| name.starts_with("USB-C_").then_some(hpm.as_slice());
+    for stage in [NativeWifi::Chip, NativeWifi::Port] {
+        let mut tree = j473();
+        let mut hidden = admitted(&mut tree);
+        admit_native_wifi_checked(&mut tree, stage, &mut hidden, boot_accepts).unwrap();
+        let bytes = tree.serialize();
+        let mut board = board::board(&bytes).unwrap();
+        assert!(board.pcie.is_some(), "{stage:?}");
+        if let Some(sep) = board.sep.as_mut() {
+            sep.ecid.get_or_insert(0);
+        }
+        if let Some(states) = board.power_states.as_mut() {
+            states.apply_admission(&bytes, &hidden).unwrap();
+        }
+        let mut log = String::new();
+        let error = mount::devices(
+            &board,
+            Discard,
+            mount::Inputs {
+                programmed: mount::memory_locks(None, &Default::default()),
+                reset: None,
+                now: 0,
+                wall: None,
+                rtc_anchor: None,
+                backing: Some(Box::new(Sparse {
+                    identity: stela_drivers::block::Identity {
+                        transport: stela_drivers::block::Transport::Nvme,
+                        location: "check".into(),
+                        model: "sparse".into(),
+                        serial: "STELACHECK".into(),
+                        blocks: 256 << 18,
+                        block_size: 4096,
+                        read_only: false,
+                        features: Default::default(),
+                    },
+                })),
+                sep_state: None,
+                sep_observe: false,
+                sep_recovery_policy_nonce: None,
+                entropy: Box::new(|bytes: &mut [u8]| {
+                    bytes.fill(0);
+                    Ok(())
+                }),
+                restore: false,
+                input: false,
+                usb: UsbCables::default(),
+                scanout: Some(Box::new(Discard)),
+                firmware: &firmware,
+                build: Some(stela_formats::builds::find("26B123").unwrap()),
+            },
+            &mut |arguments| log.push_str(&arguments.to_string()),
+        )
+        .err()
+        .expect("the boot's memory owners are not stood in");
+        // Every device the mount places before the memory controllers,
+        // the root complex and the SoC's banks among them, placed; the
+        // memory controllers need the boot's canonical RAM owners, which a
+        // host test has none of.
+        let error = error.to_string();
+        assert!(
+            error.contains("MCC/DCS/PTD mount requires"),
+            "{stage:?}: {error}"
+        );
+        assert!(
+            log.contains("DEVICES apcie config=0x690000000+0x10000000"),
+            "{log}"
+        );
     }
 }
