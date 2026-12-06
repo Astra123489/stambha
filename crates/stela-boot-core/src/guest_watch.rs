@@ -16,6 +16,11 @@
 //! A console with no line for [`STALL_MILLIS`] before the guest's first
 //! frame reached the screen is only named, once a quiet stretch, as
 //! `BOOT STALLED?`: macOS may still be working.
+//!
+//! A panic whose backtrace names a native Wi-Fi driver
+//! (`wifi_native::panic_record`) is named too, once, so the boot can leave
+//! the record that turns native Wi-Fi off for the next one.
+use crate::wifi_native::{Driver, panic_record};
 use alloc::string::String;
 
 /// How long a panic is left to finish printing, or to reset the machine,
@@ -62,6 +67,9 @@ pub enum Event {
     Panicked { line: String, keep_running: bool },
     /// The hold after the panic ended with no reset: stop the run.
     Stop(Panic),
+    /// The panic's log names this native Wi-Fi driver as a kext in its
+    /// backtrace; given once, after [`Event::Panicked`].
+    NativeWifi(Driver),
     /// The console has been quiet this many seconds before the guest's
     /// first frame, since `last` (none: no line yet).
     Stalled { seconds: u64, last: Option<String> },
@@ -81,6 +89,10 @@ pub struct Watch {
     last: Option<(u64, String)>,
     /// This quiet stretch was named.
     warned: bool,
+    /// The first native Wi-Fi driver the panic's log names, and whether
+    /// [`Event::NativeWifi`] was given.
+    wifi: Option<Driver>,
+    wifi_said: bool,
 }
 
 impl Watch {
@@ -93,6 +105,8 @@ impl Watch {
             stopped: false,
             last: None,
             warned: false,
+            wifi: None,
+            wifi_said: false,
         }
     }
 
@@ -115,7 +129,12 @@ impl Watch {
         self.last = Some((now, kept(text)));
         self.warned = false;
         match &mut self.panic {
-            Some(panic) => panic.lines = panic.lines.saturating_add(1).min(PANIC_LINES),
+            Some(panic) => {
+                panic.lines = panic.lines.saturating_add(1).min(PANIC_LINES);
+                if self.wifi.is_none() {
+                    self.wifi = panic_record::panic_driver(text);
+                }
+            }
             None if beginning && begins_panic(text) => {
                 self.panic = Some(Panic {
                     at: now,
@@ -139,6 +158,12 @@ impl Watch {
                     line: panic.line.clone(),
                     keep_running: self.keep_running,
                 });
+            }
+            if let Some(driver) = self.wifi
+                && !self.wifi_said
+            {
+                self.wifi_said = true;
+                return Some(Event::NativeWifi(driver));
             }
             if !self.keep_running
                 && !self.stopped

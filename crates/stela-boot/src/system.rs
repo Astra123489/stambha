@@ -1283,6 +1283,7 @@ fn load(
             runtime_regions: runtime.regions,
             serial_present: crate::serial::present(),
             intel_guc_earlier: crate::log_file::earlier_guc(),
+            wifi_native_earlier: crate::log_file::earlier_wifi_native(),
         });
     }
     // SAFETY: boot services ended; the completed root maps this code and

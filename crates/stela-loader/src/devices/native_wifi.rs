@@ -8,14 +8,35 @@
 //! - `/arm-io/apcie` gets `apcie,t8112` back, which `AppleT8112PCIe` binds,
 //!   and `pci-bridge0` its `apcie-bridge`, which `ApplePCIEHostBridge` binds
 //!   on the root port.
-//! - Port 0 loses `manual-enable` and `manual-enable-s2r`.
-//!   `AppleEmbeddedPCIEPort::initWithAPCIeAndRegistryEntry` reads them
-//!   (0xfffffe000944e420..0x944e488) and `AppleEmbeddedPCIE::configure`
-//!   enables at boot only the ports `autoEnable` (0x...9456214) accepts,
-//!   then waits for their links (`_waitForLinkUp`, 0x...944337c). A
-//!   manual-enable port waits for a client's `PrtC` platform function,
-//!   which on J473AP only `AppleMultiFunctionManager` calls for the WLAN.
-//!   Without the property the controller trains port 0 itself.
+//! - With `--wifi-native-port` port 0 loses `manual-enable` and
+//!   `manual-enable-s2r`. `AppleEmbeddedPCIEPort::initWithAPCIeAndRegistryEntry`
+//!   reads them (0xfffffe000944e420..0x944e488) and
+//!   `AppleEmbeddedPCIE::configure` enables at boot only the ports
+//!   `autoEnable` (0x...9456214) accepts, then waits for their links
+//!   (`_waitForLinkUp`, 0x...944337c). A manual-enable port waits for a
+//!   client's `PrtC` platform function, which on J473AP only
+//!   `AppleMultiFunctionManager` calls for the WLAN, and that stage binds
+//!   no WLAN client: without the property the controller trains port 0
+//!   itself.
+//! - With `--wifi-native` port 0 keeps both, as on a Mac: the WLAN clients
+//!   bind, and the port is theirs to enable. `AppleOLYHAL::start` turns
+//!   the port on through `AppleMultiFunctionManager`, whose `chipReset`
+//!   (27.2 j475d kernelcache 0xfffffe0009aea03c) calls `PrtC` and retries
+//!   it ten times, 1 s apart, each after a WLAN `REG_ON` off and on (SMC
+//!   `gP0d`, the twenty writes test 6 logged from 40.7 s to 51.9 s). A
+//!   port the controller already trained refuses each call:
+//!   `AppleEmbeddedPCIEPort::enableGated` (0x...9465128) answers "trying to
+//!   enable the port that is already enabled" with kIOReturnAborted. So
+//!   `AppleOLYHAL::start` failed ("BCMWLAN Device did Not Enumerate") and
+//!   stopped, and when the provider was matched again after the userspace
+//!   reboot (`deferred rematching`), a second `start` found the function's
+//!   `IOPCIDevice` already published: the publish notifier `start` installs
+//!   before it creates its PCIe port interface (`addMatchingNotification`
+//!   at 0x...9b147c8, `createPortInterfacePCIe` at 0x...9b14b94) ran at
+//!   once and its handler (`serviceNotifier` block, 0x...9b1a5ac) read the
+//!   interface, still NULL, and panicked with a data abort at address 0
+//!   (test 6, boots 39 and 40). On a Mac the function only appears once
+//!   `AppleOLYHAL` has turned the port on, after the interface exists.
 //! - The other root ports go: J473AP's port 1 (an ASM3142 xHCI) and port 2
 //!   (Ethernet) have no model, and each names its own DART
 //!   (`function-dart_*`) that admission hid; `initWithAPCIeAndRegistryEntry`
@@ -165,9 +186,14 @@ fn admit(tree: &mut DeviceTree, stage: NativeWifi) -> core::result::Result<Vec<S
         return Err(format!("{PORT0} is not apcie-port 0"));
     }
     set_compatible(port, PORT0, b"apcie-bridge\0", &mut notes)?;
-    for name in MANUAL {
-        if port.remove_property(name).is_some() {
-            notes.push(format!("{PORT0} -{name}"));
+    // Only the port stage, which binds no WLAN client to enable the port,
+    // has the controller train it at boot; the chip stage leaves it to
+    // `AppleMultiFunctionManager`, as on a Mac (module documentation).
+    if stage == NativeWifi::Port {
+        for name in MANUAL {
+            if port.remove_property(name).is_some() {
+                notes.push(format!("{PORT0} -{name}"));
+            }
         }
     }
     let dart = port

@@ -1051,6 +1051,16 @@ fn watch_millis() -> u64 {
     }
 }
 
+/// Whether this boot presents macOS's own Wi-Fi hardware
+/// (`stela_boot_core::wifi_native`), so a panic in its drivers is recorded
+/// for the next boot ([`watch_guest`]).
+static NATIVE_WIFI: AtomicBool = AtomicBool::new(false);
+
+/// This boot presents macOS's own Wi-Fi hardware.
+fn native_wifi_presented() {
+    NATIVE_WIFI.store(true, Ordering::Relaxed);
+}
+
 /// Run on after a guest panic (`--keep-running-on-panic`).
 fn keep_running_on_panic(keep: bool) {
     GUEST_WATCH.try_with(|watch| watch.keep_running(keep));
@@ -1087,6 +1097,33 @@ pub(super) fn watch_guest() -> Option<Stop> {
                 ));
             }
             output::store_soon();
+            None
+        }
+        Event::NativeWifi(driver) => {
+            use stela_boot_core::wifi_native::Record;
+            if NATIVE_WIFI.load(Ordering::Relaxed) {
+                // The record the next boot reads back (`log_file`), stored
+                // with the panic's own lines.
+                output::arguments(format_args!(
+                    "WIFI NATIVE panic: macOS panicked in {} with native Wi-Fi on; the next boot \
+                     turns native Wi-Fi off (--wifi-native tries it again)\n",
+                    driver.id()
+                ));
+                output::arguments(format_args!(
+                    "{}",
+                    Record {
+                        driver,
+                        kept: false
+                    }
+                    .line()
+                ));
+                output::store_soon();
+            } else {
+                output::arguments(format_args!(
+                    "GUEST PANIC names {} while native Wi-Fi is off: nothing is recorded\n",
+                    driver.id()
+                ));
+            }
             None
         }
         Event::Stop(panic) => {
