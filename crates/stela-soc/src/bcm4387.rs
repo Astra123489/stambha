@@ -182,7 +182,8 @@ pub struct Bcm4387 {
     /// What the guest asked of the host station and waits for.
     guest: host::Guest,
     /// Whether macOS's driver has read or written the BARs since the last
-    /// reset, brought the interface up, and how many resets it made.
+    /// reset, brought the interface up, and how many resets it made since
+    /// the interface last stayed up ([`host::STEADY_MS`]).
     touched: bool,
     up_seen: bool,
     resets: u32,
@@ -403,6 +404,9 @@ impl Bcm4387 {
             };
             if let Some(reason) = self.watch.check(view.now_ms, view.guest_alive, progress) {
                 self.fail(reason);
+            }
+            if self.watch.steady() {
+                self.resets = 0;
             }
         }
         if self.dongle.is_none() {
@@ -757,7 +761,9 @@ impl Function for Bcm4387 {
         self.resets = resets;
         self.failed = failed;
         self.trace = trace;
-        self.note(format!("WLAN chip reset ({resets} so far)\n"));
+        self.note(format!(
+            "WLAN chip reset ({resets} since its interface last stayed up)\n"
+        ));
     }
 
     fn pending(&self) -> bool {

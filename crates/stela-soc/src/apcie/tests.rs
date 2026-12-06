@@ -436,7 +436,7 @@ fn a_function_level_reset_starts_the_chip_over_and_keeps_the_link() {
     assert!(
         chip.take_trace()
             .concat()
-            .contains("WLAN chip reset (1 so far)")
+            .contains("WLAN chip reset (1 since")
     );
     // The placeholder advertises no FLR: the bit does nothing.
     let mut bench = Bench::new();

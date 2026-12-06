@@ -174,13 +174,23 @@ pub const DRIVER_START_MS: u64 = 120_000;
 /// to bringing its interface up (`WLC_UP`): the firmware download, the
 /// boot and the bring-up iovars, under emulation.
 pub const BRING_UP_MS: u64 = 240_000;
+/// How long macOS's network may run with its Wi-Fi driver touching the chip
+/// and never starting its firmware: `AppleOLYHAL` leaves the Wi-Fi of a
+/// driver that failed to start down and tries it again every 10 s, without
+/// a reset.
+pub const FIRMWARE_START_MS: u64 = 120_000;
+/// How long the interface stays up before the resets before it no longer
+/// count: a driver that comes up and fails again soon after loops too.
+pub const STEADY_MS: u64 = 60_000;
 /// How long the chip's messages may wait for macOS's driver to take them
 /// (a full completion ring, an ioctl answer with no buffer posted for it)
 /// once its interface came up.
 pub const STALL_MS: u64 = 120_000;
-/// How many chip resets (PERST# or a link down) macOS's driver may make
-/// before the chip counts as failing in a loop.
-pub const MAX_RESETS: u32 = 4;
+/// How many chip resets (PERST#, a link down or a Function Level Reset)
+/// macOS may make without the interface staying up ([`STEADY_MS`]) before
+/// the chip counts as failing in a loop. A driver's start makes one or two
+/// (`AppleBCMWLANBusInterfacePCIe::reset` halts the chip with its port off).
+pub const MAX_RESETS: u32 = 3;
 
 /// How far macOS's Wi-Fi driver got with the chip ([`Watch::check`]).
 #[derive(Debug, Clone, Copy, Default)]
@@ -193,6 +203,7 @@ pub struct Progress {
     pub up: bool,
     /// The chip's messages wait for it now.
     pub stalled: bool,
+    /// The resets since the interface last stayed up.
     pub resets: u32,
 }
 
@@ -207,9 +218,17 @@ pub struct Watch {
     alive_ms: Option<u64>,
     touched_ms: Option<u64>,
     stalled_ms: Option<u64>,
+    up_ms: Option<u64>,
+    steady: bool,
 }
 
 impl Watch {
+    /// Whether the interface had stayed up for [`STEADY_MS`] at the last
+    /// check, so that the resets before it no longer count.
+    pub fn steady(&self) -> bool {
+        self.steady
+    }
+
     /// Why the chip has failed at `now_ms`, if it has; `guest_alive` is
     /// whether macOS's network runs.
     pub fn check(&mut self, now_ms: u64, guest_alive: bool, progress: Progress) -> Option<String> {
@@ -235,6 +254,16 @@ impl Watch {
                 });
         }
         let touched = *self.touched_ms.get_or_insert(now_ms);
+        if !progress.booted
+            && self
+                .alive_ms
+                .is_some_and(|alive| now_ms >= alive.max(touched).saturating_add(FIRMWARE_START_MS))
+        {
+            return Some(format!(
+                "macOS's Wi-Fi driver touched the chip and started no firmware within {} s",
+                FIRMWARE_START_MS / 1000
+            ));
+        }
         if !progress.up {
             return (now_ms >= touched.saturating_add(BRING_UP_MS)).then(|| {
                 format!(
@@ -249,6 +278,8 @@ impl Watch {
                 )
             });
         }
+        let up = *self.up_ms.get_or_insert(now_ms);
+        self.steady = now_ms >= up.saturating_add(STEADY_MS);
         if !progress.stalled {
             self.stalled_ms = None;
             return None;
@@ -266,6 +297,8 @@ impl Watch {
     pub fn rearm(&mut self) {
         self.touched_ms = None;
         self.stalled_ms = None;
+        self.up_ms = None;
+        self.steady = false;
     }
 }
 
