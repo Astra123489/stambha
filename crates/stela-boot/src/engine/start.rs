@@ -1169,6 +1169,10 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
         ) {
             Ok(notes) => {
                 super::native_wifi_presented();
+                // macOS's Wi-Fi interface has the host station's address.
+                if let Some(network) = &guest_network {
+                    stela_loader::devices::set_wifi_address(&mut assigned.tree, network.mac().0);
+                }
                 output::arguments(format_args!(
                     "WIFI NATIVE {stage:?}: Apple's PCIe root complex and its port 0 are \
                      presented ({} DeviceTree changes)\n",
