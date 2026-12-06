@@ -103,13 +103,16 @@ impl fmt::Debug for Credential {
 
 /// `BRCMF_WSEC_PASSPHRASE`: the key of `brcmf_wsec_pmk_le` is a passphrase.
 const WSEC_PASSPHRASE: u16 = 1;
-/// `wl_wsec_info_t`'s version and the type of its passphrase TLV
-/// (`WL_WSEC_INFO_BSS_PMK_PASSPHRASE`, 0x100 + 8 in Broadcom's
-/// `wlioctl.h`). [Inference: Apple's `setAssocWsecInfoPMKPassword` sets
-/// it; the first hardware join's `WLAN join requested` line names the key
-/// the chip took.]
+/// `wl_wsec_info_t`'s version and the type of its PMK and password TLV, as
+/// `AppleBCMWLANJoinAdapter::setAssocWsecInfoPMKPassword` builds it (26B123
+/// DriverKit driver, 0x100041d08): a structure of version 0x100 and its
+/// length, with the PMK's length and offset at 0x1c and the password's at
+/// 0x20, both offsets from the structure. `setKey` (0x10003ee24) sends it
+/// after the same password through `WLC_SET_WSEC_PMK`.
 const WSEC_INFO_VERSION: u8 = 1;
-const WSEC_INFO_PASSPHRASE: u16 = 0x108;
+const WSEC_INFO_PMK_PASSWORD: u16 = 0x108;
+const WSEC_INFO_PMK_AT: usize = 0x1c;
+const WSEC_INFO_PASSWORD_AT: usize = 0x20;
 
 impl Credential {
     /// `WLC_SET_WSEC_PMK`'s `brcmf_wsec_pmk_le`: the key's length, its
@@ -127,7 +130,8 @@ impl Credential {
     }
 
     /// `wsec_info`'s `wl_wsec_info_t`: version, two pad bytes, the TLV
-    /// count, then TLVs of a 16-bit type and length; its passphrase TLV.
+    /// count, then TLVs of a 16-bit type and length; its PMK and password
+    /// TLV's password, or its 32-byte PMK when it has no password.
     pub fn from_wsec_info(value: &[u8]) -> Option<Self> {
         if *value.first()? != WSEC_INFO_VERSION {
             return None;
@@ -137,8 +141,22 @@ impl Credential {
             let kind = u16::from_le_bytes([*rest.first()?, *rest.get(1)?]);
             let length = usize::from(u16::from_le_bytes([*rest.get(2)?, *rest.get(3)?]));
             let data = rest.get(4..4 + length)?;
-            if kind == WSEC_INFO_PASSPHRASE {
-                return Some(Self::Passphrase(Zeroizing::new(data.to_vec())));
+            if kind == WSEC_INFO_PMK_PASSWORD {
+                let part = |at: usize| {
+                    let half = |at: usize| {
+                        let bytes = data.get(at..at + 2)?;
+                        Some(usize::from(u16::from_le_bytes([bytes[0], bytes[1]])))
+                    };
+                    let (length, offset) = (half(at)?, half(at + 2)?);
+                    data.get(offset..offset + length)
+                        .filter(|part| !part.is_empty())
+                };
+                return match part(WSEC_INFO_PASSWORD_AT) {
+                    Some(password) => Some(Self::Passphrase(Zeroizing::new(password.to_vec()))),
+                    None => Some(Self::Pmk(Zeroizing::new(
+                        part(WSEC_INFO_PMK_AT)?.try_into().ok()?,
+                    ))),
+                };
             }
             rest = &rest[4 + length..];
         }
@@ -353,6 +371,11 @@ impl Guest {
                     {
                         self.host_scan_ms = Some(now);
                         commands.push(HostCommand::Scan);
+                    }
+                }
+                Request::AbortScans => {
+                    for scan in self.scans.drain(..) {
+                        chip.scan_aborted(scan.sync_id);
                     }
                 }
                 Request::Join { ssid, .. } if chip.failed.is_some() => {

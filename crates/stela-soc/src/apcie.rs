@@ -150,7 +150,6 @@ struct Port {
     root: Box<ConfigSpace>,
     function: Option<Box<dyn Function>>,
     irq_level: bool,
-    msi_line: Option<AicInput>,
     announced: bool,
     memory_on: bool,
 }
@@ -193,7 +192,6 @@ impl Port {
             root,
             function,
             irq_level: false,
-            msi_line: None,
             announced: false,
             memory_on: false,
         }
@@ -201,16 +199,16 @@ impl Port {
 
     /// Power off or a block reset: the port and its root port return to
     /// their power-on state, the link down with no event, and the function
-    /// is reset as PERST# resets it. The wires keep the levels they drove
+    /// is reset as PERST# resets it. The interrupt keeps the level it drove
     /// for [`Apcie::update_wires`] to lower.
     fn power_on_reset(&mut self) {
         let mut function = self.function.take();
         if let Some(function) = &mut function {
             function.reset();
         }
-        let wires = (self.irq_level, self.msi_line);
+        let level = self.irq_level;
         *self = Self::new(&self.described, function);
-        (self.irq_level, self.msi_line) = wires;
+        self.irq_level = level;
     }
 
     fn held(&self, offset: u64) -> u32 {
@@ -467,8 +465,8 @@ impl Apcie {
             .and_then(|()| port.stream(u16::from(port.secondary()) << 8))
     }
 
-    /// Bring the port interrupts and MSI lines to the functions' and
-    /// registers' state.
+    /// Bring the port interrupts to the registers' state and send the
+    /// functions' messages.
     pub fn update_wires(&mut self, access: &mut Access<'_>) {
         for port in &mut self.ports {
             let level = port.status & !port.mask != 0;
@@ -477,21 +475,25 @@ impl Apcie {
                 access.interrupts.set_level(Wire::Aic(port.irq), level);
             }
             let msi_on = port.held(PORT_MSICFG) & 1 != 0;
-            let line = port.function.as_ref().and_then(|function| {
-                let config = function.config();
-                let master = config.read16(config::COMMAND) & config::COMMAND_MASTER != 0;
-                let data = config.msi_data()?;
-                (port.link_up && msi_on && master && function.interrupt())
-                    .then(|| AicInput::new(0, (self.msi_offset + u32::from(data)) as u16))
-            });
-            if line != port.msi_line {
-                if let Some(old) = port.msi_line {
-                    access.interrupts.set_level(Wire::Aic(old), false);
-                }
-                if let Some(new) = line {
-                    access.interrupts.set_level(Wire::Aic(new), true);
-                }
-                port.msi_line = line;
+            let Some(function) = port.function.as_mut() else {
+                continue;
+            };
+            // A message the port or the function may not send yet is lost,
+            // as on PCIe.
+            if !function.take_message() {
+                continue;
+            }
+            let config = function.config();
+            let master = config.read16(config::COMMAND) & config::COMMAND_MASTER != 0;
+            if let Some(data) = config.msi_data()
+                && port.link_up
+                && msi_on
+                && master
+            {
+                // The AIC latches the rise (`Aic2::message_inputs`).
+                let line = AicInput::new(0, (self.msi_offset + u32::from(data)) as u16);
+                access.interrupts.set_level(Wire::Aic(line), true);
+                access.interrupts.set_level(Wire::Aic(line), false);
             }
         }
     }

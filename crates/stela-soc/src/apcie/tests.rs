@@ -74,8 +74,8 @@ impl Function for Raising {
     ) -> Result<(), stela_contracts::Refusal> {
         Ok(())
     }
-    fn interrupt(&self) -> bool {
-        self.raised
+    fn take_message(&mut self) -> bool {
+        core::mem::take(&mut self.raised)
     }
     fn reset(&mut self) {
         self.inner.reset();
@@ -357,7 +357,7 @@ fn a_bar_assigned_in_the_32_bit_window_reaches_the_function() {
 }
 
 #[test]
-fn an_enabled_msi_raises_its_aic_line_while_the_function_holds_it() {
+fn each_message_of_an_enabled_msi_is_one_rise_of_its_aic_line() {
     let mut bench = Bench::new();
     bench.root_complex();
     bench.write(Bench::cfg(0, 0, 0x18), Width::Word, 0x0001_0100);
@@ -365,12 +365,24 @@ fn an_enabled_msi_raises_its_aic_line_while_the_function_holds_it() {
     let function = Bench::cfg(1, 0, 0);
     bench.write(function + 0x5c, Width::Half, 3);
     bench.write(function + 0x52, Width::Half, 1);
+    let _ = bench.latch.take_aic_inputs();
     bench.raise(true);
-    assert!(!bench.asserted(MSI_OFFSET + 3), "bus mastering is off");
+    assert!(
+        bench.latch.take_aic_inputs().is_empty(),
+        "bus mastering is off"
+    );
     bench.write(function + 4, Width::Half, 6);
-    assert!(bench.asserted(MSI_OFFSET + 3));
+    let line = AicInput::new(0, (MSI_OFFSET + 3) as u16);
+    for _ in 0..2 {
+        bench.raise(true);
+        assert_eq!(
+            bench.latch.take_aic_inputs(),
+            [(line, true), (line, false)],
+            "one message"
+        );
+    }
     bench.raise(false);
-    assert!(!bench.asserted(MSI_OFFSET + 3));
+    assert!(bench.latch.take_aic_inputs().is_empty());
 }
 
 #[test]

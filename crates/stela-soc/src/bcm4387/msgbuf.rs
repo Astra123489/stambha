@@ -187,6 +187,7 @@ mod event {
     pub const STATUS_FAIL: u32 = 1;
     pub const STATUS_TIMEOUT: u32 = 2;
     pub const STATUS_NO_NETWORKS: u32 = 3;
+    pub const STATUS_ABORT: u32 = 4;
     pub const STATUS_PARTIAL: u32 = 8;
     /// `WLC_SUP_KEYED`, the supplicant's keyed state, and `WLC_SUP_TIMEOUT`.
     pub const SUP_KEYED: u32 = 6;
@@ -195,6 +196,9 @@ mod event {
     /// out, which a wrong passphrase gives; 802.11 reason 15 is the same.
     pub const REASON_PSK_TIMEOUT: u32 = 15;
 }
+
+/// `escan`'s abort action (`WL_SCAN_ACTION_ABORT`).
+const ESCAN_ABORT: u16 = 3;
 
 /// `wl_bss_info` version 109, 128 bytes before its IEs.
 const BSS_INFO_VERSION: u32 = 109;
@@ -914,11 +918,18 @@ impl Dongle {
         }
         match name {
             "escan" => {
-                // `brcmf_escan_params_le`: version, action, sync ID.
+                // `brcmf_escan_params_le`: version, action, sync ID. An
+                // abort (`ScanAdapter::abortEventScan`, action 3) has a
+                // sync ID of its own.
                 let sync_id = get16(value, 6);
-                self.requests.push_back(Request::Scan { sync_id });
-                self.log
-                    .push(format!("WLAN scan requested, sync {sync_id}\n"));
+                if get16(value, 4) == ESCAN_ABORT {
+                    self.requests.push_back(Request::AbortScans);
+                    self.log.push(String::from("WLAN scan abort requested\n"));
+                } else {
+                    self.requests.push_back(Request::Scan { sync_id });
+                    self.log
+                        .push(format!("WLAN scan requested, sync {sync_id}\n"));
+                }
             }
             "cur_etheraddr" if value.len() >= 6 => {
                 self.mac.copy_from_slice(&value[..6]);
@@ -1045,20 +1056,22 @@ impl Dongle {
     }
 
     pub fn scan_done(&mut self, sync_id: u16) {
+        self.scan_end(sync_id, event::STATUS_SUCCESS);
+        self.log.push(format!("WLAN scan {sync_id} complete\n"));
+    }
+
+    pub fn scan_aborted(&mut self, sync_id: u16) {
+        self.scan_end(sync_id, event::STATUS_ABORT);
+        self.log.push(format!("WLAN scan {sync_id} aborted\n"));
+    }
+
+    fn scan_end(&mut self, sync_id: u16, status: u32) {
         let mut result = Vec::with_capacity(12);
         result.extend_from_slice(&12u32.to_le_bytes());
         result.extend_from_slice(&BSS_INFO_VERSION.to_le_bytes());
         result.extend_from_slice(&sync_id.to_le_bytes());
         result.extend_from_slice(&0u16.to_le_bytes());
-        self.event(
-            event::ESCAN_RESULT,
-            event::STATUS_SUCCESS,
-            0,
-            0,
-            [0; 6],
-            &result,
-        );
-        self.log.push(format!("WLAN scan {sync_id} complete\n"));
+        self.event(event::ESCAN_RESULT, status, 0, 0, [0; 6], &result);
     }
 
     pub fn joined(&mut self, bss: Option<&Bss>) {
@@ -1071,10 +1084,12 @@ impl Dongle {
                 self.event(event::AUTH, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
                 self.event(event::ASSOC, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
                 self.event(event::LINK, event::STATUS_SUCCESS, 0, 1, bssid, &[]);
+                self.event(event::SET_SSID, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
+                // Last, as the 4-way handshake follows the association: the
+                // driver's `handleSupplicantEvent` ends its join here.
                 if self.wsec != 0 || self.wpa_auth != 0 {
                     self.event(event::PSK_SUP, event::SUP_KEYED, 0, 0, bssid, &[]);
                 }
-                self.event(event::SET_SSID, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
                 self.log.push(String::from("WLAN joined\n"));
             }
             None => {

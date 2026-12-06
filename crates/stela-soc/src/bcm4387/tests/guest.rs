@@ -283,7 +283,7 @@ fn a_join_runs_on_the_station_with_the_guests_passphrase() {
     let events = host.events();
     assert_eq!(
         kinds(&events),
-        [(3, 0, 0), (7, 0, 0), (16, 0, 0), (46, 6, 0), (0, 0, 0)],
+        [(3, 0, 0), (7, 0, 0), (16, 0, 0), (0, 0, 0), (46, 6, 0)],
         "auth, assoc, link up, keyed, joined"
     );
     assert!(events.iter().all(|event| event.address == cafe.bssid.0));
@@ -416,19 +416,39 @@ fn a_pmk_an_sae_password_and_a_wsec_info_passphrase_are_keys() {
         &commands[..],
         [HostCommand::Join { secret: Secret::Passphrase(p), .. }] if p.as_bytes() == b"a sae secret"
     ));
-    let mut info = vec![1, 0, 0, 2];
-    info.extend_from_slice(&0x102u16.to_le_bytes());
-    info.extend_from_slice(&4u16.to_le_bytes());
-    info.extend_from_slice(&4u32.to_le_bytes());
-    info.extend_from_slice(&0x108u16.to_le_bytes());
-    info.extend_from_slice(&10u16.to_le_bytes());
-    info.extend_from_slice(b"wsec words");
+    // As `setAssocWsecInfoPMKPassword` lays it out, behind another TLV.
+    let info = |pmk: &[u8], password: &[u8]| {
+        let mut body = vec![0u8; 0x24];
+        body[1] = 1;
+        let mut part = |at: usize, value: &[u8]| {
+            let offset = body.len() as u16;
+            body[at..at + 2].copy_from_slice(&(value.len() as u16).to_le_bytes());
+            body[at + 2..at + 4].copy_from_slice(&offset.to_le_bytes());
+            body.extend_from_slice(value);
+            body.resize(body.len().next_multiple_of(4), 0);
+        };
+        part(0x1c, pmk);
+        part(0x20, password);
+        let bytes = body.len() as u16;
+        body[2..4].copy_from_slice(&bytes.to_le_bytes());
+        let mut info = vec![1, 0, 0, 2];
+        info.extend_from_slice(&[0x02, 1, 4, 0, 4, 0, 0, 0, 0x08, 1]);
+        info.extend_from_slice(&bytes.to_le_bytes());
+        info.extend_from_slice(&body);
+        info
+    };
+    let both = info(&[9; 32], b"wsec words");
     assert_eq!(
-        Credential::from_wsec_info(&info),
+        Credential::from_wsec_info(&both),
         Some(Credential::Passphrase(zeroize::Zeroizing::new(
             b"wsec words".to_vec()
         )))
     );
+    assert_eq!(
+        Credential::from_wsec_info(&info(&[9; 32], b"")),
+        Some(Credential::Pmk(zeroize::Zeroizing::new([9; 32])))
+    );
+    let info = both;
     assert_eq!(Credential::from_wsec_info(&[2, 0, 0, 0]), None);
     assert_eq!(Credential::from_wsec_info(&info[..12]), None, "torn TLV");
 }
@@ -527,4 +547,24 @@ fn long_ies_end_at_a_whole_element_and_each_band_has_its_chanspec() {
     assert_eq!(chanspec(Band::Ghz2, 1), 0x1001);
     assert_eq!(chanspec(Band::Ghz5, 149), 0xd095);
     assert_eq!(chanspec(Band::Ghz6, 233), 0x50e9);
+}
+
+/// macOS's scan abort (`escan` with action 3) ends the scan that waits for
+/// the station's list, with the firmware's abort status, and starts none.
+#[test]
+fn an_escan_abort_ends_the_waiting_scan_and_starts_none() {
+    let mut host = started();
+    host.escan(7);
+    let _ = host.serve(&view(0, &[], 0));
+    assert!(host.events().is_empty());
+    let mut abort = vec![0u8; 64];
+    abort[..6].copy_from_slice(b"escan\0");
+    abort[6 + 4] = 3;
+    abort[6 + 6] = 8;
+    assert_eq!(host.ioctl(263, &abort, 0).0, 0);
+    assert!(host.serve(&view(20_000, &[], 0)).is_empty());
+    let log = host.chip.take_trace().concat();
+    assert!(log.contains("WLAN scan 7 aborted"), "{log}");
+    assert!(!log.contains("WLAN scan 7 complete"), "{log}");
+    assert!(!log.contains("sync 8"), "{log}");
 }
