@@ -11,9 +11,10 @@
 //!
 //! An audio or phone link's upkeep has its own lines (`link:`): sniff in
 //! and out, role switch, flush timeout, the mode and role changes; a voice
-//! link the bridge refused one (`voice:`); and the connections' data one
+//! link the bridge refused one (`voice:`); the connections' data one
 //! (`data:`) at each fourfold of the guest's packets, so a boot log shows
-//! whether music reached the controller.
+//! whether music reached the controller; and bluetoothd's bring-up after a
+//! session that came up and ended with no reset one (`session:`).
 //!
 //! Evidence: Bluetooth Core v5.4 Vol 4 Part E 7.1 and 7.8 (commands), 7.7
 //! (events), Vol 3 Part H 3.3-3.6 (SMP codes, IO capabilities, reasons).
@@ -281,7 +282,9 @@ pub fn voice_refused(address: &[u8], link: u8) -> Note {
         _ => "eSCO",
     };
     Note(format!(
-        "voice: peer={} asked for a voice link ({kind}), for calls or its microphone;          refused, as voice is not carried to macOS yet: it plays music (A2DP) and works          without its microphone",
+        "voice: peer={} asked for a voice link ({kind}), for calls or its microphone; \
+         refused, as voice is not carried to macOS yet: it plays music (A2DP) and works \
+         without its microphone",
         peer(address)
     ))
 }
@@ -289,8 +292,20 @@ pub fn voice_refused(address: &[u8], link: u8) -> Note {
 /// The line for the connections' data so far.
 pub fn data(acl: &acl::Counters) -> Note {
     Note(format!(
-        "data: macOS sent {} packets to its connections through the controller ({} pieces),          got {}; dropped {} going out, {} coming in (music to headphones flows this way)",
+        "data: macOS sent {} packets to its connections through the controller ({} pieces), \
+         got {}; dropped {} going out, {} coming in (music to headphones flows this way)",
         acl.packets_out, acl.to_chip, acl.to_guest, acl.dropped_out, acl.dropped_in
+    ))
+}
+
+/// The line for bluetoothd's `count`th bring-up this boot after a session
+/// that came up and that it left with no reset (`Counters::late_restarts`).
+pub fn late_restart(count: u64) -> Note {
+    Note(format!(
+        "session: bluetoothd began the controller's bring-up again after a session that \
+         came up (its LE scan or a connection ran) and ended with no reset ({count} this \
+         boot): it ended while it ran, which is no rejection of the bring-up, so the \
+         controller stays lent"
     ))
 }
 
@@ -512,5 +527,32 @@ mod tests {
         // ATT on channel 4, and a continuation, say nothing.
         assert_eq!(smp(true, &[0x40, 0x20, 5, 0, 1, 0, 4, 0, 0x0a]), None);
         assert_eq!(smp(true, &[0x40, 0x10, 5, 0, 1, 0, 6, 0, 0x01]), None);
+    }
+
+    /// The voice, data and session lines read as one sentence each, one
+    /// space between words, as klangfan's boot log of 2026-12-06 did not:
+    /// "(64 pieces),          got 64".
+    #[test]
+    fn the_voice_data_and_session_lines_have_one_space_between_words() {
+        let acl = acl::Counters {
+            packets_out: 64,
+            to_chip: 64,
+            to_guest: 64,
+            ..acl::Counters::default()
+        };
+        let lines = [
+            voice_refused(&PEER, 2).to_string(),
+            data(&acl).to_string(),
+            late_restart(1).to_string(),
+        ];
+        for line in &lines {
+            assert!(!line.contains("  "), "{line}");
+        }
+        assert_eq!(
+            lines[1],
+            "data: macOS sent 64 packets to its connections through the controller (64 \
+             pieces), got 64; dropped 0 going out, 0 coming in (music to headphones flows \
+             this way)"
+        );
     }
 }
