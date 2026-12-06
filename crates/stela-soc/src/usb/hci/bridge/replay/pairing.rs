@@ -185,9 +185,21 @@ fn a_classic_keyboard_pairs_with_secure_simple_pairing_and_its_data_cross() {
     assert_eq!((counters.connections, counters.acl.opened), (0, 1));
     assert_eq!((counters.acl.to_chip, counters.acl.to_guest), (1, 1));
     let notes = rig.notes();
-    // Each line's step: its words before the first detail.
+    // The HID control channel request is the L2CAP log's.
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n.starts_with("l2cap: "))
+            .collect::<Vec<_>>(),
+        [&alloc::format!(
+            "l2cap: from the guest handle={handle:#06x} connection request psm=0x0011 \
+             (HID control) source=0x0040"
+        )]
+    );
+    // Each pairing line's step: its words before the first detail.
     let steps: Vec<&str> = notes
         .iter()
+        .filter(|n| !n.starts_with("l2cap: "))
         .map(|n| {
             let step = n.strip_prefix("pair: ").expect("a pairing line");
             let end = [" peer=", " handle=", " status=", " io=", ","]

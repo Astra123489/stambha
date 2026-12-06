@@ -64,7 +64,9 @@
 //! - Each pairing step that crosses the bridge is a line of its log
 //!   ([`notes`]), its peer's address masked and no secret named, as are a
 //!   link's sniff and role changes, each voice link refused, and the
-//!   connections' data at each fourfold.
+//!   connections' data at each fourfold; so are the L2CAP signalling of
+//!   each classic connection and its AVDTP signals ([`l2cap`]), which show
+//!   how far headphones' profiles got.
 //! - The owner carries packets to and from the controller through a
 //!   [`Link`] and the [`HostController`] trait.
 use super::model::Model;
@@ -73,6 +75,7 @@ use alloc::{collections::VecDeque, vec, vec::Vec};
 use core::fmt;
 
 pub mod acl;
+pub mod l2cap;
 pub mod link;
 pub mod notes;
 pub mod policy;
@@ -313,6 +316,8 @@ pub struct Bridge {
     scan: scan::Scan,
     /// The controller's connections and their data.
     acl: acl::Acl,
+    /// The connections' AVDTP signalling channels, for the log.
+    signals: l2cap::Signals,
     /// The pairing log until taken, and the lines it had this boot.
     notes: Vec<Note>,
     noted: usize,
@@ -467,6 +472,7 @@ impl Bridge {
             credits: 1,
             scan: scan::Scan::default(),
             acl: acl::Acl::default(),
+            signals: l2cap::Signals::default(),
             notes: Vec::new(),
             noted: 0,
             own: VecDeque::new(),
@@ -519,6 +525,7 @@ impl Bridge {
         self.own.clear();
         self.running.clear();
         self.acl.forget();
+        self.signals.forget();
         self.credits = 1;
         self.resync = true;
     }
@@ -532,6 +539,7 @@ impl Bridge {
             match self.acl.send(packet) {
                 acl::Taken::Queued(sent) => {
                     self.note(notes::smp(true, packet));
+                    self.note_signals(true, packet);
                     self.note_data();
                     return (chip_acl(sent).collect(), false);
                 }
@@ -555,7 +563,16 @@ impl Bridge {
             return false;
         }
         self.note(notes::smp(false, packet));
+        self.note_signals(false, packet);
         true
+    }
+
+    /// Logs the L2CAP signalling and AVDTP signals of a connection's ACL
+    /// `packet` ([`l2cap`]).
+    fn note_signals(&mut self, from_guest: bool, packet: &[u8]) {
+        for note in self.signals.packet(from_guest, packet) {
+            self.note(Some(note));
+        }
     }
 
     /// Why the bridge fell back to the model, once it has.
@@ -880,6 +897,7 @@ impl Bridge {
             steps.push(Step::Guest(end));
         }
         self.acl.forget();
+        self.signals.forget();
         steps.extend(self.next(now));
         steps
     }
@@ -1004,6 +1022,7 @@ impl Bridge {
                 }
             }
             [DISCONNECTION_COMPLETE, 4, 0, low, high, _] => {
+                self.signals.closed(handle(low, high));
                 return self.acl.close(handle(low, high));
             }
             // LE (Enhanced) Connection Complete: the guest initiated it, so
@@ -1059,6 +1078,7 @@ impl Bridge {
                 self.running.clear();
                 self.scan.reset();
                 self.acl.reset();
+                self.signals.forget();
                 self.started = true;
             }
             _ => {}
