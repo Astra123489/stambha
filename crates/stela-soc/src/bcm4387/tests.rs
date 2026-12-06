@@ -355,6 +355,42 @@ fn the_rings_wrap_where_the_host_ends_them_and_change_phase_there() {
     assert!(host.chip.active(), "{:?}", host.chip.fallback());
 }
 
+/// What `AppleBCMWLANCore::setupFirmware` ends on when the firmware refuses
+/// it (0xfffffe0009008ad8): the `mpc` state it reads before it sets it, the
+/// country and the list of countries, the interface and its radio; and the
+/// channels macOS may scan.
+#[test]
+fn the_drivers_firmware_setup_gets_what_it_ends_without() {
+    let mut host = Host::new();
+    let shared = host.boot();
+    host.rings(shared);
+    assert_eq!(host.ioctl(262, b"mpc\0", 4), (0, vec![1, 0, 0, 0]));
+    assert_eq!(host.ioctl(263, b"mpc\0\0\0\0\0", 0).0, 0);
+    assert_eq!(host.ioctl(262, b"mpc\0", 4), (0, vec![0; 4]));
+    assert_eq!(host.ioctl(83, &[], 4), (0, b"US\0\0".to_vec()));
+    assert_eq!(
+        host.ioctl(263, b"country\0IN\0\0\xff\xff\xff\xffIN\0\0", 0)
+            .0,
+        0
+    );
+    assert_eq!(host.ioctl(83, &[], 4), (0, b"IN\0\0".to_vec()));
+    let (status, list) = host.ioctl(261, &[0x10, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0x410);
+    assert_eq!((status, &list[..4]), (0, &[0x10, 4, 0, 0][..]));
+    let count = u32::from_le_bytes(list[12..16].try_into().unwrap()) as usize;
+    assert_eq!(list.len(), 16 + 4 * count);
+    assert!(list[16..].chunks(4).any(|country| country == b"IN\0\0"));
+    for setter in [2, 38, 47, 116] {
+        assert_eq!(host.ioctl(setter, &[0; 4], 0).0, 0, "ioctl {setter}");
+    }
+    let (status, list) = host.ioctl(262, b"chanspecs\0", 0x5f4);
+    let words: Vec<u32> = list
+        .chunks(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .collect();
+    assert_eq!((status, words[0] as usize), (0, words.len() - 1));
+    assert_eq!((words[1], *words.last().unwrap()), (0x1001, 0xd0a5));
+}
+
 /// What Apple's driver sends beyond brcmfmac's messages is answered: D3
 /// inform as mailbox data, the deletion of dynamic rings and its time
 /// synchronization.

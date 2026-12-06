@@ -143,18 +143,35 @@ mod ioctl {
     pub const GET_SSID: u32 = 25;
     pub const SET_SSID: u32 = 26;
     pub const DISASSOC: u32 = 52;
+    pub const GET_COUNTRY: u32 = 83;
+    pub const SET_COUNTRY: u32 = 84;
     pub const GET_RSSI: u32 = 127;
     pub const SET_WSEC: u32 = 134;
     pub const GET_BSS_INFO: u32 = 136;
     pub const SET_WPA_AUTH: u32 = 165;
+    pub const GET_COUNTRY_LIST: u32 = 261;
     pub const GET_VAR: u32 = 262;
     pub const SET_VAR: u32 = 263;
     pub const SET_WSEC_PMK: u32 = 268;
     /// Setters that take their value and need no answer from the radio:
     /// infra, auth, key, PM, roam trigger, beacon period, band, scan
-    /// times.
-    pub const ACCEPTED: [u32; 10] = [20, 22, 45, 55, 76, 86, 142, 185, 187, 32];
+    /// times; and those Apple's driver adds (its `runIOCtlSet` calls):
+    /// channel, radio, regulatory, 108 and scan suppression. A refused
+    /// radio (38) ends its bring-up (`bringupBCM`, 0xfffffe000900fe80).
+    pub const ACCEPTED: [u32; 15] = [
+        20, 22, 45, 55, 76, 86, 142, 185, 187, 32, 30, 38, 47, 108, 116,
+    ];
 }
+
+/// The countries the firmware knows, which Apple's driver reads at its
+/// start (`populateCountryList`, 0xfffffe000901a2ec). The host's own radio
+/// follows its own rules, whichever macOS chooses.
+const COUNTRIES: &str = "AE AR AT AU BE BG BH BR CA CH CL CN CO CR CY CZ DE DK EC EE EG ES FI FR \
+                         GB GR HK HR HU ID IE IL IN IS IT JO JP KE KR KW LI LK LT LU LV MA MO MT \
+                         MX MY NG NL NO NP NZ OM PA PE PH PK PL PR PT QA RO RS RU SA SE SG SI SK \
+                         TH TR TW UA US UY VN XZ ZA";
+/// The country before the host sets one, as a module's NVRAM has it.
+const COUNTRY: [u8; 4] = *b"US\0\0";
 
 /// Events (`fweh.h` `BRCMF_E_*`).
 mod event {
@@ -235,6 +252,7 @@ pub struct Dongle {
     credential: Option<Credential>,
     wsec: u32,
     wpa_auth: u32,
+    country: [u8; 4],
     ssid: Vec<u8>,
     bssid: [u8; 6],
     /// The BSS joined, as the host station's scan heard it.
@@ -301,6 +319,7 @@ impl Dongle {
             credential: None,
             wsec: 0,
             wpa_auth: 0,
+            country: COUNTRY,
             ssid: Vec::new(),
             bssid: [0; 6],
             joined_bss: None,
@@ -765,6 +784,26 @@ impl Dongle {
                 self.wpa_auth = get32(input, 0);
                 (0, Vec::new())
             }
+            ioctl::GET_COUNTRY => (0, self.country.to_vec()),
+            ioctl::SET_COUNTRY => {
+                self.set_country(input);
+                (0, Vec::new())
+            }
+            ioctl::GET_COUNTRY_LIST => {
+                // `wl_country_list_t`: the buffer's length, band set and
+                // band as the host gave them, the count, then four bytes a
+                // country.
+                let mut answer = vec![0u8; 16];
+                let given = input.len().min(12);
+                answer[..given].copy_from_slice(&input[..given]);
+                for country in COUNTRIES.split_whitespace() {
+                    answer.extend_from_slice(country.as_bytes());
+                    answer.extend_from_slice(&[0; 2]);
+                }
+                let count = answer.len() as u32 / 4 - 4;
+                put32(&mut answer, 12, count);
+                (0, answer)
+            }
             ioctl::GET_RSSI if self.linked => {
                 // `scb_val_t`: the value, then the address.
                 let rssi = self.joined_bss.as_ref().map_or(-50, |bss| bss.rssi);
@@ -811,6 +850,13 @@ impl Dongle {
         }
     }
 
+    /// The country the host set: two letters, then zeros.
+    fn set_country(&mut self, value: &[u8]) {
+        if let Some(&[first, second, ..]) = value.get(..4) {
+            self.country = [first, second, 0, 0];
+        }
+    }
+
     fn unsupported(&mut self, what: String) {
         if !self.unknown.contains(&what) {
             self.log.push(format!("WLAN unsupported {what}\n"));
@@ -837,6 +883,15 @@ impl Dongle {
                 "sta wme 802.11d 802.11h dualband ampdu ampdu_tx ampdu_rx amsdurx mfp sae sae_h2e",
             ),
             "cur_etheraddr" => self.mac.to_vec(),
+            // Minimum power consumption is on until the host sets it;
+            // Apple's driver reads it first, and an error ends its setup
+            // (`set_mpc_state`, 0xfffffe0009018a94).
+            "mpc" => self
+                .vars
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| 1u32.to_le_bytes().to_vec()),
+            "chanspecs" => chanspecs(),
             "clmver" => text("API: 20.0 Data: Stambha.Model Compiler: 1.0 ClmImport: 1.0"),
             "txcapver" => text("Stambha model"),
             "clmload_status" | "txcapload_status" | "calload_status" => vec![0; 4],
@@ -871,6 +926,7 @@ impl Dongle {
             // `brcmf_ext_join_params_le`: the SSID, 20 bytes of scan
             // parameters, then the association parameters' BSSID.
             "join" => self.join(value, 56),
+            "country" => self.set_country(value),
             "wsec" => self.wsec = get32(value, 0),
             "wpa_auth" => self.wpa_auth = get32(value, 0),
             // `brcmf_wsec_sae_pwd_le`: the SAE password's length and bytes.
@@ -1254,6 +1310,25 @@ pub fn bss_info(bss: &Bss) -> Vec<u8> {
     put16(&mut info, 124, (bss.rssi + 95).max(0) as u16);
     info.extend_from_slice(ies);
     info
+}
+
+/// The `chanspecs` iovar's list (a count, then a chanspec in each 32-bit
+/// word), from which macOS learns the channels it may scan and join on
+/// (`getSupportedChannelsMatching`, 0xfffffe0009070768): every 20 MHz
+/// channel of the 2.4 and 5 GHz bands.
+fn chanspecs() -> Vec<u8> {
+    let low = (1..=13).map(|channel| chanspec(Band::Ghz2, channel));
+    let high = (36..=64)
+        .step_by(4)
+        .chain((100..=144).step_by(4))
+        .chain((149..=165).step_by(4))
+        .map(|channel| chanspec(Band::Ghz5, channel));
+    let list: Vec<u32> = low.chain(high).map(u32::from).collect();
+    let mut answer = (list.len() as u32).to_le_bytes().to_vec();
+    for spec in list {
+        answer.extend_from_slice(&spec.to_le_bytes());
+    }
+    answer
 }
 
 /// A 20 MHz chanspec in the 802.11ac encoding (brcmu `d11ac` chanspecs,
