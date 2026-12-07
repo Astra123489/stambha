@@ -50,8 +50,15 @@ const SHARED_DMA_INDEX: u32 = 0x1_0000;
 /// by endpoint, bailing").
 const SHARED_INBAND_WAKE: u32 = 0x4000_0000 | 0x2000_0000;
 const MAX_FLOWRINGS: u16 = 40;
+/// The host's own submission ring past the common ones, its debug ring,
+/// which it creates as ring 2. Flow rings start at the submission rings less
+/// the flow rings (`initTransmitFlows`, DriverKit driver 0x10019b698), so
+/// without it the first flow ring would be ring 2 too.
+const H2D_DEBUG: u16 = 1;
 /// Common submission rings: control and receive-buffer post.
 const H2D_COMMON: u16 = 2;
+/// The ring of the host's receive buffers.
+const H2D_RXPOST: u16 = 1;
 /// Common completion rings: control, transmit and receive completion, and
 /// room for the debug rings Apple's host creates.
 const D2H_COMMON: u16 = 3;
@@ -139,17 +146,24 @@ mod ioctl {
     pub const GET_VERSION: u32 = 1;
     pub const UP: u32 = 2;
     pub const DOWN: u32 = 3;
+    pub const GET_RATE: u32 = 12;
     pub const GET_BSSID: u32 = 23;
     pub const GET_SSID: u32 = 25;
     pub const SET_SSID: u32 = 26;
     pub const DISASSOC: u32 = 52;
     pub const GET_PHYTYPE: u32 = 39;
+    pub const GET_BCNPRD: u32 = 75;
+    pub const GET_DTIMPRD: u32 = 77;
     pub const GET_COUNTRY: u32 = 83;
     pub const GET_REVINFO: u32 = 98;
     pub const SET_COUNTRY: u32 = 84;
+    pub const GET_CURR_RATESET: u32 = 114;
     pub const GET_RSSI: u32 = 127;
+    pub const GET_WSEC: u32 = 133;
     pub const SET_WSEC: u32 = 134;
     pub const GET_BSS_INFO: u32 = 136;
+    pub const GET_UP: u32 = 162;
+    pub const GET_WPA_AUTH: u32 = 164;
     pub const SET_WPA_AUTH: u32 = 165;
     pub const GET_COUNTRY_LIST: u32 = 261;
     pub const GET_VAR: u32 = 262;
@@ -160,8 +174,8 @@ mod ioctl {
     /// times; and those Apple's driver adds (its `runIOCtlSet` calls):
     /// channel, radio, regulatory, 108 and scan suppression. A refused
     /// radio (38) ends its bring-up (`bringupBCM`, 0xfffffe000900fe80).
-    pub const ACCEPTED: [u32; 15] = [
-        20, 22, 45, 55, 76, 86, 142, 185, 187, 32, 30, 38, 47, 108, 116,
+    pub const ACCEPTED: [u32; 17] = [
+        20, 22, 45, 55, 76, 86, 142, 185, 187, 32, 34, 30, 38, 47, 106, 108, 116,
     ];
 }
 
@@ -232,6 +246,17 @@ struct Posted {
     bytes: u16,
 }
 
+/// Frames and bytes of the guest's traffic.
+#[derive(Debug, Clone, Copy, Default)]
+struct Traffic {
+    sent: u32,
+    sent_bytes: u64,
+    received: u32,
+    received_bytes: u64,
+    /// How often the host read the counters while joined.
+    polls: u32,
+}
+
 /// The dongle.
 pub struct Dongle {
     mac: [u8; 6],
@@ -287,6 +312,8 @@ pub struct Dongle {
     set_names: Vec<String>,
     pub(super) requests: VecDeque<Request>,
     pub(super) transmitted: VecDeque<Vec<u8>>,
+    /// What `sta_info` counts since the chip started.
+    traffic: Traffic,
     pub(super) linked: bool,
     pub(super) raise: bool,
     pub(super) host_mailbox: bool,
@@ -314,6 +341,8 @@ const COMMANDS: usize = 768;
 const ACTIVITY: usize = 48;
 const ACTIVITY_LINES: u32 = 400;
 
+/// The rate reported for a frame: a legacy ratespec, 54 Mb/s in 500 kb/s.
+const RATE_500K: u32 = 108;
 /// The noise floor each BSS is reported with.
 const NOISE_DBM: i16 = -95;
 /// Zero bytes each event's buffer has after its data, counted in the
@@ -375,6 +404,7 @@ impl Dongle {
             set_names: Vec::new(),
             requests: VecDeque::new(),
             transmitted: VecDeque::new(),
+            traffic: Traffic::default(),
             linked: false,
             raise: false,
             host_mailbox: false,
@@ -419,7 +449,7 @@ impl Dongle {
         put32(&mut info, 0x0c, at(D2H_W));
         put32(&mut info, 0x10, at(D2H_R));
         put16(&mut info, 0x34, MAX_FLOWRINGS);
-        put16(&mut info, 0x36, H2D_COMMON + MAX_FLOWRINGS);
+        put16(&mut info, 0x36, H2D_COMMON + H2D_DEBUG + MAX_FLOWRINGS);
         put16(&mut info, 0x38, D2H_COMMON + D2H_EXTRA);
         image.push((at(RING_INFO), info));
         // `ring_mem` of the five common rings, submission then completion.
@@ -485,8 +515,23 @@ impl Dongle {
         for id in ids {
             self.drain(id, ram, host)?;
         }
+        let full = self.rx_full();
         self.fill_buffers(host)?;
+        // Frames took receive buffers of a full store: the ones the host
+        // left on its ring are next, as it rings no doorbell for them.
+        if full && !self.rx_full() {
+            self.drain(H2D_RXPOST, ram, host)?;
+            self.fill_buffers(host)?;
+        }
         self.flush(ram, host)
+    }
+
+    /// Whether the chip holds as many receive buffers as it said it takes.
+    /// Apple's driver posts one whenever the ring has room
+    /// (`fwRingPending`, DriverKit driver 0x100095e4c) from the packets it
+    /// also sends with, so a chip that took them all would leave it none.
+    fn rx_full(&self) -> bool {
+        self.rx_buffers.len() >= usize::from(RXPOST.0)
     }
 
     /// Host-to-dongle mailbox data (brcmfmac `BRCMF_H2D_HOST_*`): D3 inform
@@ -563,7 +608,10 @@ impl Dongle {
         ram: &mut RamView<'_>,
         host: &mut dyn HostMemory,
     ) -> Result<(), Refusal> {
-        let mut ring = self.h2d[&id];
+        // A message on the control ring may have deleted this one.
+        let Some(&(mut ring)) = self.h2d.get(&id) else {
+            return Ok(());
+        };
         if id < H2D_COMMON {
             self.common_ring(ram, usize::from(id), &mut ring);
         }
@@ -586,6 +634,9 @@ impl Dongle {
         let mut item = vec![0u8; bytes.max(MESSAGE_BYTES)];
         let mut taken = 0;
         while ring.index != write && taken < ring.items {
+            if id == H2D_RXPOST && self.rx_full() {
+                break;
+            }
             host.read(
                 ring.base + u64::from(ring.index) * u64::from(ring.item_bytes),
                 &mut item[..bytes],
@@ -638,7 +689,13 @@ impl Dongle {
                 // (`AppleBCMWLANCommand::complete`, DriverKit driver
                 // 0x1001ca1f4) and fails what is left under its minimum:
                 // `txcapver`'s is 10 bytes (boot 45, line 5777).
-                if status == 0 && !answer.is_empty() && !self.setup_refused(command, &data) {
+                // A set's buffer comes back as it went: the host wants its
+                // `WLC_DISASSOC`'s 12 bytes (`leaveNetworkSync` 0x100015f34)
+                // and reset the chip without them (boot 51).
+                if status == 0 && answer.is_empty() {
+                    answer.clone_from(&data);
+                }
+                if status == 0 && !self.setup_refused(command, &data) {
                     answer.resize(output, 0);
                 }
                 self.log_command(command, &data, output, status, answer.len());
@@ -654,6 +711,17 @@ impl Dongle {
             }),
             kind::FLOW_RING_CREATE => {
                 let flow = get16(item, 22);
+                // Two rings would share one slot of the index arrays.
+                if flow < H2D_COMMON || self.h2d.get(&flow).is_some_and(|ring| ring.sink) {
+                    self.log.push(format!(
+                        "WLAN flow ring {flow} refused: another ring has its ID\n"
+                    ));
+                    let mut done = header(kind::FLOW_RING_CREATE_CMPLT, request);
+                    put16(&mut done, 8, 1);
+                    put16(&mut done, 10, flow);
+                    self.outbox.push_back((D2H_CONTROL, done));
+                    return Ok(());
+                }
                 self.h2d.insert(
                     flow,
                     Ring {
@@ -693,6 +761,9 @@ impl Dongle {
                 let mut data = vec![0u8; length];
                 host.read(get64(item, 32), &mut data)?;
                 frame.extend_from_slice(&data);
+                let frame = ethernet(frame);
+                self.traffic.sent = self.traffic.sent.wrapping_add(1);
+                self.traffic.sent_bytes += frame.len() as u64;
                 if self.transmitted.len() < FRAME_BACKLOG {
                     self.transmitted.push_back(frame);
                 }
@@ -819,7 +890,12 @@ impl Dongle {
             }
             line.push(';');
         }
-        line.push('\n');
+        line.push_str(&format!(
+            " {} frames sent, {} received, {} receive buffers\n",
+            self.traffic.sent,
+            self.traffic.received,
+            self.rx_buffers.len()
+        ));
         Some(line)
     }
 
@@ -883,6 +959,12 @@ impl Dongle {
                 self.up = false;
                 (0, Vec::new())
             }
+            ioctl::GET_VAR if name() == "sta_info" => match self.sta_info() {
+                Some(value) => (0, value),
+                // As for a station it has not: the host then asks again once
+                // joined (`configureTrgDisc` 0x1000f77e4).
+                None => (BCME_NOTASSOCIATED, Vec::new()),
+            },
             ioctl::GET_VAR => {
                 let name = name();
                 match self.get_var(&name, output) {
@@ -924,6 +1006,33 @@ impl Dongle {
             ioctl::SET_WPA_AUTH => {
                 self.wpa_auth = get32(input, 0);
                 (0, Vec::new())
+            }
+            ioctl::GET_UP => (0, u32::from(self.up).to_le_bytes().to_vec()),
+            ioctl::GET_WSEC => (0, self.wsec.to_le_bytes().to_vec()),
+            ioctl::GET_WPA_AUTH => (0, self.wpa_auth.to_le_bytes().to_vec()),
+            // macOS leaves a network whose rates it cannot read:
+            // `WCLNetManager::setCurrentBSS` (IO80211DriverKit 0x180816354)
+            // wants the driver's `getExtendedBssInfo` (0x1001e592c), which is
+            // this and `cur_rateset` (boot 51).
+            ioctl::GET_CURR_RATESET => {
+                let rates = self.rates();
+                let mut answer = vec![0u8; 20];
+                put32(&mut answer, 0, rates.len() as u32);
+                answer[4..4 + rates.len()].copy_from_slice(&rates);
+                (0, answer)
+            }
+            ioctl::GET_RATE => (0, RATE_500K.to_le_bytes().to_vec()),
+            ioctl::GET_BCNPRD => {
+                let period = self
+                    .joined_bss
+                    .as_ref()
+                    .map_or(100, |bss| bss.beacon_period);
+                (0, u32::from(period).to_le_bytes().to_vec())
+            }
+            // The TIM's DTIM period.
+            ioctl::GET_DTIMPRD => {
+                let period = self.element(5).and_then(|tim| tim.get(1).copied());
+                (0, u32::from(period.unwrap_or(1)).to_le_bytes().to_vec())
             }
             ioctl::GET_COUNTRY => (0, self.country.to_vec()),
             // `brcmf_rev_info_le`, whose words `getHARDWARE_VERSION`
@@ -1013,6 +1122,132 @@ impl Dongle {
         }
     }
 
+    /// The contents of the joined BSS's first element `id`.
+    fn element(&self, id: u8) -> Option<&[u8]> {
+        let mut ies = &self.joined_bss.as_ref()?.ies[..];
+        while let [kind, length, rest @ ..] = ies {
+            let value = rest.get(..usize::from(*length))?;
+            if *kind == id {
+                return Some(value);
+            }
+            ies = &rest[value.len()..];
+        }
+        None
+    }
+
+    /// The joined BSS's rates in 500 kb/s, a basic one's top bit set, 16 at
+    /// most: its supported rates elements, or its band's own.
+    fn rates(&self) -> Vec<u8> {
+        let mut rates = self.element(1).unwrap_or_default().to_vec();
+        rates.extend_from_slice(self.element(50).unwrap_or_default());
+        if rates.is_empty() {
+            rates.extend_from_slice(&[0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108]);
+        }
+        rates.truncate(16);
+        rates
+    }
+
+    /// `wl_rateset_args` without a version, as a firmware of interface
+    /// version 3 has it (`updateMCSSet`, DriverKit driver 0x100016a8c): the
+    /// rates, 16 bytes of HT MCS map, then the VHT one, a word for each
+    /// number of streams. Two streams where the BSS has the element.
+    fn rateset(&self) -> Vec<u8> {
+        let rates = self.rates();
+        let mut answer = vec![0u8; 0x34];
+        put32(&mut answer, 0, rates.len() as u32);
+        answer[4..4 + rates.len()].copy_from_slice(&rates);
+        if self.element(45).is_some() {
+            answer[0x14..0x16].fill(0xff);
+        }
+        if self.element(191).is_some() {
+            put16(&mut answer, 0x24, 0x3ff);
+            put16(&mut answer, 0x26, 0x3ff);
+        }
+        answer
+    }
+
+    /// The RSN element of the guest's association: the network's group
+    /// cipher, CCMP, and the key management and frame protection macOS set
+    /// for this join. The host station may use another the network offers;
+    /// what macOS chose is what it is told.
+    fn rsn(&self) -> Vec<u8> {
+        let akm = match self.wpa_auth {
+            0x40 => 1,
+            0x80 => 2,
+            auth if auth & 0x8_0000 != 0 => 9,
+            auth if auth & 0x4_0000 != 0 => 8,
+            auth if auth & 0x8000 != 0 => 6,
+            auth if auth & 0x1000 != 0 => 5,
+            auth if auth & 0x80 != 0 => 2,
+            auth if auth & 0x40 != 0 => 1,
+            _ => return Vec::new(),
+        };
+        let group = self
+            .element(48)
+            .and_then(|rsn| rsn.get(2..6))
+            .unwrap_or(&[0x00, 0x0f, 0xac, 4]);
+        let protection = match self.vars.get("mfp").map(|value| get32(value, 0)) {
+            Some(2) => 0xc0,
+            Some(1) => 0x80,
+            _ => 0,
+        };
+        let mut rsn = vec![48, 20, 1, 0];
+        rsn.extend_from_slice(group);
+        rsn.extend_from_slice(&[1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, akm]);
+        rsn.extend_from_slice(&[protection, 0]);
+        rsn
+    }
+
+    /// `wl_sta_info` version 4 of the access point, while joined. macOS
+    /// leaves a network after 60 s without a beacon or a frame counted
+    /// (`WCLNetManager::assocTimerAction`, IO80211DriverKit 0x1808168e0),
+    /// and the driver counts frames by `rx_tot_pkts` here
+    /// (`updateLinkQualityMetrics`, 0x1000048e0). The host station watches
+    /// the beacons, so each reading counts one more frame than it had.
+    fn sta_info(&mut self) -> Option<Vec<u8>> {
+        if !self.linked {
+            return None;
+        }
+        self.traffic.polls = self.traffic.polls.wrapping_add(1);
+        let traffic = self.traffic;
+        let received = traffic.received.wrapping_add(traffic.polls);
+        let bss = self.joined_bss.as_ref()?;
+        let rssi = bss.rssi as u8;
+        let mut info = vec![0u8; 0x108];
+        put16(&mut info, 0x00, 4);
+        put16(&mut info, 0x02, 0xc8);
+        // Authenticated, associated, authorized.
+        put32(&mut info, 0x08, 0x38);
+        info[0x10..0x16].copy_from_slice(&self.bssid);
+        let rates = self.rates();
+        put32(&mut info, 0x18, rates.len() as u32);
+        info[0x1c..0x1c + rates.len()].copy_from_slice(&rates);
+        put32(&mut info, 0x34, traffic.sent);
+        put32(&mut info, 0x3c, received);
+        // The rates, in kb/s: the band's usual, as the station's own is not
+        // known here.
+        let rate = match bss.band {
+            Band::Ghz2 => 144_000,
+            _ => 866_000,
+        };
+        put32(&mut info, 0x44, rate);
+        put32(&mut info, 0x48, rate);
+        put32(&mut info, 0x4c, traffic.received);
+        put32(&mut info, 0x54, traffic.sent);
+        put32(&mut info, 0x58, received);
+        info[0x60..0x68].copy_from_slice(&traffic.sent_bytes.to_le_bytes());
+        info[0x68..0x70].copy_from_slice(&traffic.received_bytes.to_le_bytes());
+        info[0x70..0x78].copy_from_slice(&traffic.sent_bytes.to_le_bytes());
+        info[0x80..0x88].copy_from_slice(&traffic.received_bytes.to_le_bytes());
+        info[0x90..0x92].fill(rssi);
+        info[0x94..0x96].fill(NOISE_DBM as u8);
+        put16(&mut info, 0x98, 1);
+        info[0xa8..0xaa].fill(rssi);
+        put32(&mut info, 0xac, traffic.sent);
+        put32(&mut info, 0xb4, traffic.sent);
+        Some(info)
+    }
+
     /// The country the host set: two letters, then zeros.
     fn set_country(&mut self, value: &[u8]) {
         if let Some(&[first, second, ..]) = value.get(..4) {
@@ -1051,6 +1286,31 @@ impl Dongle {
                  evt_ext",
             ),
             "cur_etheraddr" => self.mac.to_vec(),
+            "cur_rateset" => self.rateset(),
+            // The channel the radio is on: the joined BSS's, or the one it
+            // starts on.
+            "chanspec" => {
+                let channel = self
+                    .joined_bss
+                    .as_ref()
+                    .filter(|_| self.linked)
+                    .map_or(chanspec(Band::Ghz2, 1), |bss| {
+                        chanspec(bss.band, bss.channel)
+                    });
+                u32::from(channel).to_le_bytes().to_vec()
+            }
+            "nrate" => RATE_500K.to_le_bytes().to_vec(),
+            "wpaie" if self.linked => {
+                let mut rsn = self.rsn();
+                rsn.resize(rsn.len().max(1), 0);
+                rsn
+            }
+            // No vendor elements of the firmware's own.
+            "vndr_ie" => vec![0; 4],
+            // 802.11's default access categories, best effort first.
+            "wme_ac_sta" => vec![
+                0x03, 0xa4, 0, 0, 0x27, 0xa4, 0, 0, 0x42, 0x43, 94, 0, 0x62, 0x32, 47, 0,
+            ],
             // Minimum power consumption is on until the host sets it;
             // Apple's driver reads it first, and an error ends its setup
             // (`set_mpc_state`, 0xfffffe0009018a94).
@@ -1350,6 +1610,8 @@ impl Dongle {
         if !self.linked || self.received.len() >= FRAME_BACKLOG {
             return false;
         }
+        self.traffic.received = self.traffic.received.wrapping_add(1);
+        self.traffic.received_bytes += frame.len() as u64;
         self.received.push_back(frame.to_vec());
         true
     }
@@ -1391,10 +1653,9 @@ impl Dongle {
             put16(&mut done, 14, length as u16);
             // `BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_3`.
             put16(&mut done, 18, 1);
-            // The rate (a legacy ratespec, 54 Mb/s in 500 kb/s) and the
-            // signal `rxCompRingDrain` (DriverKit driver 0x100211218) keeps
+            // The rate and the signal `rxCompRingDrain` (DriverKit driver 0x100211218) keeps
             // for each packet.
-            put32(&mut done, 20, 108);
+            put32(&mut done, 20, RATE_500K);
             done[28] = self.joined_bss.as_ref().map_or(-50, |bss| bss.rssi) as u8;
             self.outbox.push_back((D2H_RX, done));
         }
@@ -1457,6 +1718,20 @@ impl Dongle {
 enum IndexAt {
     Host(u64),
     Ram(u32),
+}
+
+/// A frame the guest sent, its type in its header: the host may write it as
+/// 802.3 with a length there and an LLC and SNAP header after it
+/// (`fwRingFill`, DriverKit driver 0x100093984).
+fn ethernet(mut frame: Vec<u8>) -> Vec<u8> {
+    const SNAP: [u8; 6] = [0xaa, 0xaa, 0x03, 0, 0, 0];
+    let length = frame
+        .get(12..14)
+        .map(|at| u16::from_be_bytes([at[0], at[1]]));
+    if length.is_some_and(|length| length <= 1500) && frame.get(14..20) == Some(&SNAP[..]) {
+        frame.drain(12..20);
+    }
+    frame
 }
 
 fn posted(item: &[u8]) -> Posted {
