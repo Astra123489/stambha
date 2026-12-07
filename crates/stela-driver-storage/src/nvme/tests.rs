@@ -16,7 +16,9 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let mut registers = vec![0u64; 1024].into_boxed_slice();
-        let mut memory = vec![0u64; 196608];
+        // The pool's pages are most of it: `POOL_PAGES` of `PAGE`, and the
+        // queues and the admin page after them.
+        let mut memory = vec![0u64; 786432];
         let start = memory.as_mut_ptr() as u64;
         // SAFETY: this fixture owns both stable allocations until after
         // all controller operations; no device accesses them.
@@ -869,7 +871,7 @@ fn a_write_across_pages_copies_each_page_and_keeps_force_unit_access() {
 }
 
 #[test]
-fn small_commands_run_past_eight_until_the_pool_cannot_take_the_largest() {
+fn small_commands_run_past_many_until_the_pool_cannot_take_the_largest() {
     let mut fixture = Fixture::new();
     let disk = &mut fixture.disk;
     let largest = pages_for(BOUNCE_BYTES);
@@ -886,19 +888,19 @@ fn small_commands_run_past_eight_until_the_pool_cannot_take_the_largest() {
     // One page each: every tag runs while the pool keeps the largest.
     assert_eq!(running.len(), DEPTH.min(POOL_PAGES - largest + 1));
     assert!(running.len() > 8);
-    // Nine pages each: the pool, not the tags, is what runs out.
+    // A largest command each: the pool, not the tags, is what runs out.
     let mut fixture = Fixture::new();
     let disk = &mut fixture.disk;
     let mut running = 0;
     while disk.room() {
         disk.start(Command::Read {
             lba: 0,
-            bytes: 8 * PAGE,
+            bytes: BOUNCE_BYTES,
         })
         .unwrap();
         running += 1;
     }
-    assert_eq!(running, (POOL_PAGES - largest) / pages_for(8 * PAGE) + 1);
+    assert_eq!(running, (POOL_PAGES - largest) / largest + 1);
     assert!(running < DEPTH);
     assert!(disk.controller.borrow().pool.free.len() < largest);
 }

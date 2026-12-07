@@ -2733,6 +2733,15 @@ impl WriterReads {
         let depth = device.depth().clamp(1, MAX_FLIGHTS);
         let mut started = false;
         while self.flights.len() < depth && device.room() {
+            // The device answers for its largest command, not for this one:
+            // a read of more bytes needs more of its bounce pages, and one
+            // started without them fails the merge for the rest of the boot.
+            let Some((_, _, asked)) = reads.peek_asked() else {
+                break;
+            };
+            if !device.room_for(usize::try_from(asked).unwrap_or(usize::MAX)) {
+                break;
+            }
             let Some((id, offset, bytes)) = reads.take_asked() else {
                 break;
             };
@@ -2747,6 +2756,13 @@ impl WriterReads {
                 Some(read) => {
                     started = true;
                     self.flights.push((id, read));
+                }
+                // The range is outside the file, or the device refused the
+                // command: a read of it fails however often it is tried. A
+                // shortage of pages is not that, and waits for a later step.
+                None if !device.room_for(usize::try_from(bytes).unwrap_or(usize::MAX)) => {
+                    reads.requeue(id, offset, bytes);
+                    break;
                 }
                 None => reads.finish(id, None),
             }

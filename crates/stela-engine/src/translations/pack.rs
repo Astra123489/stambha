@@ -174,6 +174,21 @@ impl FileReads {
         Some(asked)
     }
 
+    /// The next read [`Self::take_asked`] would start, without taking it, so
+    /// a caller can ask the device whether it has the memory for that many
+    /// bytes before committing to it.
+    pub fn peek_asked(&self) -> Option<(u64, u64, u64)> {
+        self.asked.front().copied()
+    }
+
+    /// Put `id`'s read back at the front of those asked: the device had no
+    /// room for it, so it starts on a later step rather than failing. It was
+    /// taken, so it counts as started no longer.
+    pub fn requeue(&mut self, id: u64, at: u64, bytes: u64) {
+        self.started = self.started.saturating_sub(1);
+        self.asked.push_front((id, at, bytes));
+    }
+
     /// Read `id` ended: its bytes, or `None` when it failed.
     pub fn finish(&mut self, id: u64, bytes: Option<Vec<u8>>) {
         self.started = self.started.saturating_sub(1);
@@ -3367,6 +3382,28 @@ mod tests {
             .collect();
         preparation.admit(&mut input);
         Offer::compile(key, page, pc, preparation.context(page), input, preparation).unwrap()
+    }
+
+    #[test]
+    fn a_read_the_device_had_no_room_for_waits_instead_of_failing() {
+        let mut reads = FileReads::default();
+        let id = reads.ask(4096, 1024);
+        // Peeking leaves it queued, so the caller can ask the device about
+        // the bytes before committing to them.
+        assert_eq!(reads.peek_asked(), Some((id, 4096, 1024)));
+        assert_eq!(reads.peek_asked(), Some((id, 4096, 1024)));
+        // Taken, it is under way: it no longer reads as waiting for a start.
+        assert_eq!(reads.take_asked(), Some((id, 4096, 1024)));
+        assert!(reads.waiting(), "taken and not finished is still waiting");
+        // Given back, it starts again with the same id, and nothing of it
+        // was counted as read.
+        reads.requeue(id, 4096, 1024);
+        assert_eq!(reads.peek_asked(), Some((id, 4096, 1024)));
+        assert_eq!(reads.take_asked(), Some((id, 4096, 1024)));
+        reads.finish(id, Some(vec![0; 1024]));
+        assert!(!reads.waiting());
+        assert_eq!(reads.reads, 1, "a requeued read is one read, not two");
+        assert_eq!(reads.bytes, 1024);
     }
 
     #[test]
