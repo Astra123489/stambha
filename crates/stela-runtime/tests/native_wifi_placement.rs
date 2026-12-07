@@ -114,7 +114,7 @@ fn mac_mini_m2_wifi_path_that_does_not_place_falls_back() {
 /// stopped here with the root complex's window and the PMGR's fabric bridge
 /// both claiming 0x6_8c00_0000.
 #[test]
-#[ignore = "oracle: STELA_TEST_M2_DT_DIR and STELA_TEST_HPM_IMAGE"]
+#[ignore = "oracle: STELA_TEST_HPM_IMAGE, STELA_TEST_M2_DT_DIR"]
 fn mac_mini_m2_mounts_with_its_own_wifi_hardware() {
     use stela_soc::machine::{
         ConsoleBusy, ConsoleSink, Scanout, ScanoutFormat, ScanoutMode, UsbCables,
