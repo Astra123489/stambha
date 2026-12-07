@@ -202,7 +202,7 @@ pub struct Bcm4387 {
 }
 
 /// Trace lines kept for the boot log.
-const TRACE_LINES: usize = 512;
+const TRACE_LINES: usize = 2048;
 /// Register accesses traced in full before only changes are.
 const TRACE_ACCESSES: u32 = 2000;
 
@@ -670,7 +670,12 @@ impl Bcm4387 {
             0 => {}
             reads => self.note(format!("WLAN bar0 {reads} narrow reads so far in a row\n")),
         }
-        if self.traced >= TRACE_ACCESSES {
+        // While the firmware runs, the host's doorbells and the register
+        // dumps of its fault reports would bury the commands' lines.
+        let doorbell = address.is_some_and(|address| {
+            H2D_MAILBOX_0.contains(&(address & 0xfff)) || H2D_MAILBOX_1.contains(&(address & 0xfff))
+        });
+        if self.traced >= TRACE_ACCESSES || self.dongle.is_some() && (!write || doorbell) {
             return;
         }
         self.traced += 1;
