@@ -260,7 +260,7 @@ fn msi_masks_without_intx_disable_only_where_there_is_no_intx_pin() {
     assert!(!readback.masked() && !readback.failed());
     assert_eq!(
         std::format!("{readback}"),
-        "MSI capability 0xac: Message Control reads 0180 (enable 0, messages 1, 64-bit 1,          per-vector mask 1), COMMAND reads 0007 (INTx Disable 0), Interrupt Pin 1"
+        "MSI capability 0xac: Message Control reads 0180 (enable 0, messages 1, 64-bit 1, per-vector mask 1), COMMAND reads 0007 (INTx Disable 0), Interrupt Pin 1"
     );
 
     // A pin whose INTx Disable works, as on the other Intel GPUs.
