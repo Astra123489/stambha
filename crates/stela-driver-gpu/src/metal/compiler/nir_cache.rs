@@ -253,6 +253,11 @@ pub struct CompileLock {
     /// A host call of the call served now was withdrawn, whether or not
     /// the call can be made again: what failed then failed for a wait.
     withdrawn: AtomicBool,
+    /// The call served now may wait for the GPU's work in flight when
+    /// memory is short ([`Self::defer_for_memory`]).
+    memory_waits: AtomicBool,
+    /// It was short of memory, and is made again as that work finishes.
+    short: AtomicBool,
     /// Jobs set aside, which run without the lock between their slices
     /// ([`crate::metal::deferred::sets_aside`]): whoever destroys what jobs
     /// use waits for them too ([`Self::aside`]).
@@ -267,6 +272,8 @@ impl CompileLock {
             may_defer: AtomicBool::new(false),
             waited: AtomicBool::new(false),
             withdrawn: AtomicBool::new(false),
+            memory_waits: AtomicBool::new(false),
+            short: AtomicBool::new(false),
             aside: core::sync::atomic::AtomicU32::new(0),
         }
     }
@@ -332,6 +339,9 @@ impl CompileLock {
     /// start until it stops deferring.
     pub fn set_may_defer(&self, may_defer: bool) {
         self.may_defer.store(may_defer, Ordering::Release);
+        if !may_defer {
+            self.memory_waits.store(false, Ordering::Release);
+        }
     }
 
     /// A host call of the call served now was withdrawn for want of a task
@@ -359,6 +369,40 @@ impl CompileLock {
     /// place of it, which would hold its processor as long again.
     pub fn withdrawn(&self) -> bool {
         self.withdrawn.load(Ordering::Acquire)
+    }
+
+    /// Whether the call served now may wait for memory, outside its turn:
+    /// set after [`Self::set_may_defer`], which ends it when it ends that.
+    pub fn set_memory_waits(&self, waits: bool) {
+        self.memory_waits.store(waits, Ordering::Release);
+    }
+
+    /// Whether [`Self::defer_for_memory`] would have the call made again:
+    /// the service lets it wait, and it can still run twice.
+    pub fn memory_waits(&self) -> bool {
+        self.memory_waits.load(Ordering::Acquire)
+    }
+
+    /// The call served now found no memory while the GPU's work in flight
+    /// holds some back: whether it is made again as that work finishes,
+    /// answered `Pending` meanwhile, rather than fail.
+    pub fn defer_for_memory(&self) -> bool {
+        let again = self.memory_waits();
+        if again {
+            self.short.store(true, Ordering::Release);
+            self.waited.store(true, Ordering::Release);
+        }
+        again
+    }
+
+    /// Whether the call served now deferred for memory.
+    pub fn short(&self) -> bool {
+        self.short.load(Ordering::Acquire)
+    }
+
+    /// Whether the call served now deferred for memory, cleared for the next.
+    pub fn take_short(&self) -> bool {
+        self.short.swap(false, Ordering::AcqRel)
     }
 
     /// Clears [`Self::withdrawn`] for the next call.

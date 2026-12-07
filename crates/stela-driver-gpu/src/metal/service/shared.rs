@@ -160,6 +160,12 @@ pub struct SharedService<B: Backend, C: Compiler> {
     wait_bound: AtomicU64,
     job_lock: JobLock,
     jobs: Spin<Jobs>,
+    /// Calls that wait for memory, how long one waits for a command buffer
+    /// to finish before it is tried anyway, and how long without one
+    /// finishing before it fails, in ticks ([`Self::set_memory_wait`]).
+    shorts: Spin<Shorts>,
+    memory_retry: AtomicU64,
+    memory_stuck: AtomicU64,
     /// `NewLibrary` calls' bytes read so far, before their turns.
     staging: Spin<Vec<Staging>>,
     /// How long a `NewLibrary` call reads its library at one run, before
@@ -323,6 +329,51 @@ enum Again {
 /// make draw nothing.
 fn backgrounds(operation: u32) -> bool {
     operation == Operation::NewRenderPipeline.raw() || operation == Operation::Commit.raw()
+}
+
+/// A call short of memory, made again as the GPU's work in flight finishes
+/// ([`SharedService::set_memory_wait`]).
+#[derive(Clone, Copy)]
+struct Short {
+    connection: u64,
+    record: u64,
+    operation: u32,
+    request: u64,
+    /// The newest serial submitted at its first try: once that completes
+    /// and memory is still short, the call fails.
+    until: u64,
+    /// The serials complete at its first and its newest try.
+    from: u64,
+    completed: u64,
+    /// When its newest try ended, and when a try last found more complete.
+    tried: u64,
+    progressed: u64,
+    tries: u64,
+    /// Which wait for memory of the boot it is.
+    count: u64,
+}
+
+impl Short {
+    fn is(&self, connection: NonZeroU64, record: u64, call: &GateCall) -> bool {
+        (self.connection, self.record, self.operation, self.request)
+            == (
+                connection.get(),
+                record,
+                call.operation,
+                call.request.address,
+            )
+    }
+}
+
+/// Calls short of memory kept at once; past it the oldest is forgotten, and
+/// its wait starts over.
+const SHORT: usize = 64;
+
+/// The calls short of memory, and how many there were.
+#[derive(Default)]
+struct Shorts {
+    calls: VecDeque<Short>,
+    count: u64,
 }
 
 /// More calls than wait at once; the oldest is forgotten, and asks again.
@@ -867,6 +918,9 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             aside_stack: AtomicU64::new(0),
             aside_after: AtomicU64::new(0),
             background_after: AtomicU64::new(0),
+            shorts: Spin::new(Shorts::default()),
+            memory_retry: AtomicU64::new(0),
+            memory_stuck: AtomicU64::new(0),
             slicing: AtomicBool::new(false),
             slicer: AtomicUsize::new(0),
             waited_calls: AtomicU64::new(0),
@@ -914,6 +968,167 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// makes ([`deferred::COMPILING`]); zero waits for the job.
     pub fn set_background_after(&self, ticks: u64) {
         self.background_after.store(ticks, Ordering::Release);
+    }
+
+    /// Has a call that finds no memory while the GPU has work in flight
+    /// wait for that work outside its turn: it is answered `Pending` and
+    /// made again as command buffers finish, or every `retry` ticks, until
+    /// all that were in flight at its first try are done. It fails before
+    /// that only once none finished for `stuck` ticks, as when the work
+    /// waits for something this very call holds up. Zero `stuck`, or no
+    /// compile stack, leaves the device's own short wait.
+    pub fn set_memory_wait(&self, retry: u64, stuck: u64) {
+        self.memory_retry.store(retry, Ordering::Release);
+        self.memory_stuck.store(stuck, Ordering::Release);
+    }
+
+    /// Answers the call at `record` `Pending` without a turn while it waits
+    /// for memory and no command buffer finished since its last try.
+    fn still_short(
+        &self,
+        connection: NonZeroU64,
+        record: u64,
+        caller: &mut dyn CallerMemory,
+    ) -> Option<u32> {
+        if self.shorts.with(|shorts| shorts.calls.is_empty()) {
+            return None;
+        }
+        let call = read_call(record, caller)?;
+        let short = self.shorts.with(|shorts| {
+            let mut calls = shorts.calls.iter();
+            calls
+                .find(|short| short.is(connection, record, &call))
+                .copied()
+        })?;
+        self.publish_marker();
+        let reached = self.reached.load(Ordering::Acquire);
+        let finished = reached != POLL_UNAVAILABLE && reached > short.completed;
+        let since = (self.host.ticks)().wrapping_sub(short.tried);
+        if finished || since >= self.memory_retry.load(Ordering::Acquire) {
+            return None;
+        }
+        answer_pending(record, call, caller).ok()?;
+        Some(call.operation)
+    }
+
+    /// Whether `call`, run now with `completed` the newest serial complete,
+    /// may wait for memory (again).
+    fn may_wait_for_memory(
+        &self,
+        connection: NonZeroU64,
+        record: u64,
+        call: &GateCall,
+        completed: u64,
+    ) -> bool {
+        let stuck = self.memory_stuck.load(Ordering::Acquire);
+        if stuck == 0 {
+            return false;
+        }
+        self.shorts.with(|shorts| {
+            let Some(at) = shorts
+                .calls
+                .iter()
+                .position(|short| short.is(connection, record, call))
+            else {
+                return true;
+            };
+            let now = (self.host.ticks)();
+            let short = &mut shorts.calls[at];
+            // One its thread gave up, whose record a new call uses now, or
+            // one of a device since replaced.
+            if now.wrapping_sub(short.tried) >= stuck || completed < short.completed {
+                shorts.calls.remove(at);
+                return true;
+            }
+            if completed > short.completed {
+                short.completed = completed;
+                short.progressed = now;
+            }
+            completed < short.until && now.wrapping_sub(short.progressed) < stuck
+        })
+    }
+
+    /// Keeps `call`, just answered `Pending` for want of memory: which wait
+    /// of the boot it is, when this was its first try.
+    fn keep_short(
+        &self,
+        connection: NonZeroU64,
+        record: u64,
+        call: &GateCall,
+        (submitted, completed): (u64, u64),
+    ) -> Option<u64> {
+        let now = (self.host.ticks)();
+        self.shorts.with(|shorts| {
+            if let Some(short) = shorts
+                .calls
+                .iter_mut()
+                .find(|short| short.is(connection, record, call))
+            {
+                if completed > short.completed {
+                    short.completed = completed;
+                    short.progressed = now;
+                }
+                short.tried = now;
+                short.tries += 1;
+                return None;
+            }
+            // A record holds one call at a time.
+            shorts
+                .calls
+                .retain(|short| (short.connection, short.record) != (connection.get(), record));
+            if shorts.calls.len() == SHORT {
+                shorts.calls.pop_front();
+            }
+            shorts.count += 1;
+            shorts.calls.push_back(Short {
+                connection: connection.get(),
+                record,
+                operation: call.operation,
+                request: call.request.address,
+                until: submitted,
+                from: completed,
+                completed,
+                tried: now,
+                progressed: now,
+                tries: 1,
+                count: shorts.count,
+            });
+            Some(shorts.count)
+        })
+    }
+
+    /// Forgets the wait for memory of a call that ended with `status`: a
+    /// note of how it went, for the waits whose start was noted.
+    fn end_short(
+        &self,
+        connection: NonZeroU64,
+        record: u64,
+        call: &GateCall,
+        status: Status,
+        completed: u64,
+    ) -> Option<alloc::string::String> {
+        let short = self.shorts.with(|shorts| {
+            let at = shorts
+                .calls
+                .iter()
+                .position(|short| short.is(connection, record, call))?;
+            shorts.calls.remove(at)
+        })?;
+        short.count.is_power_of_two().then(|| {
+            alloc::format!(
+                "OUT OF MEMORY WAIT {} ended: operation {:#x} {} once the GPU finished {} command \
+                 buffers, after {} tries",
+                short.count,
+                short.operation,
+                if status == Status::Ok {
+                    "was served"
+                } else {
+                    "failed"
+                },
+                completed.saturating_sub(short.from),
+                short.tries,
+            )
+        })
     }
 
     /// The top of the stack this service's turns run on.
@@ -1879,41 +2094,6 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         caller.write(record, &raw).is_ok()
     }
 
-    /// Whether the call at `record` creates a pipeline or a texture or
-    /// commits commands, whose compilations and new textures' kernel memory
-    /// may be made outside the lock, or creates a buffer or a heap: nothing
-    /// it does before it defers stays.
-    /// A commit's replay compiles the variants its draws and dispatches
-    /// need, and its command buffer is discarded when it defers one; once
-    /// replay changes an indirect command buffer, it compiles in its turn
-    /// ([`Compiler::stop_deferring`]).
-    fn defers(&self, record: u64, caller: &mut dyn CallerMemory) -> bool {
-        let mut raw = [0; size_of::<GateCall>()];
-        if caller.read(record, &mut raw).is_err() {
-            return false;
-        }
-        let call: GateCall = wire::read(&raw).expect("a record of its own size");
-        [
-            Operation::NewSourceLibrary,
-            Operation::NewStitchedLibrary,
-            Operation::NewFunction,
-            Operation::FunctionBindings,
-            Operation::ArgumentLayout,
-            Operation::NewRenderPipeline,
-            Operation::NewMeshPipeline,
-            Operation::NewComputePipeline,
-            Operation::NewTilePipeline,
-            Operation::NewTexture,
-            // Each allocates first and keeps nothing when that fails, so
-            // one whose kernel allocation was withdrawn is made again.
-            Operation::NewBuffer,
-            Operation::NewHeap,
-            Operation::Commit,
-        ]
-        .iter()
-        .any(|operation| operation.raw() == call.operation)
-    }
-
     pub(super) fn try_turn(&self) -> Option<Turn<'_, B, C>> {
         let mut turn = (!self.locked.swap(true, Ordering::SeqCst)).then(|| Turn(self, false))?;
         // A lost device may be replaced in this turn, its marker with it.
@@ -2084,6 +2264,11 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             jobs.parked
                 .retain(|parked| parked.connection != connection.get());
         });
+        self.shorts.with(|shorts| {
+            shorts
+                .calls
+                .retain(|short| short.connection != connection.get());
+        });
         self.staging
             .with(|staging| staging.retain(|staged| staged.connection != connection.get()));
         self.forget_read_backs(connection);
@@ -2140,6 +2325,12 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             Again::Background(first) => Some(first),
             Again::Run => None,
         };
+        // A call that waits for memory takes no turn until the GPU
+        // finished something more.
+        if let Some(operation) = self.still_short(connection, record, caller) {
+            served_at_once(operation, Status::Pending);
+            return Ok(());
+        }
         // A texture read's band whose GPU copy completed is copied to the
         // caller here, holding no turn.
         let read_back_from = match self.read_back_step(connection, record, caller)? {
@@ -2198,16 +2389,32 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
         };
         let entered = (self.host.ticks)();
         let waited = entered.wrapping_sub(rang);
-        let deferring =
-            self.compile_stack.load(Ordering::Acquire) != 0 && self.defers(record, caller);
+        // Read only where a call may be made again.
+        let call = (self.compile_stack.load(Ordering::Acquire) != 0)
+            .then(|| read_call(record, caller))
+            .flatten();
+        let deferring = call.as_ref().is_some_and(defers);
         turn.catch_up();
+        // A heap's texture with memory of its own compiles nothing, and one
+        // that fails gives its place in the heap back: it can wait too.
+        let repeats = deferring
+            || call
+                .as_ref()
+                .is_some_and(|call| call.operation == Operation::NewHeapTexture.raw());
+        let completed = turn.device().completed_serial();
+        let memory_waits = repeats
+            && call
+                .as_ref()
+                .is_some_and(|call| self.may_wait_for_memory(connection, record, call, completed));
         let job_lock = deferring.then_some(&self.job_lock);
         let mut answer = None;
         let mut read_back = None;
         self.job_lock.lock.set_deferred(false);
         self.job_lock.lock.take_waited();
         self.job_lock.lock.clear_withdrawn();
+        self.job_lock.lock.take_short();
         self.job_lock.lock.set_may_defer(deferring);
+        self.job_lock.lock.set_memory_waits(memory_waits);
         (self.host.run)(self.host.stack, &mut || {
             turn.device().watch_host_calls(&self.job_lock.lock);
             self.free_read_backs(&mut turn);
@@ -2270,10 +2477,38 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
         // no task having taken it in time, waited and did not fail: it is
         // answered `Pending` and made again once a job that does nothing
         // ran, as a call that waits for the compile lock is.
-        if self.job_lock.lock.take_waited()
-            && jobs.is_empty()
-            && !matches!(status, Status::Ok | Status::Pending)
-        {
+        let waited_for_host = self.job_lock.lock.take_waited();
+        let short = self.job_lock.lock.take_short() && !self.job_lock.lock.withdrawn();
+        let failed = jobs.is_empty() && !matches!(status, Status::Ok | Status::Pending);
+        // An `Unmapped` call is made again by the frontend itself.
+        if short && failed && status != Status::Unmapped {
+            // It failed only for want of memory the GPU's work in flight
+            // holds back: it is made again as that work finishes.
+            refused.clear();
+            noted = None;
+            let answered = read_record(record, caller)
+                .and_then(|call| answer_pending(record, call, caller).map(|()| call));
+            match answered {
+                Ok(call) => {
+                    let progress = turn.device().progress();
+                    let first = self.keep_short(connection, record, &call, progress);
+                    noted = first.filter(|count| count.is_power_of_two()).map(|count| {
+                        let held = turn.device().memory();
+                        alloc::format!(
+                            "OUT OF MEMORY WAIT {count}: operation {:#x} is made again as the GPU \
+                             finishes the {} command buffers in flight; the device holds \
+                             allocated={}M deferred={}M",
+                            call.operation,
+                            held.in_flight,
+                            held.allocated >> 20,
+                            held.deferred_bytes >> 20,
+                        )
+                    });
+                    (operation, status, served) = (call.operation, Status::Pending, Ok(()));
+                }
+                Err(fault) => served = Err(fault),
+            }
+        } else if waited_for_host && !short && failed {
             let count = self.waited_calls.fetch_add(1, Ordering::Relaxed) + 1;
             let mut key = [0xfd; 32];
             key[..8].copy_from_slice(&count.to_le_bytes());
@@ -2320,6 +2555,10 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             });
         }
         let progress = turn.device().progress();
+        let ended = call
+            .as_ref()
+            .filter(|_| repeats && status != Status::Pending)
+            .and_then(|call| self.end_short(connection, record, call, status, progress.1));
         let phases = turn.device().take_phases();
         let outside = self.after_turn(&mut turn);
         drop(turn);
@@ -2339,7 +2578,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
         for reason in &refused {
             (self.host.report)(reason);
         }
-        if let Some(text) = noted {
+        for text in noted.into_iter().chain(ended) {
             (self.host.note)(&text);
         }
         // The frees the call's turn let go of, holding no turn, when the
@@ -2492,6 +2731,36 @@ fn read_record(record: u64, caller: &mut dyn CallerMemory) -> Result<GateCall, C
     let mut raw = [0; size_of::<GateCall>()];
     caller.read(record, &mut raw)?;
     Ok(wire::read(&raw).expect("a record of its own size"))
+}
+
+/// Whether `call` creates a pipeline or a texture or
+/// commits commands, whose compilations and new textures' kernel memory
+/// may be made outside the lock, or creates a buffer or a heap: nothing
+/// it does before it defers stays.
+/// A commit's replay compiles the variants its draws and dispatches
+/// need, and its command buffer is discarded when it defers one; once
+/// replay changes an indirect command buffer, it compiles in its turn
+/// ([`Compiler::stop_deferring`]).
+fn defers(call: &GateCall) -> bool {
+    [
+        Operation::NewSourceLibrary,
+        Operation::NewStitchedLibrary,
+        Operation::NewFunction,
+        Operation::FunctionBindings,
+        Operation::ArgumentLayout,
+        Operation::NewRenderPipeline,
+        Operation::NewMeshPipeline,
+        Operation::NewComputePipeline,
+        Operation::NewTilePipeline,
+        Operation::NewTexture,
+        // Each allocates first and keeps nothing when that fails, so
+        // one whose kernel allocation was withdrawn is made again.
+        Operation::NewBuffer,
+        Operation::NewHeap,
+        Operation::Commit,
+    ]
+    .iter()
+    .any(|operation| operation.raw() == call.operation)
 }
 
 /// Completes `call` at `record` as `Pending`, with no reason: whether the
