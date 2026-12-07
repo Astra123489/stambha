@@ -26,6 +26,13 @@
 //! roam would), a move to another BSS of the network is a roam, and the
 //! BSS's signal follows the station's scans.
 //!
+//! The guest's network is its USB Ethernet adapter's until macOS has joined
+//! through the chip, the chip's from then on, and the adapter's again once
+//! macOS has left for [`RETURN_MS`] or the chip fell back
+//! (`Bcm4387::carrying`). So a macOS that only scans, whose join fails, or
+//! that has no Wi-Fi driver (an installer) is online like one without the
+//! chip.
+//!
 //! Fallback: [`Watch`] decides when macOS's Wi-Fi driver cannot use the
 //! chip; the chip then stops owning the guest's network, which goes back
 //! to the USB Ethernet bridge (`AppleDevices::network_carrier`), refuses
@@ -43,10 +50,11 @@ use zeroize::Zeroizing;
 pub const SCAN_WAIT_MS: u64 = 8_000;
 /// The shortest gap between two scans the chip asks of the station.
 pub const HOST_SCAN_MS: u64 = 10_000;
-/// The longest a guest's join waits for the station's outcome: a scan, an
-/// SAE exchange, the association and the 4-way handshake each within the
-/// keeper's own bounds, with room.
-pub const JOIN_WAIT_MS: u64 = 60_000;
+/// The longest a guest's join waits for the station's outcome. macOS gives
+/// a join 17 s (`WCLJoinManager::getJoinTimeOut`), and a link that comes up
+/// after that is one it leaves, so it hears of the timeout before. The
+/// station goes on with the network: macOS's next try finds it joined.
+pub const JOIN_WAIT_MS: u64 = 15_000;
 /// How long the guest stays joined while the station has lost the network,
 /// as a firmware's own roam rides out a beacon loss: the station's keeper
 /// joins again by itself (a 100 ms pause, its scan, its join and handshake),
@@ -207,11 +215,10 @@ pub const STEADY_MS: u64 = 60_000;
 /// (a full completion ring, an ioctl answer with no buffer posted for it)
 /// once its interface came up.
 pub const STALL_MS: u64 = 120_000;
-/// How long macOS may leave an interface that is up without a scan or a
-/// join before its USB Ethernet cable is plugged in meanwhile: an interface
-/// macOS attached scans at once, and one it could not attach (boot 46)
-/// would leave the user without a network.
-pub const UNUSED_MS: u64 = 60_000;
+/// How long after macOS left its Wi-Fi network its USB Ethernet cable is
+/// plugged in again: a macOS that joins again, the same network or
+/// another, has by then, and keeps one way to its network.
+pub const RETURN_MS: u64 = 10_000;
 /// How long a refusal of the model's (a DMA address with no mapping) may
 /// last before the chip falls back for it.
 pub const REFUSED_MS: u64 = 5_000;
@@ -377,17 +384,16 @@ pub struct Guest {
 }
 
 impl Guest {
+    /// Whether the station runs a join for the guest.
+    pub(super) fn joining(&self) -> bool {
+        self.join.is_some()
+    }
+
     /// One turn: the guest's new requests, then whatever the view answers.
     pub(super) fn serve(&mut self, chip: &mut Bcm4387, view: &HostView<'_>) -> Vec<HostCommand> {
         let mut commands = Vec::new();
         let now = view.now_ms;
         while let Some(request) = chip.take_request() {
-            chip.used |= matches!(request, Request::Scan { .. } | Request::Join { .. });
-            if matches!(request, Request::Join { .. }) && core::mem::take(&mut chip.standby) {
-                chip.note(String::from(
-                    "WIFI NATIVE macOS joins a network: its USB Ethernet cable is unplugged\n",
-                ));
-            }
             match request {
                 Request::Scan { sync_id } => {
                     if view.scan.is_empty() {
@@ -424,8 +430,10 @@ impl Guest {
                 } => match credential.secret() {
                     Some(secret) if !ssid.is_empty() => {
                         chip.note(format!(
-                            "WLAN join asked of the host station with a {} key\n",
-                            credential.kind()
+                            "WLAN join asked of the host station with a {} key; the network \
+                             offers {}\n",
+                            credential.kind(),
+                            offered(view.scan, &ssid)
                         ));
                         self.join = Some(PendingJoin {
                             ssid: ssid.clone(),
@@ -546,6 +554,73 @@ impl Guest {
             }
         }
     }
+}
+
+/// The key managements the network's access points advertise in their RSN
+/// elements, which is what macOS and the host station each choose from: for
+/// the log, the suite types, with frame protection.
+fn offered(scan: &[Scanned], ssid: &[u8]) -> String {
+    let mut offers: Vec<String> = Vec::new();
+    for bss in scan.iter().filter(|bss| bss.ssid == ssid) {
+        let offer = match element(&bss.elements, 48) {
+            Some(rsn) => rsn_offer(rsn).unwrap_or(String::from("a malformed RSN element")),
+            None if bss.capabilities & 0x10 == 0 => String::from("open"),
+            None => String::from("no RSN element"),
+        };
+        if !offers.contains(&offer) {
+            offers.push(offer);
+        }
+    }
+    match offers.is_empty() {
+        true => String::from("nothing the last scan heard"),
+        false => offers.join(", "),
+    }
+}
+
+/// The contents of the first element `id`.
+fn element(mut elements: &[u8], id: u8) -> Option<&[u8]> {
+    while let [kind, length, rest @ ..] = elements {
+        let value = rest.get(..usize::from(*length))?;
+        if *kind == id {
+            return Some(value);
+        }
+        elements = &rest[value.len()..];
+    }
+    None
+}
+
+fn rsn_offer(rsn: &[u8]) -> Option<String> {
+    // The version and group cipher, then two counted lists of suites.
+    let count = |at: usize| {
+        Some(usize::from(u16::from_le_bytes([
+            *rsn.get(at)?,
+            *rsn.get(at + 1)?,
+        ])))
+    };
+    let akms = 8 + 4 * count(6)?;
+    let end = akms + 2 + 4 * count(akms)?;
+    let types: Vec<String> = rsn
+        .get(akms + 2..end)?
+        .chunks(4)
+        .map(|suite| match suite {
+            [0x00, 0x0f, 0xac, 1 | 5] => String::from("802.1X"),
+            [0x00, 0x0f, 0xac, 2] => String::from("PSK"),
+            [0x00, 0x0f, 0xac, 6] => String::from("PSK-SHA256"),
+            [0x00, 0x0f, 0xac, 8] => String::from("SAE"),
+            [0x00, 0x0f, 0xac, 18] => String::from("OWE"),
+            [.., kind] => format!("type {kind}"),
+            [] => String::new(),
+        })
+        .collect();
+    let protection = match rsn.get(end).map_or(0, |low| low & 0xc0) {
+        0x80 => "optional",
+        0xc0 => "required",
+        _ => "off",
+    };
+    Some(format!(
+        "{} (frame protection {protection})",
+        types.join("+")
+    ))
 }
 
 /// Answer scan `sync_id` with the station's list, the BSS it is joined to

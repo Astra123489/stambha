@@ -1328,6 +1328,12 @@ impl GuestNetwork {
                                 self.link.device.location(),
                                 if taken { "joining" } else { "refused" }
                             ));
+                            // An adapter that joins nothing, a wired one
+                            // macOS moved to, says so at once.
+                            if !taken {
+                                self.wifi.join =
+                                    Some(stela_drivers::net::Join::Failed { ssid: ssid.clone() });
+                            }
                             true
                         }
                         None => false,
@@ -1339,6 +1345,11 @@ impl GuestNetwork {
             }
             self.wifi.commands.pop_front();
         }
+    }
+
+    /// The host adapter's carrier at its last look ([`Self::carrier`]).
+    pub fn last_carrier(&self) -> Option<bool> {
+        self.carrier
     }
 
     /// Whether previously dequeued outbound frames are still waiting to be

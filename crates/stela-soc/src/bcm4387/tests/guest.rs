@@ -906,7 +906,8 @@ fn a_flow_ring_never_takes_a_live_ring_s_id() {
     assert_eq!(refused[8..12], [1, 0, 2, 0]);
 }
 
-fn joined_home() -> Host {
+/// A chip whose guest joined "Home".
+pub(super) fn joined_home() -> Host {
     let mut host = started();
     let networks = around();
     let joined = Join::Joined {
@@ -923,4 +924,251 @@ fn joined_home() -> Host {
     assert!(host.chip.linked());
     let _ = host.events();
     host
+}
+
+impl Host {
+    fn flow_ring(&mut self, flow: u16, items: u16) {
+        let mut create = vec![0u8; 40];
+        create[0] = 0x03;
+        create[22..24].copy_from_slice(&flow.to_le_bytes());
+        create[28..30].copy_from_slice(&items.to_le_bytes());
+        create[30..32].copy_from_slice(&48u16.to_le_bytes());
+        create[32..40].copy_from_slice(&FLOW.to_le_bytes());
+        self.control(&create);
+        self.doorbell();
+        let _ = self.completions(0);
+    }
+
+    fn send(&mut self, flow: u16, items: u16, id: u32) {
+        let mut post = vec![0u8; 48];
+        post[0] = 0x0f;
+        post[4..8].copy_from_slice(&id.to_le_bytes());
+        post[8..14].fill(0xff);
+        post[14..20].copy_from_slice(&MAC);
+        post[20..22].copy_from_slice(&[8, 0]);
+        post[32..40].copy_from_slice(&TX_DATA.to_le_bytes());
+        post[42..44].copy_from_slice(&46u16.to_le_bytes());
+        self.submit(usize::from(flow), FLOW, items, 48, &post);
+    }
+}
+
+/// More frames than the host's network took wait on their ring, none lost
+/// and none reported sent before it is the chip's; they go on as it takes
+/// them, with no doorbell. A ring the host deletes has every frame's status
+/// before the answer.
+#[test]
+fn a_slow_host_network_holds_the_guests_frames() {
+    let mut host = joined_home();
+    host.flow_ring(3, 512);
+    for id in 0..300 {
+        host.send(3, 512, id);
+    }
+    host.doorbell();
+    // The test host's completion ring has 255 free items.
+    let mut statuses = host.completions(1).len();
+    assert_eq!(host.host32(H2D_R + 12), 256);
+    for _ in 0..100 {
+        assert!(host.chip.take_frame().is_some());
+    }
+    assert!(host.chip.pending());
+    host.chip.service(&mut host.memory).unwrap();
+    statuses += host.completions(1).len();
+    assert_eq!((host.host32(H2D_R + 12), statuses), (300, 300));
+    let left = core::iter::from_fn(|| host.chip.take_frame()).count();
+    assert_eq!(left, 200);
+
+    for id in 0..260 {
+        host.send(3, 512, id);
+    }
+    host.doorbell();
+    let mut statuses = host.completions(1).len();
+    let mut delete = vec![0u8; 40];
+    delete[0] = 0x05;
+    delete[8..10].copy_from_slice(&3u16.to_le_bytes());
+    host.control(&delete);
+    host.doorbell();
+    statuses += host.completions(1).len();
+    assert_eq!(statuses, 260);
+    assert!(host.completions(0).iter().any(|item| item[0] == 0x06));
+}
+
+/// The chip takes frames from the network while its backlog has room, and a
+/// host that reads its completions slowly, but reads them, is no stall.
+#[test]
+fn a_heavy_download_is_bounded_and_no_stall() {
+    let mut host = joined_home();
+    for _ in 0..256 {
+        assert!(host.chip.has_room());
+        assert!(host.chip.deliver(&[0xff; 60]));
+    }
+    assert!(!host.chip.has_room() && !host.chip.deliver(&[0xff; 60]));
+    let dongle = host.chip.dongle.as_mut().unwrap();
+    let _ = dongle.stalled();
+    for _ in 0..2 {
+        for id in 0..200 {
+            let mut post = vec![0u8; 32];
+            post[0] = 0x11;
+            post[4..8].copy_from_slice(&(id as u32).to_le_bytes());
+            post[10..12].copy_from_slice(&2048u16.to_le_bytes());
+            post[24..32].copy_from_slice(&RX.to_le_bytes());
+            host.submit(1, RINGS[1], ITEMS[1].0, 32, &post);
+        }
+        host.doorbell();
+    }
+    // 255 of 256 completions fit the ring: one waits.
+    let dongle = host.chip.dongle.as_mut().unwrap();
+    assert!(!dongle.stalled(), "some were written");
+    assert!(dongle.stalled(), "none since");
+    assert_eq!(host.completions(2).len(), 255);
+    host.chip.service(&mut host.memory).unwrap();
+    assert!(!host.chip.dongle.as_mut().unwrap().stalled());
+}
+
+/// Each kind of network: its scan result has the access point's own RSN
+/// element, from which macOS chooses, the key macOS gives goes to the
+/// station, the log says what the network offers, and `wpaie` has the key
+/// management macOS chose.
+#[test]
+fn each_security_type_is_listed_as_advertised_and_joined_with_its_key() {
+    let rsn = |akms: &[u8], protection: u8| {
+        let mut rsn = vec![1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4];
+        rsn.extend_from_slice(&[akms.len() as u8, 0]);
+        for &akm in akms {
+            rsn.extend_from_slice(&[0x00, 0x0f, 0xac, akm]);
+        }
+        rsn.extend_from_slice(&[protection, 0]);
+        [&[48, rsn.len() as u8][..], &rsn].concat()
+    };
+    let cases = [
+        (rsn(&[2], 0), 0x80, Some(2), "PSK (frame protection off)"),
+        (
+            rsn(&[2, 8], 0x80),
+            0x4_0000,
+            Some(8),
+            "PSK+SAE (frame protection optional)",
+        ),
+        (
+            rsn(&[8], 0xc0),
+            0x4_0000,
+            Some(8),
+            "SAE (frame protection required)",
+        ),
+        (Vec::new(), 0, None, "open"),
+    ];
+    for (element, wpa_auth, akm, offers) in cases {
+        let mut network = around()[0].clone();
+        network.elements = [&[0, 4][..], b"Home", &element].concat();
+        network.capabilities = if akm.is_some() { 0x11 } else { 0x01 };
+        let networks = [network];
+        let mut host = started();
+        host.escan(1);
+        let _ = host.serve(&view(0, &networks, 1));
+        assert_eq!(host.events()[0].data[12 + 128..], networks[0].elements);
+        let _ = host.chip.take_trace();
+        match akm {
+            Some(_) => host.key(4, wpa_auth, Some(b"correct horse")),
+            None => host.key(0, 0, None),
+        }
+        host.join(b"Home");
+        let commands = host.serve(&view(1, &networks, 1));
+        let [HostCommand::Join { secret, .. }] = &commands[..] else {
+            panic!("{commands:?}")
+        };
+        assert_eq!(matches!(secret, Secret::Passphrase(_)), akm.is_some());
+        assert_eq!(matches!(secret, Secret::Open), akm.is_none());
+        let log = host.chip.take_trace().concat();
+        assert!(log.contains(&format!("offers {offers}\n")), "{log}");
+        let joined = Join::Joined {
+            ssid: b"Home".to_vec(),
+        };
+        let mut up = view(2, &networks, 1);
+        up.carrier = true;
+        up.association = Some(&networks[0]);
+        up.join = Some(&joined);
+        let _ = host.serve(&up);
+        assert!(host.chip.linked());
+        let _ = host.events();
+        let (status, element) = host.get(b"wpaie", 0x101);
+        assert_eq!((status, element[19]), (0, akm.unwrap_or(0)));
+    }
+}
+
+/// A network macOS gives no key for is refused, whatever key an earlier
+/// join had.
+#[test]
+fn a_join_never_uses_an_earlier_networks_key() {
+    let mut host = joined_home();
+    host.key(4, 0x80, None);
+    host.join(b"Cafe");
+    let networks = around();
+    assert!(host.serve(&view(5, &networks, 1)).is_empty());
+    assert!(kinds(&host.events()).contains(&(0, 1, 0)), "refused");
+}
+
+/// Wi-Fi off and on in macOS's menu: macOS leaves the network, the driver
+/// quiesces without touching the chip's power (`powerOff`, DriverKit driver
+/// 0x100148778), and on, asks what `powerOn` (0x100234810) asks, scans and
+/// joins by itself. No answer is one it resets the chip for
+/// (`Host::ioctl`), and the chip never was.
+#[test]
+fn wifi_off_and_on_again_rejoins_without_a_reset() {
+    let mut host = joined_home();
+    let networks = around();
+    assert_eq!(host.ioctl(52, &[0; 12], 12).0, 0);
+    for set in [&b"event_msgs"[..], b"txcapstate", b"scanmac", b"ecounters"] {
+        let input = [set, &[0; 5]].concat();
+        assert_eq!(host.ioctl(263, &input, input.len() as u16).0, 0);
+    }
+    let _ = host.serve(&view(1_000, &networks, 1));
+    assert!(!host.chip.linked());
+    for get in [
+        &b"mpc_dur"[..],
+        b"pm_dur",
+        b"bus:wakeup_data",
+        b"spmi_scan_fwd",
+    ] {
+        assert_eq!(host.get(get, 16).0, -23);
+    }
+    assert_eq!(host.ioctl(127, &[0; 10], 12).0, 0);
+    assert_eq!(host.ioctl(83, &[], 4).0, 0);
+    assert_eq!(host.ioctl(263, b"nolinkup\0\0\0\0\0", 13).0, 0);
+    host.escan(2);
+    let _ = host.serve(&view(30_000, &networks, 1));
+    let _ = host.events();
+    host.key(4, 0x80, Some(b"correct horse"));
+    host.join(b"Home");
+    let joined = Join::Joined {
+        ssid: b"Home".to_vec(),
+    };
+    let mut up = view(30_010, &networks, 1);
+    up.carrier = true;
+    up.association = Some(&networks[0]);
+    assert_eq!(host.serve(&up).len(), 1);
+    up.join = Some(&joined);
+    let _ = host.serve(&up);
+    assert!(host.chip.linked());
+    assert_eq!(host.chip.resets, 0);
+}
+
+/// A join the station has not ended ends for macOS before its own 17 s,
+/// and one that ends later brings no link up.
+#[test]
+fn a_slow_join_times_out_before_macos_gives_it_up() {
+    const { assert!(JOIN_WAIT_MS < 17_000) };
+    let mut host = started();
+    let networks = around();
+    host.key(4, 0x80, Some(b"correct horse"));
+    host.join(b"Home");
+    let _ = host.serve(&view(0, &networks, 1));
+    let _ = host.serve(&view(JOIN_WAIT_MS, &networks, 1));
+    assert_eq!(kinds(&host.events()), [(0, 2, 0)]);
+    let joined = Join::Joined {
+        ssid: b"Home".to_vec(),
+    };
+    let mut late = view(JOIN_WAIT_MS + 1, &networks, 1);
+    late.carrier = true;
+    late.association = Some(&networks[0]);
+    late.join = Some(&joined);
+    let _ = host.serve(&late);
+    assert!(!host.chip.linked());
 }

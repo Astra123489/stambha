@@ -390,27 +390,30 @@ impl AppleDevices {
     /// The carrier of the host link the guest's USB Ethernet adapter is
     /// bridged to, which the guest sees as its cable (`Ecm::set_carrier`).
     pub fn network_carrier(&mut self, carrier: bool) {
-        // With the native Wi-Fi function the guest's network is the chip's:
-        // its USB Ethernet adapter stays unplugged, until the chip falls
-        // back, when its cable is plugged in again.
+        // While the guest's network is the native Wi-Fi function's, its USB
+        // Ethernet adapter is unplugged.
         let carrier = carrier && self.wlan_active().is_none();
         if let Ok(network) = self.usb_network() {
             network.set_carrier(carrier);
         }
     }
 
-    /// Whether the guest's USB Ethernet adapter has room for a frame from
+    /// Whether the guest's adapter, its native Wi-Fi function while that has
+    /// the guest's network or its USB Ethernet, has room for a frame from
     /// the host network; false without an adapter.
     pub fn network_room(&mut self) -> bool {
         if let Some(chip) = self.wlan_active() {
-            return chip.linked();
+            return chip.has_room();
         }
         self.usb_network().is_ok_and(|network| network.has_room())
     }
 
-    /// Whether the guest's USB Ethernet adapter has an outbound frame waiting
+    /// Whether that adapter has an outbound frame waiting
     /// to be sent to the host network; false without an adapter.
     pub fn network_has_outbound(&mut self) -> bool {
+        if let Some(chip) = self.wlan_active() {
+            return chip.has_frame();
+        }
         self.usb_network()
             .is_ok_and(|network| network.has_outbound())
     }

@@ -457,6 +457,11 @@ impl Service {
                 // The guest's native Wi-Fi function, when it has one,
                 // scans and joins through the host adapter.
                 network.serve_wifi(devices);
+                // A join or a leave moves the guest's network between the
+                // two: the adapter's cable follows in the same turn.
+                if let Some(carrier) = network.last_carrier() {
+                    devices.network_carrier(carrier);
+                }
                 network.deliver(devices);
             });
             split.add(4, delivering, host::rdtsc());

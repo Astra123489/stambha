@@ -205,17 +205,16 @@ fn without_the_chip_the_usb_adapter_carries_the_network() {
     assert!(!d.usb_network().unwrap().carrier());
 }
 
-/// With the chip the adapter stays unplugged and the host's frames are the
-/// chip's (none taken while the guest has joined nothing); once the chip
-/// falls back, the adapter's cable follows the host link again, the frames
-/// are its, and the boot log says why.
+/// With the chip the adapter's cable follows the host link too and the
+/// frames are the adapter's while the guest has joined nothing, as they are
+/// once the chip falls back, when the boot log says why.
 #[test]
-fn the_chips_fallback_plugs_the_usb_adapter_in_again() {
+fn the_usb_adapter_has_the_network_until_a_join_and_after_a_fallback() {
     let mut d = with_chip();
-    assert!(d.wlan_present() && d.wlan_active().is_some());
+    assert!(d.wlan_present() && d.wlan_active().is_none());
     d.network_carrier(true);
-    assert!(!d.usb_network().unwrap().carrier(), "unplugged");
-    assert!(!d.network_room(), "the chip has joined nothing");
+    assert!(d.usb_network().unwrap().carrier(), "nothing joined");
+    assert_eq!(d.network_room(), d.usb_network().unwrap().has_room());
     assert!(d.network_take().is_none());
     d.wlan_mut(0)
         .unwrap()
@@ -223,7 +222,7 @@ fn the_chips_fallback_plugs_the_usb_adapter_in_again() {
     assert!(d.wlan_active().is_none());
     assert!(d.wlan_present(), "the chip stays in the guest's tree");
     d.network_carrier(true);
-    assert!(d.usb_network().unwrap().carrier(), "plugged in again");
+    assert!(d.usb_network().unwrap().carrier(), "still plugged in");
     assert_eq!(d.network_room(), d.usb_network().unwrap().has_room());
     d.network_deliver_owned(frame()).unwrap();
     let log = d.take_pcie_log().concat();

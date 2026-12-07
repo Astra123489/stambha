@@ -197,12 +197,10 @@ pub struct Bcm4387 {
     /// Why the chip fell back to the USB Ethernet bridge, once it has
     /// ([`Self::fail`]).
     failed: Option<String>,
-    /// Whether macOS ever scanned or joined, when the interface came up,
-    /// and whether the USB Ethernet bridge has the guest's network until
-    /// its first join ([`host::UNUSED_MS`]).
-    used: bool,
-    up_ms: Option<u64>,
-    standby: bool,
+    /// Whether the guest's network is the chip's ([`Self::carrying`]), and
+    /// since when the guest has been off the network it joined.
+    carries: bool,
+    left_ms: Option<u64>,
     /// The refusal the firmware's last look at its rings ended with, and
     /// when the service first saw it.
     refused: Option<(String, Option<u64>)>,
@@ -240,9 +238,8 @@ impl Bcm4387 {
             resets: 0,
             watch: host::Watch::default(),
             failed: None,
-            used: false,
-            up_ms: None,
-            standby: false,
+            carries: false,
+            left_ms: None,
             refused: None,
             activity_ms: 0,
             trace: VecDeque::new(),
@@ -322,10 +319,40 @@ impl Bcm4387 {
         self.failed = Some(reason);
     }
 
-    /// Whether the chip owns the guest's network: no fallback, and not
-    /// standing by.
+    /// Whether the guest may join through the chip: no fallback.
     pub fn active(&self) -> bool {
-        self.failed.is_none() && !self.standby
+        self.failed.is_none()
+    }
+
+    /// Whether the guest's network is the chip's, its USB Ethernet cable
+    /// unplugged: from the guest's join on, and for [`host::RETURN_MS`]
+    /// after it left, or until a join it asked for ended. The two are never
+    /// both up: they are one host station with one address, and macOS would
+    /// have two ways to one network.
+    pub fn carrying(&self) -> bool {
+        self.carries && self.active()
+    }
+
+    /// Choose who has the guest's network after a service turn.
+    fn choose_carrier(&mut self, now_ms: u64) {
+        let before = self.carries;
+        if self.failed.is_some() {
+            self.carries = false;
+        } else if self.linked() {
+            self.carries = true;
+            self.left_ms = None;
+        } else if self.carries {
+            let left = *self.left_ms.get_or_insert(now_ms);
+            self.carries = self.guest.joining() || now_ms < left.saturating_add(host::RETURN_MS);
+        }
+        if self.carries != before {
+            self.note(String::from(if self.carries {
+                "WIFI NATIVE macOS's network is its Wi-Fi: its USB Ethernet cable is unplugged\n"
+            } else {
+                "WIFI NATIVE macOS's network is its USB Ethernet: the cable is plugged in until \
+                 it joins by Wi-Fi\n"
+            }));
+        }
     }
 
     /// Why the chip fell back, once it has.
@@ -408,6 +435,18 @@ impl Bcm4387 {
         })
     }
 
+    /// Whether a frame from the network has room ([`Self::deliver`]).
+    pub fn has_room(&self) -> bool {
+        self.dongle.as_ref().is_some_and(msgbuf::Dongle::has_room)
+    }
+
+    /// Whether [`Self::take_frame`] has a frame.
+    pub fn has_frame(&self) -> bool {
+        self.dongle
+            .as_ref()
+            .is_some_and(|dongle| !dongle.transmitted.is_empty())
+    }
+
     /// The next 802.3 frame the guest sent, from the host station
     /// ([`bridge::outgoing`]).
     pub fn take_frame(&mut self) -> Option<Vec<u8>> {
@@ -425,6 +464,12 @@ impl Bcm4387 {
     /// it. Before the firmware starts, the chip takes the station's address
     /// as its own.
     pub fn serve(&mut self, view: &host::HostView<'_>) -> Vec<host::HostCommand> {
+        let commands = self.serve_turn(view);
+        self.choose_carrier(view.now_ms);
+        commands
+    }
+
+    fn serve_turn(&mut self, view: &host::HostView<'_>) -> Vec<host::HostCommand> {
         if let Some((refusal, since)) = &mut self.refused {
             let since = *since.get_or_insert(view.now_ms);
             if view.now_ms >= since.saturating_add(host::REFUSED_MS) {
@@ -448,7 +493,7 @@ impl Bcm4387 {
                 touched: self.touched,
                 booted: self.dongle.is_some(),
                 up: self.up_seen,
-                stalled: self.dongle.as_ref().is_some_and(msgbuf::Dongle::stalled),
+                stalled: self.dongle.as_mut().is_some_and(msgbuf::Dongle::stalled),
                 resets: self.resets,
                 crashes: view.driver_crashes,
             };
@@ -457,17 +502,6 @@ impl Bcm4387 {
             }
             if self.watch.steady() {
                 self.resets = 0;
-            }
-        }
-        if self.up_seen && !self.used && !self.standby && self.failed.is_none() {
-            let up = *self.up_ms.get_or_insert(view.now_ms);
-            if view.now_ms >= up.saturating_add(host::UNUSED_MS) {
-                self.standby = true;
-                self.note(format!(
-                    "WIFI NATIVE standby: macOS has neither scanned nor joined in the {} s its \
-                     Wi-Fi interface is up; its USB Ethernet cable is plugged in until it joins\n",
-                    host::UNUSED_MS / 1000
-                ));
             }
         }
         if self.dongle.is_none() {
@@ -841,13 +875,13 @@ impl Function for Bcm4387 {
         let trace = core::mem::take(&mut self.trace);
         let mut watch = core::mem::take(&mut self.watch);
         let (resets, failed) = (self.resets + 1, self.failed.take());
-        let (used, standby) = (self.used, self.standby);
+        let (carries, left_ms) = (self.carries, self.left_ms);
         *self = Self::new(mac);
         watch.rearm();
         self.watch = watch;
         self.resets = resets;
         self.failed = failed;
-        (self.used, self.standby) = (used, standby);
+        (self.carries, self.left_ms) = (carries, left_ms);
         self.trace = trace;
         self.note(format!(
             "WLAN chip reset ({resets} since its interface last stayed up)\n"
