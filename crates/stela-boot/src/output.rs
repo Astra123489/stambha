@@ -1541,8 +1541,19 @@ fn fatal_here(message: &dyn core::fmt::Display) -> ! {
     // start's reset of the GPU may have left none, and the next start then
     // shows that this one stopped, and why (`stop_record::carry`).
     if crate::engine::inside_host_drivers() {
+        // During the firmware takeover the screen works and the record's
+        // variable services may be what hangs, as the firmware's system
+        // management code the stop may come from: the reason shows first.
+        let shown = crate::engine::in_takeover().then(|| {
+            let detail = crate::status::detail();
+            crate::status::progress_shown(&alloc::format!("stopped: {message}"));
+            detail
+        });
         flush_log();
         let _ = keep_stop_record(Some(&message));
+        if let Some(detail) = shown {
+            crate::status::progress(&detail);
+        }
     }
     // The reason is on the screen before the last store, which may be what
     // fails, and the advice after it says whether the log was kept.

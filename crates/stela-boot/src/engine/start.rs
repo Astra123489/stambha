@@ -2894,11 +2894,22 @@ unsafe fn service_clock(
     }
 }
 
+/// The firmware takeover runs ([`start_platform`]): no log is open, the
+/// boot processor runs alone and no GPU driver has touched the screen.
+static TAKEOVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the firmware takeover runs, whose only record of a hang that no
+/// watchdog ends (system management code, an access that never completes)
+/// is what the screen shows.
+pub(crate) fn in_takeover() -> bool {
+    TAKEOVER.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// One part of the firmware takeover begins: the screen names it, a step
 /// watchdog stop inside it would name `stage`, and the watchdog's limit
 /// starts again when a second has passed since it last did.
 fn takeover_part(detail: &str, stage: &'static &'static str) {
-    crate::status::progress(detail);
+    crate::status::progress_shown(detail);
     super::step_watchdog::stage(stage);
     super::step_watchdog::progress();
 }
@@ -2987,6 +2998,7 @@ fn start_platform(
     // A freeze here was a screen that stopped after the step before with
     // nothing named (issue 36), so this is a step and names its parts.
     crate::status::begin("Taking over the PC's devices from the firmware");
+    TAKEOVER.store(true, core::sync::atomic::Ordering::Relaxed);
     super::aml::follow_brightness_keys(options.brightness_keys);
     // Before the lid's device is found, which reports what follows it.
     super::lid::configure(
@@ -3152,9 +3164,11 @@ fn start_platform(
     if let Some(acpi) = host_acpi {
         // As an operating system does before it looks for any device.
         static ACPI_DEVICES: &str = "initializing the firmware's ACPI devices (_INI)";
-        super::step_watchdog::stage(&ACPI_DEVICES);
+        takeover_part("ACPI devices", &ACPI_DEVICES);
         acpi.initialize_devices();
     }
+    static ACPI_PROCESSORS: &str = "reading the processors' idle states through ACPI";
+    takeover_part("ACPI processors", &ACPI_PROCESSORS);
     crate::native_idle::install(
         host_acpi.and_then(|acpi| acpi.processor_idle(crate::native_idle::capabilities())),
     );
@@ -3324,6 +3338,7 @@ fn start_platform(
     }
     super::step_watchdog::clear_stage();
     super::step_watchdog::leave();
+    TAKEOVER.store(false, core::sync::atomic::Ordering::Relaxed);
     crate::status::done("");
     Platform {
         acpi: host_acpi,
