@@ -322,6 +322,9 @@ pub struct Peripheral {
     buttons: u8,
     x: u16,
     y: u16,
+    /// The pointer's newest report is a move, which a later move may stand
+    /// for while it is queued.
+    pointer_moving: bool,
     mouse_buttons: u8,
 }
 
@@ -350,6 +353,7 @@ impl Peripheral {
             buttons: 0,
             x: 0,
             y: 0,
+            pointer_moving: false,
             mouse_buttons: 0,
         }
     }
@@ -424,18 +428,18 @@ impl Peripheral {
                     return Err(refuse!("pointer position outside its logical range"));
                 }
                 (self.x, self.y) = (x, y);
-                // Motion coalesces into a queued report of the same buttons.
+                // Motion coalesces into a queued move, never into a press or
+                // a release, which would land where the pointer went after.
                 let report = self.pointer_report(0, 0);
-                let queue = &mut self.interfaces[POINTER].queue;
-                match queue.back_mut() {
-                    Some(last) if last[0] == report[0] && last[5] == 0 && last[6] == 0 => {
-                        last.copy_from_slice(&report)
-                    }
+                let moving = core::mem::replace(&mut self.pointer_moving, true);
+                match self.interfaces[POINTER].queue.back_mut() {
+                    Some(last) if moving => last.copy_from_slice(&report),
                     _ => self.queue(POINTER, report.to_vec()),
                 }
             }
             Input::Buttons(buttons) => {
                 self.buttons = buttons & POINTER_BUTTONS;
+                self.pointer_moving = false;
                 let report = self.pointer_report(0, 0).to_vec();
                 self.queue(POINTER, report);
             }
@@ -443,6 +447,7 @@ impl Peripheral {
                 if detents == i8::MIN {
                     return Err(refuse!("wheel motion outside its logical range"));
                 }
+                self.pointer_moving = false;
                 let report = self.pointer_report(detents, 0).to_vec();
                 self.queue(POINTER, report);
             }
@@ -450,6 +455,7 @@ impl Peripheral {
                 if detents == i8::MIN {
                     return Err(refuse!("wheel motion outside its logical range"));
                 }
+                self.pointer_moving = false;
                 let report = self.pointer_report(0, detents).to_vec();
                 self.queue(POINTER, report);
             }
