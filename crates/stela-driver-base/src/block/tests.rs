@@ -1450,3 +1450,61 @@ fn a_discard_of_no_ranges_is_refused_where_a_command_meets_its_device() {
         Ok(Command::discard(12, 2))
     );
 }
+
+/// A device that answers [`BlockDevice::room`] and nothing else: one
+/// command at a time, with no per-command memory of its own.
+struct Single {
+    identity: Identity,
+    busy: bool,
+}
+
+impl BlockDevice for Single {
+    fn identity(&self) -> &Identity {
+        &self.identity
+    }
+    fn read(&mut self, _lba: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        buffer.fill(0);
+        Ok(())
+    }
+    fn write(&mut self, _lba: u64, _data: &[u8]) -> Result<(), BlockError> {
+        Ok(())
+    }
+    fn room(&self) -> bool {
+        !self.busy
+    }
+    fn start(&mut self, _command: Command) -> Result<u32, BlockError> {
+        self.busy = true;
+        Ok(1)
+    }
+}
+
+/// A device that answers [`BlockDevice::room`] and nothing else takes a
+/// command of any size while it has room: `room_for` is `room`, so a caller
+/// moving more than the device's largest transfer waits for room rather than
+/// being refused for ever.
+#[test]
+fn a_device_that_answers_room_takes_a_command_of_any_size_while_it_has_room() {
+    let mut identity = RamDisk::new("d", 64, 512).identity;
+    identity.features.max_transfer = 128 * 1024;
+    let largest = identity.features.max_transfer;
+    let mut disk = Single {
+        identity,
+        busy: false,
+    };
+    assert!(disk.room());
+    assert!(disk.room_for(0));
+    assert!(disk.room_for(largest));
+    assert!(
+        disk.room_for(largest * 4),
+        "four times the largest transfer is still a command, not a refusal"
+    );
+    // Busy, it answers no size at all.
+    disk.start(Command::Read {
+        lba: 0,
+        bytes: 512,
+    })
+    .unwrap();
+    assert!(!disk.room());
+    assert!(!disk.room_for(0));
+    assert!(!disk.room_for(largest));
+}
