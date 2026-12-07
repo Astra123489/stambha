@@ -143,7 +143,9 @@ mod ioctl {
     pub const GET_SSID: u32 = 25;
     pub const SET_SSID: u32 = 26;
     pub const DISASSOC: u32 = 52;
+    pub const GET_PHYTYPE: u32 = 39;
     pub const GET_COUNTRY: u32 = 83;
+    pub const GET_REVINFO: u32 = 98;
     pub const SET_COUNTRY: u32 = 84;
     pub const GET_RSSI: u32 = 127;
     pub const SET_WSEC: u32 = 134;
@@ -834,6 +836,23 @@ impl Dongle {
                 (0, Vec::new())
             }
             ioctl::GET_COUNTRY => (0, self.country.to_vec()),
+            // `brcmf_rev_info_le`, whose words `getHARDWARE_VERSION`
+            // (DriverKit driver 0x10013072c) prints: vendor, device, radio
+            // revision, chip revision, core revision, board, board vendor
+            // and revision, and the chip's number at 0x2c.
+            ioctl::GET_REVINFO => {
+                let mut answer = vec![0u8; 0x30];
+                put32(&mut answer, 0x00, u32::from(super::VENDOR));
+                put32(&mut answer, 0x04, u32::from(super::DEVICE));
+                put32(&mut answer, 0x0c, super::CHIP_REVISION);
+                put32(&mut answer, 0x14, u32::from(super::DEVICE));
+                put32(&mut answer, 0x18, u32::from(super::VENDOR));
+                put32(&mut answer, 0x2c, super::CHIP_ID & 0xffff);
+                (0, answer)
+            }
+            // 802.11ac: `updateHTAndVHTCapBasedOnHWSupport` (0x1000f4cdc)
+            // takes 11 and up, but 15, for it.
+            ioctl::GET_PHYTYPE => (0, 11u32.to_le_bytes().to_vec()),
             ioctl::SET_COUNTRY => {
                 self.set_country(input);
                 (0, Vec::new())
@@ -940,6 +959,15 @@ impl Dongle {
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| 1u32.to_le_bytes().to_vec()),
+            // What `updateHTAndVHTCapBasedOnHWSupport` (0x1000f4cdc) builds
+            // the interface's HT and VHT capabilities from: two streams,
+            // 20, 40 and 80 MHz, short guard intervals, LDPC, 64 KiB
+            // aggregates.
+            "rxstreams" => 2u32.to_le_bytes().to_vec(),
+            "bw_cap" => 7u32.to_le_bytes().to_vec(),
+            "sgi_rx" | "ampdu_rx_factor" => 3u32.to_le_bytes().to_vec(),
+            "ldpc_cap" => 1u32.to_le_bytes().to_vec(),
+            "ampdu_rx_density" => 6u32.to_le_bytes().to_vec(),
             "chanspecs" => chanspecs(),
             "clmver" => text("API: 20.0 Data: Stambha.Model Compiler: 1.0 ClmImport: 1.0"),
             "txcapver" => text("Stambha model"),

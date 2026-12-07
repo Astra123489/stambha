@@ -197,6 +197,12 @@ pub struct Bcm4387 {
     /// Why the chip fell back to the USB Ethernet bridge, once it has
     /// ([`Self::fail`]).
     failed: Option<String>,
+    /// Whether macOS ever scanned or joined, when the interface came up,
+    /// and whether the USB Ethernet bridge has the guest's network until
+    /// its first join ([`host::UNUSED_MS`]).
+    used: bool,
+    up_ms: Option<u64>,
+    standby: bool,
     trace: VecDeque<String>,
     traced: u32,
 }
@@ -229,6 +235,9 @@ impl Bcm4387 {
             resets: 0,
             watch: host::Watch::default(),
             failed: None,
+            used: false,
+            up_ms: None,
+            standby: false,
             trace: VecDeque::new(),
             traced: 0,
         }
@@ -306,9 +315,10 @@ impl Bcm4387 {
         self.failed = Some(reason);
     }
 
-    /// Whether the chip owns the guest's network: no fallback yet.
+    /// Whether the chip owns the guest's network: no fallback, and not
+    /// standing by.
     pub fn active(&self) -> bool {
-        self.failed.is_none()
+        self.failed.is_none() && !self.standby
     }
 
     /// Why the chip fell back, once it has.
@@ -422,6 +432,17 @@ impl Bcm4387 {
             }
             if self.watch.steady() {
                 self.resets = 0;
+            }
+        }
+        if self.up_seen && !self.used && !self.standby && self.failed.is_none() {
+            let up = *self.up_ms.get_or_insert(view.now_ms);
+            if view.now_ms >= up.saturating_add(host::UNUSED_MS) {
+                self.standby = true;
+                self.note(format!(
+                    "WIFI NATIVE standby: macOS has neither scanned nor joined in the {} s its \
+                     Wi-Fi interface is up; its USB Ethernet cable is plugged in until it joins\n",
+                    host::UNUSED_MS / 1000
+                ));
             }
         }
         if self.dongle.is_none() {
@@ -795,11 +816,13 @@ impl Function for Bcm4387 {
         let trace = core::mem::take(&mut self.trace);
         let mut watch = core::mem::take(&mut self.watch);
         let (resets, failed) = (self.resets + 1, self.failed.take());
+        let (used, standby) = (self.used, self.standby);
         *self = Self::new(mac);
         watch.rearm();
         self.watch = watch;
         self.resets = resets;
         self.failed = failed;
+        (self.used, self.standby) = (used, standby);
         self.trace = trace;
         self.note(format!(
             "WLAN chip reset ({resets} since its interface last stayed up)\n"

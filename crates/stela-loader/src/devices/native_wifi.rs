@@ -370,11 +370,21 @@ fn set_address(tree: &mut DeviceTree, address: [u8; 6]) -> core::result::Result<
         .map_err(|error| format!("{WLAN}: {error:?}"))
 }
 
-/// Give macOS's Wi-Fi interface the host station's `address`, in a tree
-/// [`admit_native_wifi`] gave the chip. Returns whether it did: an address
-/// the driver would refuse leaves the tree's own.
-pub fn set_wifi_address(tree: &mut DeviceTree, address: [u8; 6]) -> bool {
-    usable_address(&address) && set_address(tree, address).is_ok()
+/// Give macOS's Wi-Fi interface an address made from the host `station`'s,
+/// in a tree [`admit_native_wifi`] gave the chip. Returns whether it did: a
+/// station address the driver would refuse leaves the tree's own.
+///
+/// It is never the station's own, which the USB Ethernet adapter has: macOS
+/// names an interface as it saved it for its address, so a Wi-Fi interface
+/// with the adapter's asked for the adapter's en2 and never attached
+/// ("interface name en2 is unavailable", boot 46). It is locally
+/// administered and the same on every boot; the bridge to the station
+/// translates it (`stela_soc::bcm4387::bridge`).
+pub fn set_wifi_address(tree: &mut DeviceTree, station: [u8; 6]) -> bool {
+    let mut address = station;
+    address[0] |= 2;
+    address[5] ^= 1;
+    usable_address(&station) && set_address(tree, address).is_ok()
 }
 
 /// Give `node` `compatible` `value`, noting it when it changes.

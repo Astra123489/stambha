@@ -204,6 +204,11 @@ pub const STEADY_MS: u64 = 60_000;
 /// (a full completion ring, an ioctl answer with no buffer posted for it)
 /// once its interface came up.
 pub const STALL_MS: u64 = 120_000;
+/// How long macOS may leave an interface that is up without a scan or a
+/// join before its USB Ethernet cable is plugged in meanwhile: an interface
+/// macOS attached scans at once, and one it could not attach (boot 46)
+/// would leave the user without a network.
+pub const UNUSED_MS: u64 = 60_000;
 /// How many chip resets (PERST#, a link down or a Function Level Reset)
 /// macOS may make without the interface staying up ([`STEADY_MS`]) before
 /// the chip counts as failing in a loop. A driver's start makes one or two
@@ -312,7 +317,10 @@ impl Watch {
     }
 
     /// A chip reset: the driver's bring-up starts again from its next touch.
+    /// So does the wait for a driver: after a late reset (macOS powering
+    /// off in boot 46) it had long passed.
     pub fn rearm(&mut self) {
+        self.alive_ms = None;
         self.touched_ms = None;
         self.stalled_ms = None;
         self.up_ms = None;
@@ -354,6 +362,12 @@ impl Guest {
         let mut commands = Vec::new();
         let now = view.now_ms;
         while let Some(request) = chip.take_request() {
+            chip.used |= matches!(request, Request::Scan { .. } | Request::Join { .. });
+            if matches!(request, Request::Join { .. }) && core::mem::take(&mut chip.standby) {
+                chip.note(String::from(
+                    "WIFI NATIVE macOS joins a network: its USB Ethernet cable is unplugged\n",
+                ));
+            }
             match request {
                 Request::Scan { sync_id } => {
                     if view.scan.is_empty() {
