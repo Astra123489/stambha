@@ -53,8 +53,16 @@ const NX: Feature = bit("NX", 0x8000_0001, Edx, 20);
 const PAGE_1G: Feature = bit("1GiB-pages", 0x8000_0001, Edx, 26);
 const RDTSCP: Feature = bit("RDTSCP", 0x8000_0001, Edx, 27);
 
-/// What Stela needs of any host: x86-64-v2 and NX.
-pub const FLOOR: [Feature; 8] = [SSE3, SSSE3, SSE41, SSE42, POPCNT, CX16, LAHF_LM, NX];
+/// What Stela needs of any host: x86-64-v2 and NX, and the scalar
+/// instructions the image is compiled to use beyond it
+/// (`-C target-feature=+popcnt,+lzcnt,+bmi1,+bmi2` in `.cargo/config.toml`
+/// for `x86_64-unknown-uefi`). All four write general-purpose registers
+/// only, so they cost the UEFI target's soft-float ABI nothing; LZCNT and
+/// the BMI encodings are undefined on a CPU without them, so a host that
+/// lacks one must be refused rather than run (`--host-check`).
+pub const FLOOR: [Feature; 11] = [
+    SSE3, SSSE3, SSE41, SSE42, POPCNT, CX16, LAHF_LM, NX, LZCNT, BMI1, BMI2,
+];
 /// x86-64-v3 beyond v2 (the psABI's microarchitecture levels).
 const V3: [Feature; 9] = [AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT, MOVBE, OSXSAVE];
 /// x86-64-v4 beyond v3.
