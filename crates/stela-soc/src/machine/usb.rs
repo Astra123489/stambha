@@ -390,9 +390,8 @@ impl AppleDevices {
     /// The carrier of the host link the guest's USB Ethernet adapter is
     /// bridged to, which the guest sees as its cable (`Ecm::set_carrier`).
     pub fn network_carrier(&mut self, carrier: bool) {
-        // With the native Wi-Fi function the guest's network is the chip's:
-        // its USB Ethernet adapter stays unplugged, until the chip falls
-        // back, when its cable is plugged in again.
+        // While the guest's network is the native Wi-Fi function's, its USB
+        // Ethernet adapter is unplugged.
         let carrier = carrier && self.wlan_active().is_none();
         if let Ok(network) = self.usb_network() {
             network.set_carrier(carrier);

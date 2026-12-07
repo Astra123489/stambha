@@ -26,6 +26,13 @@
 //! roam would), a move to another BSS of the network is a roam, and the
 //! BSS's signal follows the station's scans.
 //!
+//! The guest's network is its USB Ethernet adapter's until macOS has joined
+//! through the chip, the chip's from then on, and the adapter's again once
+//! macOS has left for [`RETURN_MS`] or the chip fell back
+//! (`Bcm4387::carrying`). So a macOS that only scans, whose join fails, or
+//! that has no Wi-Fi driver (an installer) is online like one without the
+//! chip.
+//!
 //! Fallback: [`Watch`] decides when macOS's Wi-Fi driver cannot use the
 //! chip; the chip then stops owning the guest's network, which goes back
 //! to the USB Ethernet bridge (`AppleDevices::network_carrier`), refuses
@@ -207,11 +214,10 @@ pub const STEADY_MS: u64 = 60_000;
 /// (a full completion ring, an ioctl answer with no buffer posted for it)
 /// once its interface came up.
 pub const STALL_MS: u64 = 120_000;
-/// How long macOS may leave an interface that is up without a scan or a
-/// join before its USB Ethernet cable is plugged in meanwhile: an interface
-/// macOS attached scans at once, and one it could not attach (boot 46)
-/// would leave the user without a network.
-pub const UNUSED_MS: u64 = 60_000;
+/// How long after macOS left its Wi-Fi network its USB Ethernet cable is
+/// plugged in again: a macOS that joins again, the same network or
+/// another, has by then, and keeps one way to its network.
+pub const RETURN_MS: u64 = 10_000;
 /// How long a refusal of the model's (a DMA address with no mapping) may
 /// last before the chip falls back for it.
 pub const REFUSED_MS: u64 = 5_000;
@@ -377,17 +383,16 @@ pub struct Guest {
 }
 
 impl Guest {
+    /// Whether the station runs a join for the guest.
+    pub(super) fn joining(&self) -> bool {
+        self.join.is_some()
+    }
+
     /// One turn: the guest's new requests, then whatever the view answers.
     pub(super) fn serve(&mut self, chip: &mut Bcm4387, view: &HostView<'_>) -> Vec<HostCommand> {
         let mut commands = Vec::new();
         let now = view.now_ms;
         while let Some(request) = chip.take_request() {
-            chip.used |= matches!(request, Request::Scan { .. } | Request::Join { .. });
-            if matches!(request, Request::Join { .. }) && core::mem::take(&mut chip.standby) {
-                chip.note(String::from(
-                    "WIFI NATIVE macOS joins a network: its USB Ethernet cable is unplugged\n",
-                ));
-            }
             match request {
                 Request::Scan { sync_id } => {
                     if view.scan.is_empty() {

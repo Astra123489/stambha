@@ -1341,6 +1341,11 @@ impl GuestNetwork {
         }
     }
 
+    /// The host adapter's carrier at its last look ([`Self::carrier`]).
+    pub fn last_carrier(&self) -> Option<bool> {
+        self.carrier
+    }
+
     /// Whether previously dequeued outbound frames are still waiting to be
     /// handed to the host adapter.
     pub fn has_unsent(&self) -> bool {

@@ -906,7 +906,8 @@ fn a_flow_ring_never_takes_a_live_ring_s_id() {
     assert_eq!(refused[8..12], [1, 0, 2, 0]);
 }
 
-fn joined_home() -> Host {
+/// A chip whose guest joined "Home".
+pub(super) fn joined_home() -> Host {
     let mut host = started();
     let networks = around();
     let joined = Join::Joined {

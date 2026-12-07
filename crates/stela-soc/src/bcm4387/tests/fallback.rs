@@ -4,8 +4,8 @@
 use super::guest::{started, view};
 use super::*;
 use crate::bcm4387::host::{
-    BRING_UP_MS, DRIVER_START_MS, FIRMWARE_START_MS, MAX_RESETS, Progress, REFUSED_MS, STALL_MS,
-    STEADY_MS, UNUSED_MS, Watch,
+    BRING_UP_MS, DRIVER_START_MS, FIRMWARE_START_MS, MAX_RESETS, Progress, REFUSED_MS, RETURN_MS,
+    STALL_MS, STEADY_MS, Watch,
 };
 
 fn progress(touched: bool, booted: bool, up: bool, stalled: bool) -> Progress {
@@ -300,34 +300,72 @@ fn a_refused_dma_falls_back_and_the_service_goes_on() {
     assert!(host.chip.fallback().unwrap().contains("refused"));
 }
 
-/// Boot 46: macOS could not attach an interface that was up, so nothing
-/// used the chip and the user had no network. The USB Ethernet cable is
-/// plugged in meanwhile, scans still work, and the first join takes the
-/// network back.
+/// The guest's network is its USB Ethernet's until it joined: while it
+/// scans, while a join runs, and when one fails.
 #[test]
-fn an_unused_interface_stands_by_until_macos_joins() {
+fn the_usb_cable_has_the_network_until_macos_joined() {
     let mut host = started();
-    assert_eq!(host.ioctl(2, &[], 0).0, 0);
-    let _ = host.serve(&view(1_000, &[], 0));
-    let _ = host.serve(&view(999 + UNUSED_MS, &[], 0));
-    assert!(host.chip.active());
-    let _ = host.serve(&view(1_000 + UNUSED_MS, &[], 0));
-    assert!(!host.chip.active());
-    assert_eq!(host.chip.fallback(), None);
+    let networks = guest::around();
+    let _ = host.serve(&view(0, &networks, 1));
     host.escan(1);
-    let _ = host.serve(&view(2_000 + UNUSED_MS, &[], 0));
-    assert!(!host.chip.active());
+    let _ = host.serve(&view(1_000, &networks, 1));
+    assert!(host.chip.active() && !host.chip.carrying());
+    let _ = host.events();
+    host.key(4, 0x80, Some(b"wrong horse"));
     host.join(b"Home");
-    let commands = host.serve(&view(3_000 + UNUSED_MS, &[], 0));
-    assert_eq!(commands.len(), 1, "{commands:?}");
-    assert!(host.chip.active());
-    // One that scanned in time never stands by.
-    let mut host = started();
-    assert_eq!(host.ioctl(2, &[], 0).0, 0);
-    host.escan(1);
-    let _ = host.serve(&view(0, &[], 0));
-    let _ = host.serve(&view(2 * UNUSED_MS, &[], 0));
-    assert!(host.chip.active(), "{:?}", host.chip.fallback());
+    let _ = host.serve(&view(2_000, &networks, 1));
+    assert!(!host.chip.carrying(), "joining");
+    let failed = stela_drivers::net::Join::WrongPassword {
+        ssid: b"Home".to_vec(),
+    };
+    let mut turn = view(3_000, &networks, 1);
+    turn.join = Some(&failed);
+    let _ = host.serve(&turn);
+    assert!(!host.chip.carrying(), "failed");
+}
+
+/// Joined, the network is the chip's. A macOS that leaves and joins again
+/// soon, or whose next join still runs, keeps it there, through a chip
+/// reset too; one that stays off gets its cable, and so does one whose chip
+/// falls back, at once.
+#[test]
+fn the_usb_cable_has_the_network_again_once_macos_stayed_off() {
+    let networks = guest::around();
+    let leave = |host: &mut Host, now: u64| {
+        assert_eq!(host.ioctl(52, &[0; 12], 12).0, 0);
+        let mut turn = view(now, &networks, 1);
+        turn.carrier = true;
+        turn.association = Some(&networks[0]);
+        let _ = host.serve(&turn);
+    };
+    let mut host = guest::joined_home();
+    assert!(host.chip.carrying());
+    leave(&mut host, 1_000);
+    host.key(4, 0x80, Some(b"correct horse"));
+    host.join(b"Cafe");
+    let _ = host.serve(&view(2_000, &networks, 1));
+    let _ = host.serve(&view(1_000 + RETURN_MS, &networks, 1));
+    assert!(host.chip.carrying(), "the next join runs");
+    let failed = stela_drivers::net::Join::NotInRange {
+        ssid: b"Cafe".to_vec(),
+    };
+    let mut turn = view(2_000 + RETURN_MS, &networks, 1);
+    turn.join = Some(&failed);
+    let _ = host.serve(&turn);
+    assert!(!host.chip.carrying(), "it failed");
+
+    let mut host = guest::joined_home();
+    leave(&mut host, 1_000);
+    host.chip.reset();
+    let _ = host.serve(&view(999 + RETURN_MS, &networks, 1));
+    assert!(host.chip.carrying());
+    let _ = host.serve(&view(1_000 + RETURN_MS, &networks, 1));
+    assert!(!host.chip.carrying());
+    assert_eq!(host.chip.fallback(), None);
+
+    let mut host = guest::joined_home();
+    host.chip.fail(String::from("a test"));
+    assert!(!host.chip.carrying());
 }
 
 /// A chip reset long after macOS's network came up starts the wait for a
