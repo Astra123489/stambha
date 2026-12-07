@@ -239,6 +239,9 @@ struct Ring {
     active: bool,
     /// A completion ring on an even lap: its items' phase bit is clear.
     even_lap: bool,
+    /// The host's deletion of a flow ring, answered once its last frames
+    /// are.
+    closing: Option<u32>,
     /// A ring of Apple's own (a debug submission ring) whose items the
     /// model takes and drops.
     sink: bool,
@@ -318,6 +321,10 @@ pub struct Dongle {
     set_names: Vec<String>,
     pub(super) requests: VecDeque<Request>,
     pub(super) transmitted: VecDeque<Vec<u8>>,
+    /// Flow rings wait for room in `transmitted`.
+    held: bool,
+    /// Completions were written since the last [`Self::stalled`].
+    flushed: bool,
     /// What `sta_info` counts since the chip started.
     traffic: Traffic,
     pub(super) linked: bool,
@@ -410,6 +417,8 @@ impl Dongle {
             set_names: Vec::new(),
             requests: VecDeque::new(),
             transmitted: VecDeque::new(),
+            held: false,
+            flushed: false,
             traffic: Traffic::default(),
             linked: false,
             raise: false,
@@ -492,11 +501,14 @@ impl Dongle {
     }
 
     /// Whether the host stopped taking the chip's messages: completions
-    /// waiting for room on their ring, or ioctl answers with no response
-    /// buffer posted. (Events wait for buffers by design while the guest's
-    /// interface is down, so they are not counted.)
-    pub fn stalled(&self) -> bool {
-        !self.outbox.is_empty() || !self.answers.is_empty() && self.ioctl_buffers.is_empty()
+    /// waiting for room on their ring with none written since the last
+    /// call (a long download keeps some waiting all along), or ioctl
+    /// answers with no response buffer posted. (Events wait for buffers by
+    /// design while the guest's interface is down, so they are not counted.)
+    pub fn stalled(&mut self) -> bool {
+        let flushed = core::mem::take(&mut self.flushed);
+        !self.outbox.is_empty() && !flushed
+            || !self.answers.is_empty() && self.ioctl_buffers.is_empty()
     }
 
     /// Whether there is work a service would do without a doorbell.
@@ -506,6 +518,7 @@ impl Dongle {
             || !self.answers.is_empty() && !self.ioctl_buffers.is_empty()
             || !self.events.is_empty() && !self.event_buffers.is_empty()
             || !self.received.is_empty() && !self.rx_buffers.is_empty()
+            || self.held && self.transmitted.len() < FRAME_BACKLOG
     }
 
     /// Take the host's submissions and post the completions that fit.
@@ -517,10 +530,12 @@ impl Dongle {
         if core::mem::take(&mut self.host_mailbox) {
             self.mailbox(ram);
         }
+        self.held = false;
         let ids: Vec<u16> = self.h2d.keys().copied().collect();
         for id in ids {
             self.drain(id, ram, host)?;
         }
+        self.close_rings(ram, host)?;
         let full = self.rx_full();
         self.fill_buffers(host)?;
         // Frames took receive buffers of a full store: the ones the host
@@ -530,6 +545,33 @@ impl Dongle {
             self.fill_buffers(host)?;
         }
         self.flush(ram, host)
+    }
+
+    /// Take what is left on the flow rings the host deleted, each frame
+    /// with its status, and answer the deletions.
+    fn close_rings(
+        &mut self,
+        ram: &mut RamView<'_>,
+        host: &mut dyn HostMemory,
+    ) -> Result<(), Refusal> {
+        let closing: Vec<(u16, u32)> = self
+            .h2d
+            .iter()
+            .filter_map(|(&id, ring)| Some((id, ring.closing?)))
+            .collect();
+        for (id, request) in closing {
+            self.drain(id, ram, host)?;
+            self.h2d.remove(&id);
+            let mut done = header(kind::FLOW_RING_DELETE_CMPLT, request);
+            put16(&mut done, 10, id);
+            self.outbox.push_back((D2H_CONTROL, done));
+        }
+        Ok(())
+    }
+
+    /// Whether a frame for the guest has room.
+    pub fn has_room(&self) -> bool {
+        self.linked && self.received.len() < FRAME_BACKLOG
     }
 
     /// Whether the chip holds as many receive buffers as it said it takes.
@@ -643,6 +685,17 @@ impl Dongle {
             if id == H2D_RXPOST && self.rx_full() {
                 break;
             }
+            // Frames the host's network has not taken yet hold the flow
+            // rings, as a busy radio does, instead of being lost; a ring
+            // the host deletes is emptied.
+            if id >= H2D_COMMON
+                && !ring.sink
+                && ring.closing.is_none()
+                && self.transmitted.len() >= FRAME_BACKLOG
+            {
+                self.held = true;
+                break;
+            }
             host.read(
                 ring.base + u64::from(ring.index) * u64::from(ring.item_bytes),
                 &mut item[..bytes],
@@ -750,8 +803,12 @@ impl Dongle {
             }
             kind::FLOW_RING_DELETE | kind::FLOW_RING_FLUSH => {
                 let flow = get16(item, 8);
-                let reply = if item[0] == kind::FLOW_RING_DELETE {
-                    self.h2d.remove(&flow);
+                let deleted = item[0] == kind::FLOW_RING_DELETE;
+                if deleted && let Some(ring) = self.h2d.get_mut(&flow) {
+                    ring.closing = Some(request);
+                    return Ok(());
+                }
+                let reply = if deleted {
                     kind::FLOW_RING_DELETE_CMPLT
                 } else {
                     kind::FLOW_RING_FLUSH_CMPLT
@@ -1709,6 +1766,7 @@ impl Dongle {
             ring.index = next;
             self.d2h[index] = ring;
             written[index] = true;
+            self.flushed = true;
         }
         self.outbox = kept;
         for (index, _) in written.iter().enumerate().filter(|(_, written)| **written) {

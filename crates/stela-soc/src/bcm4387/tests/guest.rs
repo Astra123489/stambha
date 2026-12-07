@@ -925,3 +925,101 @@ pub(super) fn joined_home() -> Host {
     let _ = host.events();
     host
 }
+
+impl Host {
+    fn flow_ring(&mut self, flow: u16, items: u16) {
+        let mut create = vec![0u8; 40];
+        create[0] = 0x03;
+        create[22..24].copy_from_slice(&flow.to_le_bytes());
+        create[28..30].copy_from_slice(&items.to_le_bytes());
+        create[30..32].copy_from_slice(&48u16.to_le_bytes());
+        create[32..40].copy_from_slice(&FLOW.to_le_bytes());
+        self.control(&create);
+        self.doorbell();
+        let _ = self.completions(0);
+    }
+
+    fn send(&mut self, flow: u16, items: u16, id: u32) {
+        let mut post = vec![0u8; 48];
+        post[0] = 0x0f;
+        post[4..8].copy_from_slice(&id.to_le_bytes());
+        post[8..14].fill(0xff);
+        post[14..20].copy_from_slice(&MAC);
+        post[20..22].copy_from_slice(&[8, 0]);
+        post[32..40].copy_from_slice(&TX_DATA.to_le_bytes());
+        post[42..44].copy_from_slice(&46u16.to_le_bytes());
+        self.submit(usize::from(flow), FLOW, items, 48, &post);
+    }
+}
+
+/// More frames than the host's network took wait on their ring, none lost
+/// and none reported sent before it is the chip's; they go on as it takes
+/// them, with no doorbell. A ring the host deletes has every frame's status
+/// before the answer.
+#[test]
+fn a_slow_host_network_holds_the_guests_frames() {
+    let mut host = joined_home();
+    host.flow_ring(3, 512);
+    for id in 0..300 {
+        host.send(3, 512, id);
+    }
+    host.doorbell();
+    // The test host's completion ring has 255 free items.
+    let mut statuses = host.completions(1).len();
+    assert_eq!(host.host32(H2D_R + 12), 256);
+    for _ in 0..100 {
+        assert!(host.chip.take_frame().is_some());
+    }
+    assert!(host.chip.pending());
+    host.chip.service(&mut host.memory).unwrap();
+    statuses += host.completions(1).len();
+    assert_eq!((host.host32(H2D_R + 12), statuses), (300, 300));
+    let left = core::iter::from_fn(|| host.chip.take_frame()).count();
+    assert_eq!(left, 200);
+
+    for id in 0..260 {
+        host.send(3, 512, id);
+    }
+    host.doorbell();
+    let mut statuses = host.completions(1).len();
+    let mut delete = vec![0u8; 40];
+    delete[0] = 0x05;
+    delete[8..10].copy_from_slice(&3u16.to_le_bytes());
+    host.control(&delete);
+    host.doorbell();
+    statuses += host.completions(1).len();
+    assert_eq!(statuses, 260);
+    assert!(host.completions(0).iter().any(|item| item[0] == 0x06));
+}
+
+/// The chip takes frames from the network while its backlog has room, and a
+/// host that reads its completions slowly, but reads them, is no stall.
+#[test]
+fn a_heavy_download_is_bounded_and_no_stall() {
+    let mut host = joined_home();
+    for _ in 0..256 {
+        assert!(host.chip.has_room());
+        assert!(host.chip.deliver(&[0xff; 60]));
+    }
+    assert!(!host.chip.has_room() && !host.chip.deliver(&[0xff; 60]));
+    let dongle = host.chip.dongle.as_mut().unwrap();
+    let _ = dongle.stalled();
+    for _ in 0..2 {
+        for id in 0..200 {
+            let mut post = vec![0u8; 32];
+            post[0] = 0x11;
+            post[4..8].copy_from_slice(&(id as u32).to_le_bytes());
+            post[10..12].copy_from_slice(&2048u16.to_le_bytes());
+            post[24..32].copy_from_slice(&RX.to_le_bytes());
+            host.submit(1, RINGS[1], ITEMS[1].0, 32, &post);
+        }
+        host.doorbell();
+    }
+    // 255 of 256 completions fit the ring: one waits.
+    let dongle = host.chip.dongle.as_mut().unwrap();
+    assert!(!dongle.stalled(), "some were written");
+    assert!(dongle.stalled(), "none since");
+    assert_eq!(host.completions(2).len(), 255);
+    host.chip.service(&mut host.memory).unwrap();
+    assert!(!host.chip.dongle.as_mut().unwrap().stalled());
+}

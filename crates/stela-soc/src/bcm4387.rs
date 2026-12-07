@@ -435,6 +435,18 @@ impl Bcm4387 {
         })
     }
 
+    /// Whether a frame from the network has room ([`Self::deliver`]).
+    pub fn has_room(&self) -> bool {
+        self.dongle.as_ref().is_some_and(msgbuf::Dongle::has_room)
+    }
+
+    /// Whether [`Self::take_frame`] has a frame.
+    pub fn has_frame(&self) -> bool {
+        self.dongle
+            .as_ref()
+            .is_some_and(|dongle| !dongle.transmitted.is_empty())
+    }
+
     /// The next 802.3 frame the guest sent, from the host station
     /// ([`bridge::outgoing`]).
     pub fn take_frame(&mut self) -> Option<Vec<u8>> {
@@ -481,7 +493,7 @@ impl Bcm4387 {
                 touched: self.touched,
                 booted: self.dongle.is_some(),
                 up: self.up_seen,
-                stalled: self.dongle.as_ref().is_some_and(msgbuf::Dongle::stalled),
+                stalled: self.dongle.as_mut().is_some_and(msgbuf::Dongle::stalled),
                 resets: self.resets,
                 crashes: view.driver_crashes,
             };

@@ -398,18 +398,22 @@ impl AppleDevices {
         }
     }
 
-    /// Whether the guest's USB Ethernet adapter has room for a frame from
+    /// Whether the guest's adapter, its native Wi-Fi function while that has
+    /// the guest's network or its USB Ethernet, has room for a frame from
     /// the host network; false without an adapter.
     pub fn network_room(&mut self) -> bool {
         if let Some(chip) = self.wlan_active() {
-            return chip.linked();
+            return chip.has_room();
         }
         self.usb_network().is_ok_and(|network| network.has_room())
     }
 
-    /// Whether the guest's USB Ethernet adapter has an outbound frame waiting
+    /// Whether that adapter has an outbound frame waiting
     /// to be sent to the host network; false without an adapter.
     pub fn network_has_outbound(&mut self) -> bool {
+        if let Some(chip) = self.wlan_active() {
+            return chip.has_frame();
+        }
         self.usb_network()
             .is_ok_and(|network| network.has_outbound())
     }
