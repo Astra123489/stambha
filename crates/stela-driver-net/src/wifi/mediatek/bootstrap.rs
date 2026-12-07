@@ -670,6 +670,11 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
             yield_now().await;
             s.facts.push(fact.map_err(Error::Transport)?);
         }
+        if let Some(request) = Request::keep_full_power(s.identity.chip) {
+            let fact = s.mailbox.as_mut().unwrap().initial(&request);
+            yield_now().await;
+            s.facts.push(fact.map_err(Error::Transport)?);
+        }
         s.phase = Phase::Mac;
         Ok(())
     }
