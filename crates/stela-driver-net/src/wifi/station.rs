@@ -44,7 +44,10 @@ const MANAGEMENT_RESPONSE_TIMEOUT_US: u64 = 500_000;
 const MANAGEMENT_ATTEMPTS: u8 = 3;
 /// IEEE80211_AUTH_TIMEOUT_SHORT and IEEE80211_ASSOC_TIMEOUT_SHORT.
 const MANAGEMENT_ACKED_TIMEOUT_US: u64 = 100_000;
-const CONFIGURATION_TIMEOUT_US: u64 = 500_000;
+/// The whole command chain of an association, each command within the
+/// driver's own bound. mac80211 has no such deadline; an MT7902 took about
+/// two seconds, and 500 ms ended its every join here.
+const CONFIGURATION_TIMEOUT_US: u64 = 5_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortPolicy {
