@@ -261,6 +261,16 @@ pub struct Dongle {
     country: [u8; 4],
     ssid: Vec<u8>,
     bssid: [u8; 6],
+    /// The BSSs the guest's join named, and the one the host station is on:
+    /// the station chooses its own, and macOS's `WCLJoinRequest` follows
+    /// the one it named, so that is the one the guest is shown until the
+    /// station moves.
+    candidates: Vec<[u8; 6]>,
+    station_bssid: [u8; 6],
+    /// What the guest's commands and the events to it have been since the
+    /// interface came up, for the boot log ([`Self::take_activity`]).
+    activity: Vec<(String, u32)>,
+    activity_lines: u32,
     /// The BSS joined, as the host station's scan heard it.
     joined_bss: Option<Bss>,
     pub(super) up: bool,
@@ -297,6 +307,9 @@ pub enum JoinFailure {
 /// How many set iovars' names the log names, and how many commands.
 const SET_NAMES: usize = 256;
 const COMMANDS: usize = 768;
+/// The entries of one activity line, and the lines of one firmware start.
+const ACTIVITY: usize = 48;
+const ACTIVITY_LINES: u32 = 400;
 
 /// Frames the model holds for the guest or the host before it drops more.
 const FRAME_BACKLOG: usize = 256;
@@ -331,6 +344,10 @@ impl Dongle {
             country: COUNTRY,
             ssid: Vec::new(),
             bssid: [0; 6],
+            candidates: Vec::new(),
+            station_bssid: [0; 6],
+            activity: Vec::new(),
+            activity_lines: 0,
             joined_bss: None,
             up: false,
             unanswered: None,
@@ -351,9 +368,10 @@ impl Dongle {
         self.mac
     }
 
-    /// The network the guest joined, while it is joined.
+    /// The network the guest joined and the BSS the host station has in it,
+    /// while it is joined.
     pub fn joined_network(&self) -> Option<(&[u8], [u8; 6])> {
-        self.linked.then_some((&self.ssid[..], self.bssid))
+        self.linked.then_some((&self.ssid[..], self.station_bssid))
     }
 
     /// The structures the firmware leaves in RAM at its start, from `base`
@@ -753,6 +771,39 @@ impl Dongle {
         Ok(())
     }
 
+    fn act(&mut self, what: String) {
+        if !self.up || self.activity_lines >= ACTIVITY_LINES {
+            return;
+        }
+        if let Some((last, count)) = self.activity.last_mut()
+            && *last == what
+        {
+            *count += 1;
+        } else if self.activity.len() < ACTIVITY {
+            self.activity.push((what, 1));
+        }
+    }
+
+    /// One line of the guest's commands and the events to it since the last
+    /// call, in order: names and statuses, never a value.
+    pub fn take_activity(&mut self) -> Option<String> {
+        if self.activity.is_empty() {
+            return None;
+        }
+        self.activity_lines += 1;
+        let mut line = String::from("WLAN activity:");
+        for (what, count) in self.activity.drain(..) {
+            line.push(' ');
+            line.push_str(&what);
+            if count > 1 {
+                line.push_str(&format!(" x{count}"));
+            }
+            line.push(';');
+        }
+        line.push('\n');
+        Some(line)
+    }
+
     /// Each kind of command once: its iovar or ioctl, its lengths and its
     /// status, never its value.
     fn log_command(
@@ -776,6 +827,10 @@ impl Dongle {
             _ => format!("ioctl {command}"),
         };
         let line = format!("{name} status {status}");
+        self.act(match status {
+            0 => name,
+            _ => format!("{name}={status}"),
+        });
         if self.commands.len() < COMMANDS && !self.commands.contains(&line) {
             self.log.push(format!(
                 "WLAN {line}: {} bytes in, {answered} of {output} out\n",
@@ -813,6 +868,13 @@ impl Dongle {
             }
             ioctl::SET_VAR => {
                 let name = name();
+                // No AWDL interface comes: the host would wait 3 s for its
+                // event and then reset the chip (`createChipInterface`,
+                // 0x100073724, boot 47).
+                if name == "awdl_if" {
+                    self.unsupported(format!("set {name}"));
+                    return (BCME_UNSUPPORTED, Vec::new());
+                }
                 let value = input.get(name.len() + 1..).unwrap_or_default().to_vec();
                 self.set_var(&name, &value);
                 (0, Vec::new())
@@ -820,6 +882,7 @@ impl Dongle {
             ioctl::SET_SSID => {
                 // `brcmf_join_params_le`: the SSID, then the association
                 // parameters' BSSID.
+                self.candidates = candidates(input);
                 self.join(input, 36);
                 (0, Vec::new())
             }
@@ -882,7 +945,12 @@ impl Dongle {
             ioctl::GET_RSSI => (BCME_NOTASSOCIATED, Vec::new()),
             ioctl::DISASSOC => {
                 self.requests.push_back(Request::Disconnect);
-                self.linked = false;
+                // macOS's `WCLNetManager` waits for the link it left to go
+                // down (`linkDownInd`, `verifyLinkDown`).
+                if core::mem::take(&mut self.linked) {
+                    let bssid = self.bssid;
+                    self.event(event::LINK, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
+                }
                 (0, Vec::new())
             }
             ioctl::GET_BSSID if self.linked => (0, self.bssid.to_vec()),
@@ -944,11 +1012,16 @@ impl Dongle {
                 "wl0: Dec  4 2026 00:00:00 version 23.10.1000.0 (Stambha modeled BCM4387) FWID 01-00000000\n",
             ),
             // Few features: AWDL, NAN, proximity and the rest stay off.
+            // `evt_ext` has the host set its event mask by `event_msgs_ext`:
+            // without it `writeEventBitField` (DriverKit driver
+            // 0x10014ae8c) reports a fault for each write of a mask with
+            // events past 127, a second of register dumps each (boot 47).
             // SAE with hash-to-element, which the host station's own SAE
             // runs whenever the AP's RSNXE offers it, so a WPA3 network
             // that requires it (every 6 GHz one) is one macOS may join.
             "cap" => text(
-                "sta wme 802.11d 802.11h dualband ampdu ampdu_tx ampdu_rx amsdurx mfp sae sae_h2e",
+                "sta wme 802.11d 802.11h dualband ampdu ampdu_tx ampdu_rx amsdurx mfp sae sae_h2e \
+                 evt_ext",
             ),
             "cur_etheraddr" => self.mac.to_vec(),
             // Minimum power consumption is on until the host sets it;
@@ -1009,7 +1082,10 @@ impl Dongle {
             }
             // `brcmf_ext_join_params_le`: the SSID, 20 bytes of scan
             // parameters, then the association parameters' BSSID.
-            "join" => self.join(value, 56),
+            "join" => {
+                self.candidates.clear();
+                self.join(value, 56);
+            }
             "country" => self.set_country(value),
             "wsec" => self.wsec = get32(value, 0),
             "wpa_auth" => self.wpa_auth = get32(value, 0),
@@ -1073,6 +1149,7 @@ impl Dongle {
         address: [u8; 6],
         data: &[u8],
     ) {
+        self.act(format!("event {kind}/{status}/{reason}/{flags}"));
         let mut packet = Vec::with_capacity(14 + 10 + 48 + data.len());
         packet.extend_from_slice(&self.mac);
         packet.extend_from_slice(&self.mac);
@@ -1144,19 +1221,28 @@ impl Dongle {
     pub fn joined(&mut self, bss: Option<&Bss>) {
         match bss {
             Some(bss) => {
-                let bssid = bss.bssid;
+                let bssid = match self.candidates.first() {
+                    Some(&named) if !self.candidates.contains(&bss.bssid) => named,
+                    _ => bss.bssid,
+                };
+                self.station_bssid = bss.bssid;
                 self.bssid = bssid;
-                self.joined_bss = Some(bss.clone());
+                self.joined_bss = Some(Bss {
+                    bssid,
+                    ..bss.clone()
+                });
                 self.linked = true;
                 self.event(event::AUTH, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
                 self.event(event::ASSOC, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
                 self.event(event::LINK, event::STATUS_SUCCESS, 0, 1, bssid, &[]);
                 self.event(event::SET_SSID, event::STATUS_SUCCESS, 0, 0, bssid, &[]);
                 // Last, as the 4-way handshake follows the association: the
-                // driver's `handleSupplicantEvent` ends its join here.
-                if self.wsec != 0 || self.wpa_auth != 0 {
-                    self.event(event::PSK_SUP, event::SUP_KEYED, 0, 0, bssid, &[]);
-                }
+                // driver's `handleSupplicantEvent` ends its join here. For an
+                // open network too: macOS's join ends with the driver's
+                // connect-complete message alone (`WCLJoinManager::
+                // handleJoinConnectComplete`), which nothing else of an
+                // infrastructure join that succeeds sends.
+                self.event(event::PSK_SUP, event::SUP_KEYED, 0, 0, bssid, &[]);
                 self.log.push(String::from("WLAN joined\n"));
             }
             None => {
@@ -1204,6 +1290,7 @@ impl Dongle {
     /// The station moved to another BSS of the network joined.
     pub fn roamed(&mut self, bss: &Bss) {
         self.bssid = bss.bssid;
+        self.station_bssid = bss.bssid;
         self.joined_bss = Some(bss.clone());
         self.event(event::ROAM, event::STATUS_SUCCESS, 0, 0, bss.bssid, &[]);
         self.event(event::LINK, event::STATUS_SUCCESS, 0, 1, bss.bssid, &[]);
@@ -1344,6 +1431,18 @@ fn posted(item: &[u8]) -> Posted {
         address: get64(item, 16),
         bytes: get16(item, 8),
     }
+}
+
+/// The BSSs a `WLC_SET_SSID` names, as `performJoin` (DriverKit driver
+/// 0x10003e1a4) lays them out for a firmware without `wlc_ver`: their count
+/// at 0x2a, then at 0x30 a chanspec for each and a BSSID for each.
+fn candidates(params: &[u8]) -> Vec<[u8; 6]> {
+    let count = usize::from(get16(params, 0x2a)).min(10);
+    let first = 0x30 + 2 * count;
+    (0..count)
+        .filter_map(|index| params.get(first + 6 * index..)?.first_chunk().copied())
+        .filter(|bssid| *bssid != [0; 6])
+        .collect()
 }
 
 /// A completion's common header (24 bytes for the control ring).

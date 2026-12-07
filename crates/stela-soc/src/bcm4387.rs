@@ -203,6 +203,11 @@ pub struct Bcm4387 {
     used: bool,
     up_ms: Option<u64>,
     standby: bool,
+    /// The refusal the firmware's last look at its rings ended with, and
+    /// when the service first saw it.
+    refused: Option<(String, Option<u64>)>,
+    /// When the activity line was last taken.
+    activity_ms: u64,
     trace: VecDeque<String>,
     traced: u32,
 }
@@ -238,6 +243,8 @@ impl Bcm4387 {
             used: false,
             up_ms: None,
             standby: false,
+            refused: None,
+            activity_ms: 0,
             trace: VecDeque::new(),
             traced: 0,
         }
@@ -418,6 +425,23 @@ impl Bcm4387 {
     /// it. Before the firmware starts, the chip takes the station's address
     /// as its own.
     pub fn serve(&mut self, view: &host::HostView<'_>) -> Vec<host::HostCommand> {
+        if let Some((refusal, since)) = &mut self.refused {
+            let since = *since.get_or_insert(view.now_ms);
+            if view.now_ms >= since.saturating_add(host::REFUSED_MS) {
+                let reason =
+                    format!("the chip model refused what macOS's Wi-Fi driver asked: {refusal}");
+                self.refused = None;
+                self.fail(reason);
+            } else {
+                self.doorbell = true;
+            }
+        }
+        if view.now_ms >= self.activity_ms.saturating_add(host::ACTIVITY_MS) {
+            self.activity_ms = view.now_ms;
+            if let Some(line) = self.dongle.as_mut().and_then(msgbuf::Dongle::take_activity) {
+                self.note(line);
+            }
+        }
         self.up_seen |= self.dongle.as_ref().is_some_and(|dongle| dongle.up);
         if self.failed.is_none() {
             let progress = host::Progress {
@@ -794,10 +818,9 @@ impl Function for Bcm4387 {
             2 => {
                 self.touched = true;
                 let length = width.bytes() as usize;
+                // Only a doorbell has the firmware look at its rings: until
+                // it rings the host may have written half of an address.
                 self.ram_write(offset as u32, &value.to_le_bytes()[..length]);
-                if self.dongle.is_some() {
-                    self.doorbell = true;
-                }
                 Ok(())
             }
             _ => Err(refuse!("BCM4387 has no BAR{bar}", bar)),
@@ -852,12 +875,19 @@ impl Function for Bcm4387 {
         for line in lines {
             self.note(line);
         }
-        // The model's own refusal, or a message it cannot answer, ends the
-        // guest's native Wi-Fi at once; the machine runs on.
-        if let Err(refusal) = result {
-            self.fail(format!(
-                "the chip model refused what macOS's Wi-Fi driver asked: {refusal}"
-            ));
+        // A refusal (a DMA address with no mapping) is tried again, at the
+        // next doorbell and each service turn, and ends the guest's native
+        // Wi-Fi once it has lasted ([`host::REFUSED_MS`]). A message the
+        // model cannot answer ends it at once; the machine runs on.
+        match result {
+            Ok(()) => self.refused = None,
+            Err(refusal) => {
+                let refusal = format!("{refusal}");
+                if self.refused.is_none() {
+                    self.note(format!("WLAN refused for now: {refusal}\n"));
+                    self.refused = Some((refusal, None));
+                }
+            }
         }
         if let Some(message) = unanswered {
             self.fail(format!(

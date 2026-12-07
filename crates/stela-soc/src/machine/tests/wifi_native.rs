@@ -135,20 +135,35 @@ fn booted_with_a_message_at(d: &mut AppleDevices, ring: u64) {
         chip.bar_write(2, u64::from(at), Width::Word, u64::from(value))
             .unwrap();
     }
+    assert!(!chip.pending(), "nothing is read before the doorbell");
+    chip.bar_write(0, 0x2a20, Width::Word, 1).unwrap();
 }
 
 /// A modeled chip's DMA to an I/O address its DART stream does not map
 /// (a ring the model misread, or one a restarted driver unmapped) never
 /// reaches the DART as a fault, which macOS's `AppleT8110DART` panics on
 /// (`_fatalException`, 26B123 0xfffffe0009f37374): the chip falls back to
-/// the USB Ethernet bridge instead, and says why.
+/// the USB Ethernet bridge instead, once it has lasted, and says why.
 #[test]
 fn a_chip_dma_the_dart_does_not_map_falls_back_without_a_dart_fault() {
     let mut d = with_chip_and_dart_irq();
     enumerate(&mut d);
     booted_with_a_message_at(&mut d, 0x1000);
     let mut ram = Ram::new(0x8_0000_0000, 0x1000);
-    d.transfer_pcie(0, &mut ram, 0).unwrap();
+    for now_ms in [0, crate::bcm4387::host::REFUSED_MS] {
+        d.transfer_pcie(0, &mut ram, 0).unwrap();
+        assert_eq!(d.wlan_mut(0).unwrap().fallback(), None);
+        d.wlan_serve(&crate::bcm4387::host::HostView {
+            now_ms,
+            station: [2; 6],
+            carrier: true,
+            association: None,
+            scan_generation: 0,
+            scan: &[],
+            join: None,
+            guest_alive: true,
+        });
+    }
     let reason = d.wlan_mut(0).unwrap().fallback().map(String::from);
     assert!(
         reason
