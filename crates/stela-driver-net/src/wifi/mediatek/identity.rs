@@ -262,12 +262,12 @@ mod tests {
             (0x0b48, 0x7922),
             (0x14c3, 0x7925),
             (0x14c3, 0x0717),
+            (0x14c3, 0x7902),
         ] {
             assert!(takes(vendor, device), "{vendor:04x}:{device:04x}");
         }
-        // The MT7902 and MT7920 have no chip here; another vendor's 7922
-        // is not ITTIM's.
-        for (vendor, device) in [(0x14c3, 0x7902), (0x14c3, 0x7920), (0x8086, 0x7922)] {
+        // The MT7920 has no chip here; another vendor's 7922 is not ITTIM's.
+        for (vendor, device) in [(0x14c3, 0x7920), (0x8086, 0x7922)] {
             assert!(!takes(vendor, device), "{vendor:04x}:{device:04x}");
         }
     }
