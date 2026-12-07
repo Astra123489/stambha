@@ -1192,12 +1192,12 @@ pub trait BlockDevice {
     /// Whether [`Self::start`] takes a command moving `bytes` now.
     ///
     /// [`Self::room`] answers for the largest transfer the device moves, so a
-    /// caller moving more than that asks here instead: a device whose pages
-    /// are its bounce memory refuses rather than starting a command it cannot
-    /// give memory to. The default answers for [`Self::room`] alone, and so
-    /// refuses what that does not already cover.
-    fn room_for(&self, bytes: usize) -> bool {
-        bytes <= self.identity().features.max_transfer && self.room()
+    /// device whose memory a command takes as its own pages answers this for
+    /// the bytes asked: it refuses rather than starting a command it cannot
+    /// give memory to. The default answers as [`Self::room`] does, which is
+    /// what a device that runs one command at a time means by it.
+    fn room_for(&self, _bytes: usize) -> bool {
+        self.room()
     }
 
     /// Submit `command` and return its tag.
