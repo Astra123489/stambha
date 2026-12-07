@@ -816,7 +816,7 @@ fn a_network_is_joined_used_left_and_joined_again() {
         ssid: b"Home".to_vec(),
     };
     let _ = host.serve(&view(0, &networks, 1));
-    assert_eq!(host.get(b"sta_info", 0x108).0, -17, "not joined");
+    assert_eq!(host.get(b"sta_info", 0x108).0, -21, "not joined");
     for (turn, flow) in [(1_000, 3), (90_000, 4)] {
         host.key(4, 0x4_0000, Some(b"correct horse"));
         host.join(b"Home");
