@@ -309,6 +309,31 @@ fn power_save_follows_the_authorized_port_like_ieee80211_recalc_ps_vif() {
 }
 
 #[test]
+fn the_mt7921_and_mt7922_send_no_bss_power_save_update_and_keep_the_link() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    for chip in [Chip::Mt7921, Chip::Mt7922] {
+        let (mut link, model, join, bss, _) = setup_link_on(chip);
+        associate(&mut link, &model, join, bss);
+        secure(&mut link);
+        link.service().unwrap();
+        let sent = || model.response.lock().unwrap().client_commands.len();
+        let before = sent();
+        // The update drops the link on these chips, so the station only notes
+        // the request and stays awake.
+        link.set_power_save(false);
+        link.service().unwrap();
+        assert_eq!(sent(), before);
+        link.set_power_save(true);
+        link.service().unwrap();
+        assert_eq!(sent(), before);
+        assert!(link.carrier());
+        stop(&mut link, &model);
+    }
+}
+
+#[test]
 fn unclaimed_actions_go_back_to_their_sender_like_ieee80211_rx_h_action_return() {
     if crate::test_process::isolate_model() {
         return;
@@ -408,4 +433,32 @@ fn rssi_monitor_without_firmware_rssi_events_watches_beacons_like_mac80211() {
     assert_eq!(model.response.lock().unwrap().client_commands.len(), before);
     assert!(link.carrier());
     stop(&mut link, &model);
+}
+
+#[test]
+fn the_mt7921_and_mt7922_configure_without_the_beacon_filter_and_awake_update() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    // `mt7921_mcu_set_rxfilter` for MT_WF_RFCR_DROP_OTHER_BEACON, set: part
+    // of the beacon filter an MT7921/22 link is better off without.
+    let filter = [0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 1];
+    let sent = |model: &Model| {
+        model
+            .response
+            .lock()
+            .unwrap()
+            .client_commands
+            .iter()
+            .any(|command| command.windows(filter.len()).any(|window| window == filter))
+    };
+    for chip in [Chip::Mt7921, Chip::Mt7922] {
+        let (mut link, model, join, bss, _) = setup_link_on(chip);
+        associate(&mut link, &model, join, bss);
+        assert!(!sent(&model));
+        secure(&mut link);
+        link.service().unwrap();
+        assert!(link.carrier());
+        stop(&mut link, &model);
+    }
 }
