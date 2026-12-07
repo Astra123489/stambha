@@ -42,7 +42,7 @@
 //! mouse's first three buttons ([`HostInput::host_cursor`]), so the display
 //! can show the pointer where the host's is (`stela_soc::dcp::host_cursor`).
 //! With `--trackpad` too, one finger alone on a touchpad moves it the same
-//! way, the guest's trackpad seeing that finger still.
+//! way, the guest's trackpad getting that finger's taps alone.
 use super::storage::{Inputs, RestoreRoot};
 use crate::output;
 use alloc::vec::Vec;
@@ -530,6 +530,33 @@ impl HostInput {
             }
         }
         output::arguments(format_args!("{line}\n"));
+        self.report_touch();
+    }
+
+    /// `TOUCH` line: what one and more fingers on the touchpads came to
+    /// since the last report, with the host cursor and `--trackpad`; none
+    /// while they were not touched ([`host_cursor::TouchCounts`]).
+    fn report_touch(&mut self) {
+        let t = self.pointer.touch_counts();
+        if t.frames == 0 {
+            return;
+        }
+        output::arguments(format_args!(
+            "TOUCH frames={} most_fingers={} taps={} flicks={} clicks={} two_finger_clicks={} \
+             gestures={} handovers={} rests={} palms={} lost={} longest_gap_ms={}\n",
+            t.frames,
+            t.most,
+            t.taps,
+            t.flicks,
+            t.clicks,
+            t.pad_clicks,
+            t.gestures,
+            t.handovers,
+            t.rests,
+            t.palms,
+            t.lost,
+            t.longest_gap_us / 1000,
+        ));
     }
 
     /// Report and drop every device that stopped, appending to `pending` a

@@ -200,9 +200,10 @@ impl Trackpad {
 }
 
 /// Whether two frames list the same contacts, touching and confident
-/// alike, and the same buttons.
+/// alike, and the same buttons, and neither is to be kept.
 fn same_contacts(a: &Frame, b: &Frame) -> bool {
-    a.buttons == b.buttons
+    !(a.kept || b.kept)
+        && a.buttons == b.buttons
         && a.fingers().len() == b.fingers().len()
         && a.fingers()
             .iter()
