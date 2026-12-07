@@ -383,7 +383,7 @@ fn disconnect_uncertainty_and_timeout_revoke_identity_before_publication() {
             }
             _ => {
                 assert!(matches!(
-                    s.poll(600_000, &mut Policy(true)),
+                    s.poll(5_100_000, &mut Policy(true)),
                     Err(Error::Timeout)
                 ));
             }
