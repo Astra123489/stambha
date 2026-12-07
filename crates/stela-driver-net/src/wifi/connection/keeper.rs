@@ -160,6 +160,10 @@ pub trait Radio: Link {
     fn take_event(&mut self) -> Option<Event>;
     fn stage(&self) -> Stage;
     fn station(&self) -> &Station;
+    /// The radio's transmit state, for a join that went unanswered.
+    fn transmit_detail(&self) -> String {
+        String::new()
+    }
 
     /// The channels of `band` that may transmit, with their rule flags.
     fn channels(&self, band: Band) -> Vec<(Channel, u32)>;
@@ -328,6 +332,8 @@ const SCAN_INTERVAL_US: u64 = 5_000_000;
 const RECONNECT_US: u64 = 100_000;
 /// wpa_supplicant's 10 s authentication timeout around the handshake.
 const HANDSHAKE_TIMEOUT_US: u64 = 10_000_000;
+/// How long a MediaTek join may wait for the AP's association answer.
+const JOIN_TIMEOUT_US: u64 = 10_000_000;
 /// How long a station may take from its start to carrier: one whole scan,
 /// then authentication and association, then the 4-way handshake within
 /// its timeout. A wired PHY's wait would end before the scan does.
@@ -634,6 +640,14 @@ pub struct Keeper<R: Radio> {
     noticed: Vec<String>,
     /// The radio's latest error, the reason if it is lost.
     last_error: Option<String>,
+    /// The stage last named in a notice, so each change of stage is logged.
+    named_stage: &'static str,
+    /// When the keeper entered the stage `named_stage` names.
+    stage_since: u64,
+    /// When the running chip reset attempt started, and whether a slow one
+    /// was named (MediaTek bring-up).
+    recovery_since: Option<u64>,
+    recovery_slow_noted: bool,
     /// Why the radio stopped for good; the keeper no longer retries.
     lost: Option<String>,
     /// wpa_supplicant's PMKSA cache: an SAE exchange's PMK and PMKID per AP.
@@ -643,6 +657,9 @@ pub struct Keeper<R: Radio> {
     resuming: Option<Mac>,
     /// Recovery attempts that failed since the radio was lost.
     recovery_failures: u32,
+    /// What made the radio need its first chip reset, kept for the lost
+    /// message: later failures replace a diagnostic a receive has not read.
+    first_cause: Option<String>,
     /// When the next recovery attempt may start.
     recover_at: u64,
     /// wpa_supplicant's `last_michael_mic_error`.
@@ -755,10 +772,15 @@ impl<R: Radio> Keeper<R> {
             notices: VecDeque::new(),
             noticed: Vec::new(),
             last_error: None,
+            named_stage: "",
+            stage_since: 0,
+            recovery_since: None,
+            recovery_slow_noted: false,
             lost: None,
             pmksa: Vec::new(),
             resuming: None,
             recovery_failures: 0,
+            first_cause: None,
             recover_at: 0,
             michael_failed: None,
             directed: false,
@@ -1007,12 +1029,35 @@ impl<R: Radio> Keeper<R> {
             return;
         }
         if let Some(reason) = self.last_error.take() {
+            if self.first_cause.is_none() {
+                self.first_cause = Some(reason.clone());
+            }
             self.fail(reason);
         }
-        match self.link.recover() {
+        let result = self.link.recover();
+        if matches!(result, Ok(Recovery::Pending)) {
+            let since = *self.recovery_since.get_or_insert(now);
+            if R::NAME.starts_with("MT")
+                && !R::FAILS_THROUGH_RECEIVE
+                && !self.recovery_slow_noted
+                && now.saturating_sub(since) >= 5_000_000
+            {
+                self.recovery_slow_noted = true;
+                self.fail(format!(
+                    "{}: chip reset {} still running after 5 s",
+                    R::NAME,
+                    self.recovery_failures + 1
+                ));
+            }
+        } else {
+            self.recovery_since = None;
+            self.recovery_slow_noted = false;
+        }
+        match result {
             Ok(Recovery::Pending) => {}
             Ok(Recovery::Done) => {
                 self.recovery_failures = 0;
+                self.first_cause = None;
                 self.fail(format!(
                     "{}: recovered by a chip reset; joining again",
                     R::NAME
@@ -1027,6 +1072,10 @@ impl<R: Radio> Keeper<R> {
                     self.recovery_failures
                 );
                 if self.recovery_failures >= RECOVERY_ATTEMPTS {
+                    let message = match &self.first_cause {
+                        Some(cause) => format!("{message} (first failure: {cause})"),
+                        None => message,
+                    };
                     self.last_error = Some(message);
                     self.lose();
                 } else {
@@ -1113,8 +1162,33 @@ impl<R: Radio> Keeper<R> {
         };
     }
 
-    /// Service the link, take its notices and advance the connection.
+    /// Service the link, take its notices and advance the connection, and
+    /// name each stage the connection reaches once, so a log shows where a
+    /// join that never connects stops.
     fn poll(&mut self) {
+        self.poll_inner();
+        let stage = match &self.state {
+            State::Waiting { .. } => "waiting to scan",
+            State::Scanning(_) => "scanning",
+            State::Authenticating(_) => "authenticating (SAE)",
+            State::Joining(_) => "joining",
+            State::Handshake { .. } => "4-way handshake",
+            State::Connected { .. } => "connected",
+            State::Open => "connected (open network)",
+            State::Leaving { .. } => "leaving the network",
+        };
+        // MediaTek only, for its bring-up: a radio that fails through
+        // receive takes a notice as a failure.
+        if stage != self.named_stage {
+            self.named_stage = stage;
+            self.stage_since = self.clock.now_us();
+            if !R::FAILS_THROUGH_RECEIVE && R::NAME.starts_with("MT") {
+                self.fail(format!("{}: Wi-Fi stage: {stage}", R::NAME));
+            }
+        }
+    }
+
+    fn poll_inner(&mut self) {
         if self.lost.is_some() {
             return;
         }
@@ -1210,6 +1284,24 @@ impl<R: Radio> Keeper<R> {
                 self.associate(now)
             }
             State::Joining(_) if stage == Stage::Admitted => self.configure(now),
+            // MediaTek: an AP that never answers the association (or a
+            // firmware that never reports it) leaves the join waiting for
+            // good; mac80211 gives up after its few tries, and so does this.
+            State::Joining(_)
+                if R::NAME.starts_with("MT")
+                    && now.saturating_sub(self.stage_since) >= JOIN_TIMEOUT_US =>
+            {
+                // Where the join stood (authentication or association), and
+                // the link's own stage, for the next bring-up step.
+                let message = format!(
+                    "{}: the association timed out (station {:?}, link {:?}, {})",
+                    R::NAME,
+                    self.link.station().phase(),
+                    stage,
+                    self.link.transmit_detail(),
+                );
+                self.failed(now, message);
+            }
             State::Authenticating(_)
             | State::Joining(_)
             | State::Handshake { .. }
@@ -1249,6 +1341,21 @@ impl<R: Radio> Keeper<R> {
                     }
                 }
                 Stage::Idle => self.state = State::Waiting { at: *at },
+                // MediaTek: a departure from a join the AP never answered can
+                // wait for good; name it once, with where the station stood.
+                _ if R::NAME.starts_with("MT")
+                    && !R::FAILS_THROUGH_RECEIVE
+                    && now.saturating_sub(self.stage_since) >= JOIN_TIMEOUT_US =>
+                {
+                    let message = format!(
+                        "{}: still leaving after 10 s (station {:?}, link {:?}, {})",
+                        R::NAME,
+                        self.link.station().phase(),
+                        stage,
+                        self.link.transmit_detail(),
+                    );
+                    self.fail(message);
+                }
                 _ => {}
             },
             _ => {}
