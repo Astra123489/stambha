@@ -18,9 +18,8 @@ use alloc::{boxed::Box, format, vec::Vec};
 use stela_drivers::block::{BlockDevice, BlockError, Shared, Submission};
 use {
     stela_formats::boot_bundle::Nvram, stela_runtime::pc::bluetooth_address,
-    stela_runtime::pc::board_flash, stela_runtime::pc::boot_log,
-    stela_runtime::pc::machine_state, stela_runtime::pc::rtc_anchor,
-    stela_soc::machine::AppleDevices, stela_soc::machine::RtcAnchor,
+    stela_runtime::pc::board_flash, stela_runtime::pc::boot_log, stela_runtime::pc::machine_state,
+    stela_runtime::pc::rtc_anchor, stela_soc::machine::AppleDevices, stela_soc::machine::RtcAnchor,
     stela_soc::machine::nor::persist, stela_soc::machine::sep_state, stela_soc_data::nor::CAPACITY,
     stela_soc_data::nor::Image,
 };
@@ -87,34 +86,22 @@ pub struct HostNor {
 /// The last lent Bluetooth controller's region ([`bluetooth_address`]), when
 /// the partition holds it and its device reads; otherwise say why there is
 /// none.
-fn open_bluetooth(
-    disk: &Shared,
-    block: u64,
-    available: u64,
-) -> Option<(Box<dyn BlockDevice>, bluetooth_address::Saved)> {
-    if available < bluetooth_address::PARTITION_BYTES {
-        output::arguments(format_args!(
-            "BLUETOOTH ADDRESS off: the machine-state partition holds {available:#x} bytes; the \
-             address needs {:#x}\n",
-            bluetooth_address::PARTITION_BYTES
-        ));
-        return None;
-    }
-    let opened = disk
-        .window(
-            bluetooth_address::OFFSET / block,
-            bluetooth_address::BYTES / block,
-        )
-        .and_then(|window| {
-            let mut device: Box<dyn BlockDevice> = Box::new(window);
-            let saved = bluetooth_address::Saved::read(&mut *device)?;
-            Ok((device, saved))
-        });
-    opened
-        .inspect_err(|error| {
+fn open_bluetooth(disk: &Shared) -> Option<(Box<dyn BlockDevice>, bluetooth_address::Saved)> {
+    match bluetooth_address::open(disk) {
+        Ok(Some(opened)) => Some(opened),
+        Ok(None) => {
+            output::arguments(format_args!(
+                "BLUETOOTH ADDRESS off: the machine-state partition is smaller than the {:#x} \
+                 bytes the address needs\n",
+                bluetooth_address::PARTITION_BYTES
+            ));
+            None
+        }
+        Err(error) => {
             output::arguments(format_args!("BLUETOOTH ADDRESS off: {error}\n"));
-        })
-        .ok()
+            None
+        }
+    }
 }
 
 /// The RTC anchor's region ([`rtc_anchor`]): the anchor this boot started
@@ -276,7 +263,7 @@ impl HostNor {
         open_log(&disk, block, available);
         let board_flash = BoardFlash::open(&disk, block, available);
         let anchor = AnchorStore::open(&disk, block, available);
-        let bluetooth = open_bluetooth(&disk, block, available);
+        let bluetooth = open_bluetooth(&disk);
         (
             Self {
                 device,

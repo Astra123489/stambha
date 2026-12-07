@@ -8,8 +8,9 @@
 //! restart", macOS 27.2). So a boot that lends no controller gives the model
 //! the address of the last one lent, not one of its own.
 //!
-//! The region starts at [`OFFSET`] of the partition, after the RTC anchor,
-//! and holds two [`SLOT_BYTES`] slots written in turn, so a torn write
+//! The region starts at [`OFFSET`] of the partition, after the RTC anchor
+//! and the [`FAILURE_RECORD_BYTES`] after it where Stela 0.3.0 and 0.3.1
+//! kept a failed start's record, and holds two [`SLOT_BYTES`] slots written in turn, so a torn write
 //! leaves the other slot's address. Each slot begins with a record,
 //! little-endian; the rest of the slot is zero:
 //!
@@ -21,14 +22,17 @@
 //! | 24 | 32 | SHA-256 of bytes 0..24 |
 //!
 //! A blank, foreign or torn slot holds no address.
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 use stela_contracts::bytes::le64;
 use stela_crypto::Sha256;
 use stela_crypto::digest::Digest;
-use stela_drivers::block::{BlockDevice, BlockError, Request};
+use stela_drivers::block::{BlockDevice, BlockError, Request, Shared};
 
+/// What Stela 0.3.0 and 0.3.1 wrote after the RTC anchor: a machine may
+/// still start with one of them, so no region shares those bytes.
+const FAILURE_RECORD_BYTES: u64 = 64 << 10;
 /// Where the region starts in the machine-state partition.
-pub const OFFSET: u64 = super::rtc_anchor::PARTITION_BYTES;
+pub const OFFSET: u64 = super::rtc_anchor::PARTITION_BYTES + FAILURE_RECORD_BYTES;
 /// One slot: one block on 4096-byte devices, eight on 512-byte ones.
 pub const SLOT_BYTES: usize = 4096;
 /// The region's bytes: two slots.
@@ -45,6 +49,20 @@ pub struct Saved {
     address: Option<[u8; 6]>,
     slot: usize,
     sequence: u64,
+}
+
+/// The region on the machine-state partition `disk`, as a device of its own,
+/// and what it holds; `None`, with nothing read or written, for a partition
+/// too small for it.
+pub fn open(disk: &Shared) -> Result<Option<(Box<dyn BlockDevice>, Saved)>, BlockError> {
+    let whole = disk.whole();
+    let block = u64::from(whole.identity().block_size.max(1));
+    if whole.identity().blocks.saturating_mul(block) < PARTITION_BYTES {
+        return Ok(None);
+    }
+    let mut device: Box<dyn BlockDevice> = Box::new(disk.window(OFFSET / block, BYTES / block)?);
+    let saved = Saved::read(&mut *device)?;
+    Ok(Some((device, saved)))
 }
 
 fn decode(slot: &[u8]) -> Option<(u64, [u8; 6])> {
@@ -126,6 +144,7 @@ impl Saved {
 
 #[cfg(test)]
 mod tests {
+    use super::super::machine_state::MACHINE_STATE_BYTES;
     use super::*;
     use stela_drivers::block::RamDisk;
 
@@ -155,9 +174,64 @@ mod tests {
         }
     }
 
+    /// Zeros, junk and a record of Stela 0.3's magic hold no address, and
+    /// reading writes nothing.
     #[test]
-    fn the_region_follows_the_rtc_anchor_inside_the_machine_state() {
-        assert_eq!(OFFSET, 0xe1_2000);
-        const { assert!(PARTITION_BYTES <= super::super::machine_state::MACHINE_STATE_BYTES) };
+    fn zeros_junk_and_foreign_records_hold_no_address_and_stay() {
+        let mut foreign = vec![0; BYTES as usize];
+        foreign[..8].copy_from_slice(b"STELAFRC");
+        let mut unhashed = vec![0x5a; BYTES as usize];
+        unhashed[..8].copy_from_slice(MAGIC);
+        let junk = (0..BYTES as usize).map(|n| (n * 31 + 7) as u8).collect();
+        for bytes in [
+            vec![0; BYTES as usize],
+            vec![0xff; BYTES as usize],
+            junk,
+            foreign,
+            unhashed,
+        ] {
+            let mut disk = RamDisk::new("state", BYTES / 512, 512);
+            disk.bytes.copy_from_slice(&bytes);
+            assert_eq!(Saved::read(&mut disk).unwrap().address(), None);
+            assert!(disk.bytes == bytes);
+        }
+    }
+
+    /// Keeping an address changes the region's bytes alone; a partition one
+    /// block too small has no region, and stays as it was.
+    #[test]
+    fn only_the_region_is_written_and_a_small_partition_never() {
+        let blocks = MACHINE_STATE_BYTES / 512;
+        let mut disk = RamDisk::new("state", blocks, 512);
+        disk.bytes.fill(0xa5);
+        let shared = Shared::new(Box::new(disk));
+        let (mut device, mut saved) = open(&shared).unwrap().unwrap();
+        for address in [FIRST, SECOND, FIRST] {
+            assert_eq!(saved.keep(&mut *device, address), Ok(true));
+        }
+        // Past the region's own device nothing can be written.
+        assert!(device.write(BYTES / 512, &[0; 512]).is_err());
+        let mut bytes = vec![0; MACHINE_STATE_BYTES as usize];
+        shared.whole().read(0, &mut bytes).unwrap();
+        let (start, end) = (OFFSET as usize, PARTITION_BYTES as usize);
+        assert!(bytes[..start].iter().all(|&byte| byte == 0xa5));
+        assert!(bytes[end..].iter().all(|&byte| byte == 0xa5));
+        assert_eq!(&bytes[start..start + 8], MAGIC);
+
+        let small = PARTITION_BYTES / 512 - 1;
+        let mut disk = RamDisk::new("small", small, 512);
+        disk.bytes.fill(0xa5);
+        let shared = Shared::new(Box::new(disk));
+        assert!(open(&shared).unwrap().is_none());
+        let mut bytes = vec![0; small as usize * 512];
+        shared.whole().read(0, &mut bytes).unwrap();
+        assert!(bytes.iter().all(|&byte| byte == 0xa5));
+    }
+
+    #[test]
+    fn the_region_lies_past_every_older_one_inside_the_machine_state() {
+        // The RTC anchor ends at 0xe12000, Stela 0.3's record at 0xe22000.
+        assert_eq!((OFFSET, PARTITION_BYTES), (0xe2_2000, 0xe2_4000));
+        const { assert!(PARTITION_BYTES <= MACHINE_STATE_BYTES) };
     }
 }
