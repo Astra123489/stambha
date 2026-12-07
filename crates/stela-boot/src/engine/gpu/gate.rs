@@ -181,6 +181,16 @@ static NEXT_BUSY_JOB: AtomicU64 = AtomicU64::new(0);
 /// switched off its CPU within half a second.
 const WAIT_BOUND_MILLIS: u64 = 2;
 
+/// A call that finds no memory while the GPU has work in flight is made
+/// again as that work finishes, or after this long
+/// (`SharedService::set_memory_wait`).
+const MEMORY_RETRY_MILLIS: u64 = 16;
+
+/// How long such a call waits with no command buffer finishing before it
+/// fails: four times the slowest one measured, 2 s of Setup's UI on an Ice
+/// Lake UHD, and well under the 40 s WindowServer's watchdog gives it.
+const MEMORY_STUCK_MILLIS: u64 = 8_000;
+
 /// About how long each part of the boot CPU's look at a service takes at
 /// most (`SharedService::set_look_budget`): the destruction of what completed
 /// work released, and the upkeep of the frees and semaphores the turns left,
@@ -1664,6 +1674,10 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
             }
             // Without a second stack, every compilation stays in its turn.
             service.set_wait_bound(gpu.tsc_hz / 1000 * WAIT_BOUND_MILLIS);
+            service.set_memory_wait(
+                gpu.tsc_hz / 1000 * MEMORY_RETRY_MILLIS,
+                gpu.tsc_hz / 1000 * MEMORY_STUCK_MILLIS,
+            );
             service.set_look_budget(gpu.tsc_hz / 1_000_000 * LOOK_MICROS);
             service.set_library_budget(gpu.tsc_hz / 1_000_000 * LIBRARY_MICROS);
             if let Some(compiling) = Stack::map(gpu.window, STACK_BYTES) {

@@ -646,6 +646,127 @@ fn a_call_whose_host_call_no_task_took_runs_again_instead_of_failing() {
     *WITHDRAWING.lock().unwrap() = None;
 }
 
+/// A share of 1024M, 400M of it Linux's: seven 64M buffers of the guest's.
+fn small_share() -> Option<crate::metal::device::share::ShareState> {
+    Some(crate::metal::device::share::ShareState {
+        held: 400 << 20,
+        limit: 1024 << 20,
+    })
+}
+
+/// A shared service whose share seven 64M buffers fill, with a command
+/// buffer in flight, and those buffers.
+fn full_share(
+    stuck: u64,
+) -> (
+    Arc<SharedService<MockBackend, MockCompiler>>,
+    NonZeroU64,
+    vec::Vec<crate::metal::device::BufferId>,
+) {
+    let mut service = service_on(MockBackend::new());
+    let a = connect(&mut service);
+    let device = service.device();
+    device.share_memory(small_share);
+    let options = crate::metal::abi::ResourceOptions {
+        storage_mode: StorageMode::Private,
+        cpu_cache_mode: crate::metal::abi::CpuCacheMode::DefaultCache,
+        hazard_tracking_mode: crate::metal::abi::HazardTrackingMode::Default,
+    };
+    let buffers = (0..7)
+        .map(|_| device.new_buffer(64 << 20, options).unwrap())
+        .collect();
+    let commands = device.new_command_buffer();
+    device.commit(commands).unwrap();
+    let shared = Arc::new(SharedService::new(service, host(|_| {})));
+    shared.set_compile_stack(1);
+    shared.set_memory_wait(0, stuck);
+    (shared, a, buffers)
+}
+
+fn large_buffer(memory: &mut Memory) -> u64 {
+    gate_call(
+        memory,
+        Operation::NewBuffer,
+        &crate::metal::service::wire::NewBufferRequest {
+            length: 64 << 20,
+            options: super::options(StorageMode::Private),
+        },
+        size_of::<crate::metal::service::wire::BufferResponse>(),
+    )
+}
+
+/// A call short of memory while the GPU works waits for that work outside
+/// its turn, however long it takes, holding no processor in a fence wait:
+/// with 38 command buffers of Setup's UI in flight on an Ice Lake UHD, the
+/// device's one short wait refused WindowServer's texture and ended it.
+#[test]
+fn a_call_short_of_memory_is_made_again_until_the_work_in_flight_frees_some() {
+    let (shared, a, buffers) = full_share(u64::MAX);
+    let mut memory = Memory::default();
+    let call = large_buffer(&mut memory);
+    for _ in 0..20 {
+        shared.serve(a, call, &mut memory).unwrap();
+        assert_eq!(status(&mut memory, call), Status::Pending);
+    }
+    assert!(!shared.jobs_waiting());
+    {
+        let mut turn = shared.try_turn().unwrap();
+        let device = turn.device();
+        assert!(device.backend().waits.is_empty());
+        assert_eq!(device.memory().out_of_memory, 0);
+        device.destroy_buffer(buffers[0]).unwrap();
+        assert_eq!(device.memory().deferred_bytes, 64 << 20);
+    }
+    // Released, but the GPU may still read it.
+    shared.serve(a, call, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, call), Status::Pending);
+    shared.try_turn().unwrap().device().backend().finish();
+    shared.serve(a, call, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, call), Status::Ok);
+}
+
+/// Once all that was in flight at its first try is done and nothing was
+/// freed, a call short of memory fails, though newer work runs on.
+#[test]
+fn a_call_still_short_once_the_work_it_waited_for_is_done_fails() {
+    let (shared, a, _buffers) = full_share(u64::MAX);
+    let mut memory = Memory::default();
+    let call = large_buffer(&mut memory);
+    shared.serve(a, call, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, call), Status::Pending);
+    {
+        let mut turn = shared.try_turn().unwrap();
+        let device = turn.device();
+        device.backend().finish();
+        device.poll().unwrap();
+        let commands = device.new_command_buffer();
+        device.commit(commands).unwrap();
+    }
+    shared.serve(a, call, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, call), Status::OutOfMemory);
+}
+
+/// Work that never finishes, as when it waits for what the call itself
+/// holds up, keeps a call short of memory no longer than the bound.
+#[test]
+fn a_call_short_of_memory_fails_once_no_work_finishes_for_the_bound() {
+    const STUCK: Duration = Duration::from_millis(200);
+    let (shared, a, _buffers) = full_share(STUCK.as_nanos() as u64);
+    let mut memory = Memory::default();
+    let call = large_buffer(&mut memory);
+    let start = Instant::now();
+    loop {
+        shared.serve(a, call, &mut memory).unwrap();
+        if status(&mut memory, call) != Status::Pending {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(status(&mut memory, call), Status::OutOfMemory);
+    assert!(start.elapsed() >= STUCK);
+}
+
 /// The report says how long a parked call waited for its job: from its
 /// first `Pending` to the run that found the job done, with the job's own
 /// wait in the queue.
