@@ -137,9 +137,15 @@ const D2H_CONTROL: usize = 0;
 const D2H_TX: usize = 1;
 const D2H_RX: usize = 2;
 
-/// `BCME_UNSUPPORTED` and `BCME_NOTASSOCIATED` (`brcmu_utils.h`).
+/// `BCME_UNSUPPORTED`, `BCME_NOTASSOCIATED` and `BCME_BADADDR`
+/// (`brcmu_utils.h`). Apple's driver takes the first for any command; any
+/// other error it dumps the chip for and resets it, but for the pairs of
+/// command and error `processCompletedCommand` (DriverKit driver
+/// 0x1001c0ca4) lists: not associated for `WLC_GET_BSSID`, a bad address
+/// for `sta_info` (boot 53 failed its setup for another).
 const BCME_UNSUPPORTED: i16 = -23;
 const BCME_NOTASSOCIATED: i16 = -17;
+const BCME_BADADDR: i16 = -21;
 
 /// Ioctls (`fwil.h` `BRCMF_C_*`).
 mod ioctl {
@@ -961,9 +967,10 @@ impl Dongle {
             }
             ioctl::GET_VAR if name() == "sta_info" => match self.sta_info() {
                 Some(value) => (0, value),
-                // As for a station it has not: the host then asks again once
-                // joined (`configureTrgDisc` 0x1000f77e4).
-                None => (BCME_NOTASSOCIATED, Vec::new()),
+                // The host asks for address zero at its setup, to learn
+                // whether the firmware has it (`configureTrgDisc`
+                // 0x1000f77e4): no such station is yes, unsupported is no.
+                None => (BCME_BADADDR, Vec::new()),
             },
             ioctl::GET_VAR => {
                 let name = name();
@@ -1078,7 +1085,7 @@ impl Dongle {
                 answer.extend_from_slice(&self.bssid);
                 (0, answer)
             }
-            ioctl::GET_RSSI => (BCME_NOTASSOCIATED, Vec::new()),
+            ioctl::GET_RSSI => (0, vec![0; 10]),
             ioctl::DISASSOC => {
                 self.requests.push_back(Request::Disconnect);
                 // macOS's `WCLNetManager` waits for the link it left to go

@@ -234,7 +234,17 @@ impl Host {
     }
 
     /// An ioctl through the control ring: its status and answer.
+    /// One command's status and answer. A status Apple's driver dumps the
+    /// chip for (`processCompletedCommand`) is never one.
     fn ioctl(&mut self, command: u32, input: &[u8], output: u16) -> (i16, Vec<u8>) {
+        let (status, answer) = self.answered(command, input, output);
+        let tolerated = matches!((status, command), (0 | -23, _) | (-17, 23))
+            || status == -21 && command == 262 && input.starts_with(b"sta_info\0");
+        assert!(tolerated, "ioctl {command} answered {status}");
+        (status, answer)
+    }
+
+    fn answered(&mut self, command: u32, input: &[u8], output: u16) -> (i16, Vec<u8>) {
         self.put(IOCTL_IN, input);
         self.request += 1;
         self.post(0x0b, 0x9000 + self.request, IOCTL_OUT, 0x1000);
@@ -395,6 +405,134 @@ fn the_drivers_firmware_setup_gets_what_it_ends_without() {
     let name = b"txcapver\0";
     let (status, answer) = host.ioctl(262, name, 9 + 0x200);
     assert_eq!((status, answer.len() - name.len()), (0, 0x200));
+}
+
+/// Every kind of command Apple's driver sends from the firmware's start to
+/// its first scan, in boot 51's order: `get` or `set` and the iovar, or an
+/// ioctl's number, the bytes in and out, and the status it goes on with. Two
+/// sets follow `sta_info` once the firmware has it; the last four rows are
+/// what it may ask while not joined.
+#[rustfmt::skip]
+const SETUP: &[(&str, &str, usize, u16, i16)] = &[
+    ("get", "ver", 4, 260, 0),
+    ("get", "wlc_ver", 8, 24, -23),
+    ("get", "event_log_max_sets", 19, 24, -23),
+    ("set", "clmload", 1432, 1432, 0),
+    ("get", "clmload_status", 15, 20, 0),
+    ("get", "clmver", 7, 520, 0),
+    ("set", "txcapload", 898, 898, 0),
+    ("get", "txcapload_status", 17, 24, 0),
+    ("get", "txcapver", 9, 524, 0),
+    ("set", "rte_timesync", 17, 17, 0),
+    ("", "1", 0, 4, 0),
+    ("get", "dngl:capext", 12, 1036, -23),
+    ("get", "cap", 4, 1028, 0),
+    ("get", "wlfc_mode", 10, 16, -23),
+    ("get", "mpc", 8, 8, 0),
+    ("set", "mpc", 8, 8, 0),
+    ("", "39", 0, 4, 0),
+    ("get", "rxstreams", 10, 16, 0),
+    ("get", "bw_cap", 15, 12, 0),
+    ("get", "ampdu_rx_density", 17, 24, 0),
+    ("get", "ampdu_rx_factor", 16, 20, 0),
+    ("get", "sgi_rx", 7, 12, 0),
+    ("get", "ldpc_cap", 9, 16, 0),
+    ("set", "pm2_refresh_badiv", 22, 22, 0),
+    ("", "261", 1040, 1040, 0),
+    ("", "83", 0, 4, 0),
+    ("set", "autocountry_default", 24, 24, 0),
+    ("set", "autocountry", 16, 16, 0),
+    ("set", "ccode_pr_2g", 16, 16, 0),
+    ("get", "chanspecs", 1540, 1536, 0),
+    ("set", "scan_force_active", 22, 22, 0),
+    ("set", "vlan_mode", 14, 14, 0),
+    ("get", "per_chan_info", 18, 20, -23),
+    ("", "2", 0, 0, 0),
+    ("", "38", 4, 4, 0),
+    ("", "162", 0, 4, 0),
+    ("set", "bus:h2dindx_w_d2hdma", 25, 25, 0),
+    ("set", "bus:fl_prio_map", 20, 20, 0),
+    ("set", "rssi_event", 30, 30, 0),
+    ("set", "chq_event", 126, 126, 0),
+    ("set", "event_msgs_ext", 83, 83, 0),
+    ("set", "lq_wa_params", 37, 37, 0),
+    ("set", "scan_passive_time", 22, 22, 0),
+    ("set", "bcn_timeout", 16, 16, 0),
+    ("set", "bcn_to_dly", 15, 15, 0),
+    ("set", "join_pref", 18, 18, 0),
+    ("set", "recreate_bi_timeout", 24, 24, 0),
+    ("set", "pm2_md_sleep_ext", 21, 21, 0),
+    ("set", "bcn_li_bcn", 15, 15, 0),
+    ("set", "pm2_radio_shutoff_dly", 26, 26, 0),
+    ("set", "pm2_bcn_sleep_ret", 22, 22, 0),
+    ("set", "sleep_between_ps_resend", 28, 28, 0),
+    ("set", "roam_conf_aggressive", 25, 25, 0),
+    ("set", "sup_wpa", 12, 12, 0),
+    ("set", "sup_wpa2_eapver", 20, 20, 0),
+    ("set", "sup_m3sec_ok", 17, 17, 0),
+    ("set", "buf_key_b4_m4", 18, 18, 0),
+    ("set", "pkt_filter_mode", 20, 20, 0),
+    ("set", "assoc_listen", 17, 17, 0),
+    ("set", "assoc_retry_max", 20, 20, 0),
+    ("set", "intol40", 12, 12, 0),
+    ("set", "rssi_win", 13, 13, 0),
+    ("set", "snr_win", 12, 12, 0),
+    ("set", "btc_params", 19, 19, 0),
+    ("get", "sta_info", 15, 276, -21),
+    ("set", "lq_rssi_delta", 18, 18, 0),
+    ("set", "lq_max_bcn_thresh", 22, 22, 0),
+    ("get", "roam_cache", 17, 268, -23),
+    ("get", "cca_get_stats_ext", 90, 92, -23),
+    ("set", "pm_bcmc_moredata_wait", 26, 26, 0),
+    ("set", "pm_bcmc_wait", 17, 17, 0),
+    ("set", "ampdu_tid", 12, 12, 0),
+    ("set", "scan_unassoc_time", 22, 22, 0),
+    ("set", "event_log_set_init", 27, 27, 0),
+    ("set", "event_log_set_expand", 29, 29, 0),
+    ("set", "event_log_tag_control", 26, 26, 0),
+    ("set", "ecounters", 28, 28, 0),
+    ("set", "cur_etheraddr", 20, 20, 0),
+    ("", "98", 0, 352, 0),
+    ("set", "nolinkup", 13, 13, 0),
+    ("set", "allmulti", 13, 13, 0),
+    ("set", "pfn", 8, 8, 0),
+    ("", "86", 4, 4, 0),
+    ("set", "roam_prof", 34, 34, 0),
+    ("set", "roam_off", 13, 13, 0),
+    ("set", "scan_home_away_time", 24, 24, 0),
+    ("get", "chanspec", 9, 28, 0),
+    ("get", "vndr_ie", 8, 1864, 0),
+    ("", "127", 10, 10, 0),
+    ("", "23", 0, 8, -17),
+    ("", "136", 4, 1932, -23),
+    ("", "106", 4, 4, 0),
+];
+
+/// The whole setup before any join: each status is one the driver goes on
+/// with, and each answer has the length it asked for.
+#[test]
+fn the_drivers_setup_passes_from_the_firmwares_start_to_its_first_scan() {
+    let mut host = Host::new();
+    let shared = host.boot();
+    host.rings(shared);
+    for &(verb, name, bytes, output, expected) in SETUP {
+        let mut input = match verb {
+            "" => Vec::new(),
+            _ => [name.as_bytes(), &[0]].concat(),
+        };
+        input.resize(bytes, 0);
+        let command = match verb {
+            "get" => 262,
+            "set" => 263,
+            _ => name.parse().unwrap(),
+        };
+        let (status, answer) = host.ioctl(command, &input, output);
+        assert_eq!(status, expected, "{verb} {name}");
+        if status == 0 {
+            assert_eq!(answer.len(), usize::from(output), "{verb} {name}");
+        }
+    }
+    assert!(host.chip.active());
 }
 
 /// What Apple's driver sends beyond brcmfmac's messages is answered: D3
