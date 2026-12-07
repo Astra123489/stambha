@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// [`Emitter::permission_write`] names the states to reopen as one bit each
+/// in a `u8`, so the mirror states must fit it.
+const _: () = assert!(MIRROR_STATES <= u8::BITS as usize);
+
 /// A PE often completes the same architectural instruction words through
 /// many different compiled blocks. Cache decoding only; the operation still
 /// runs with the current registers, privilege and feature checks.
@@ -788,25 +792,32 @@ impl<H: Host, D: Devices> Machine<H, D> {
         let tge = self.cpu.in_host();
         let current = self.mirror_state();
         let reached = user_permission_register(current, tge);
-        let reopen: Vec<usize> = (0..MIRROR_STATES)
-            .filter(|&state| {
-                cells[state].readable != 0 && user_permission_register(state, tge) == reached
-            })
-            .collect();
+        // One bit a state, the same set a `Vec` held before: this runs at
+        // every thread switch, and the set is never more than
+        // `MIRROR_STATES` long.
+        let mut reopen = 0u8;
+        for state in 0..MIRROR_STATES {
+            if cells[state].readable != 0 && user_permission_register(state, tge) == reached {
+                reopen |= 1 << state;
+            }
+        }
         let before = self.completion_point();
         let step = self.register_access(word, access);
         let plain = step.is_ok() && self.position() == before;
         if plain {
             self.keep_permission(word, access);
         }
-        if !plain || reopen.is_empty() {
+        if !plain || reopen == 0 {
             return step;
         }
         let read = decode_register(word | MRS_READ).expect("MSR has an MRS form");
         let physical = self.now();
         if let RegisterOutcome::Read(value) = self.cpu.apple_access(read, physical) {
             let value = self.degraded_read(read, value);
-            for state in reopen {
+            let mut states = reopen;
+            while states != 0 {
+                let state = states.trailing_zeros() as usize;
+                states &= states - 1;
                 self.mirrors.banks[state][SPRR_PERM_MIRROR] =
                     register_read::Cell { readable: 1, value };
             }
