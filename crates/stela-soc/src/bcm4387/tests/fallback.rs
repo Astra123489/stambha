@@ -5,7 +5,7 @@ use super::guest::{started, view};
 use super::*;
 use crate::bcm4387::host::{
     BRING_UP_MS, DRIVER_START_MS, FIRMWARE_START_MS, MAX_RESETS, Progress, STALL_MS, STEADY_MS,
-    Watch,
+    UNUSED_MS, Watch,
 };
 
 fn progress(touched: bool, booted: bool, up: bool, stalled: bool) -> Progress {
@@ -215,7 +215,7 @@ fn resets_count_until_the_interface_stays_up() {
     assert_eq!(host.chip.resets, 0);
     host.chip.reset();
     assert_eq!(host.chip.resets, 1);
-    assert!(host.chip.active(), "{:?}", host.chip.fallback());
+    assert_eq!(host.chip.fallback(), None);
 
     let mut host = started();
     host.chip.resets = MAX_RESETS;
@@ -245,4 +245,53 @@ fn a_refused_dma_falls_back_and_the_service_goes_on() {
     assert!(host.chip.service(&mut Refusing).is_ok());
     assert!(!host.chip.active());
     assert!(host.chip.fallback().unwrap().contains("refused"));
+}
+
+/// Boot 46: macOS could not attach an interface that was up, so nothing
+/// used the chip and the user had no network. The USB Ethernet cable is
+/// plugged in meanwhile, scans still work, and the first join takes the
+/// network back.
+#[test]
+fn an_unused_interface_stands_by_until_macos_joins() {
+    let mut host = started();
+    assert_eq!(host.ioctl(2, &[], 0).0, 0);
+    let _ = host.serve(&view(1_000, &[], 0));
+    let _ = host.serve(&view(999 + UNUSED_MS, &[], 0));
+    assert!(host.chip.active());
+    let _ = host.serve(&view(1_000 + UNUSED_MS, &[], 0));
+    assert!(!host.chip.active());
+    assert_eq!(host.chip.fallback(), None);
+    host.escan(1);
+    let _ = host.serve(&view(2_000 + UNUSED_MS, &[], 0));
+    assert!(!host.chip.active());
+    host.join(b"Home");
+    let commands = host.serve(&view(3_000 + UNUSED_MS, &[], 0));
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert!(host.chip.active());
+    // One that scanned in time never stands by.
+    let mut host = started();
+    assert_eq!(host.ioctl(2, &[], 0).0, 0);
+    host.escan(1);
+    let _ = host.serve(&view(0, &[], 0));
+    let _ = host.serve(&view(2 * UNUSED_MS, &[], 0));
+    assert!(host.chip.active(), "{:?}", host.chip.fallback());
+}
+
+/// A chip reset long after macOS's network came up starts the wait for a
+/// driver again.
+#[test]
+fn a_late_reset_gives_the_driver_its_time_again() {
+    let mut watch = Watch::default();
+    let up = progress(true, true, true, false);
+    let idle = progress(false, false, false, false);
+    assert_eq!(watch.check(0, true, up), None);
+    let late = 3 * DRIVER_START_MS;
+    assert_eq!(watch.check(late, true, up), None);
+    watch.rearm();
+    assert_eq!(watch.check(late + 1, true, idle), None);
+    assert!(
+        watch
+            .check(late + 1 + DRIVER_START_MS, true, idle)
+            .is_some()
+    );
 }

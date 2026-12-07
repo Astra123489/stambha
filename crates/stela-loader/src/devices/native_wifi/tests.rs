@@ -414,7 +414,11 @@ fn the_chip_stage_gives_the_wifi_interface_an_address_its_driver_takes() {
         assert_eq!(read(&tree), Some(expected.to_vec()));
         let station = [0x74, 1, 2, 3, 4, 5];
         assert!(set_wifi_address(&mut tree, station));
-        assert_eq!(read(&tree), Some(station.to_vec()));
+        assert_eq!(
+            read(&tree),
+            Some(vec![0x76, 1, 2, 3, 4, 4]),
+            "its own, or macOS takes the USB Ethernet adapter's saved name"
+        );
     }
 }
 
