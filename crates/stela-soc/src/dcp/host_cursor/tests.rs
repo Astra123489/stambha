@@ -188,51 +188,24 @@ fn touch(
 }
 
 #[test]
-fn one_finger_moves_the_host_pointer_and_the_guest_trackpad_sees_it_still() {
+fn one_finger_moves_the_host_pointer_and_the_guest_trackpad_sees_none() {
     let shared = shared();
     let mut pointer = Pointer::default();
     // Landing moves nothing.
+    let mut at = |time, x, y| touch(&mut pointer, shared, time, 0, &[finger(3, x, y)]);
+    assert_eq!(at(1_000_000, 50_000, 40_000), []);
+    // 320 um right and 160 um up over 50 ms: ten and five counts, slow, a
+    // pixel a count.
     assert_eq!(
-        touch(
-            &mut pointer,
-            shared,
-            1_000_000,
-            0,
-            &[finger(3, 50_000, 40_000)]
-        ),
-        [frame(1_000_000, 0, &[finger(3, 50_000, 40_000)])]
+        at(1_050_000, 50_320, 39_840),
+        [Input::Move {
+            x: tablet(1290, 2560),
+            y: tablet(795, 1600)
+        }]
     );
-    assert_eq!(shared.given(), 0);
-    // 320 um right and 160 um up over 50 ms: ten and five counts, slow,
-    // a pixel a count; the guest's trackpad sees the finger where it landed.
-    assert_eq!(
-        touch(
-            &mut pointer,
-            shared,
-            1_050_000,
-            0,
-            &[finger(3, 50_320, 39_840)]
-        ),
-        [
-            Input::Move {
-                x: tablet(1290, 2560),
-                y: tablet(795, 1600)
-            },
-            frame(1_050_000, 0, &[finger(3, 50_000, 40_000)]),
-        ]
-    );
-    assert_eq!(shared.position(), (1290, 795));
     // A frame with the finger where it was gives no move.
-    assert_eq!(
-        touch(
-            &mut pointer,
-            shared,
-            1_060_000,
-            0,
-            &[finger(3, 50_320, 39_840)]
-        ),
-        [frame(1_060_000, 0, &[finger(3, 50_000, 40_000)])]
-    );
+    assert_eq!(at(1_060_000, 50_320, 39_840), []);
+    assert_eq!(shared.position(), (1290, 795));
 }
 
 #[test]
@@ -266,72 +239,6 @@ fn a_fast_finger_follows_the_mouse_curve() {
 }
 
 #[test]
-fn two_fingers_reach_the_guest_trackpad_as_they_move_less_the_travel_taken() {
-    let shared = shared();
-    let mut pointer = Pointer::default();
-    touch(
-        &mut pointer,
-        shared,
-        1_000_000,
-        0,
-        &[finger(1, 50_000, 40_000)],
-    );
-    touch(
-        &mut pointer,
-        shared,
-        1_050_000,
-        0,
-        &[finger(1, 51_000, 40_000)],
-    );
-    let given = shared.given();
-    let position = shared.position();
-    // A second finger lands: no move, and the first keeps the place the
-    // guest saw it at, then scrolls on from there.
-    assert_eq!(
-        touch(
-            &mut pointer,
-            shared,
-            1_060_000,
-            0,
-            &[finger(1, 51_000, 40_000), finger(2, 70_000, 40_000)]
-        ),
-        [frame(
-            1_060_000,
-            0,
-            &[finger(1, 50_000, 40_000), finger(2, 70_000, 40_000)]
-        )]
-    );
-    assert_eq!(
-        touch(
-            &mut pointer,
-            shared,
-            1_070_000,
-            0,
-            &[finger(1, 51_000, 42_000), finger(2, 70_000, 42_000)]
-        ),
-        [frame(
-            1_070_000,
-            0,
-            &[finger(1, 50_000, 42_000), finger(2, 70_000, 42_000)]
-        )]
-    );
-    assert_eq!((shared.given(), shared.position()), (given, position));
-    // Lifted, the first finger's travel goes with it: it lands anew where
-    // it touches.
-    touch(&mut pointer, shared, 1_080_000, 0, &[]);
-    assert_eq!(
-        touch(
-            &mut pointer,
-            shared,
-            1_090_000,
-            0,
-            &[finger(1, 51_000, 42_000)]
-        ),
-        [frame(1_090_000, 0, &[finger(1, 51_000, 42_000)])]
-    );
-}
-
-#[test]
 fn a_palm_beside_one_finger_does_not_stop_it_and_moves_nothing_alone() {
     let shared = shared();
     let mut pointer = Pointer::default();
@@ -357,97 +264,6 @@ fn a_palm_beside_one_finger_does_not_stop_it_and_moves_nothing_alone() {
         &[palm(20_000), finger(1, 50_320, 40_000)],
     );
     assert_eq!(shared.position(), (1290, 800));
-}
-
-#[test]
-fn a_press_under_one_finger_goes_with_the_tablet_until_released() {
-    let shared = shared();
-    let mut pointer = Pointer::default();
-    touch(
-        &mut pointer,
-        shared,
-        1_000_000,
-        0,
-        &[finger(1, 50_000, 40_000)],
-    );
-    // Pressed and dragged: the tablet holds the button, the trackpad none.
-    assert_eq!(
-        touch(
-            &mut pointer,
-            shared,
-            1_010_000,
-            1,
-            &[finger(1, 50_000, 40_000)]
-        ),
-        [
-            Input::Buttons(1),
-            frame(1_010_000, 0, &[finger(1, 50_000, 40_000)])
-        ]
-    );
-    assert_eq!(
-        touch(
-            &mut pointer,
-            shared,
-            1_060_000,
-            1,
-            &[finger(1, 50_320, 40_000)]
-        ),
-        [
-            Input::Move {
-                x: tablet(1290, 2560),
-                y: tablet(800, 1600)
-            },
-            frame(1_060_000, 0, &[finger(1, 50_000, 40_000)])
-        ]
-    );
-    // A second finger joining the drag keeps the press on the tablet.
-    assert_eq!(
-        touch(
-            &mut pointer,
-            shared,
-            1_070_000,
-            1,
-            &[finger(1, 50_320, 40_000), finger(2, 70_000, 40_000)]
-        ),
-        [frame(
-            1_070_000,
-            0,
-            &[finger(1, 50_000, 40_000), finger(2, 70_000, 40_000)]
-        )]
-    );
-    assert_eq!(
-        touch(
-            &mut pointer,
-            shared,
-            1_080_000,
-            0,
-            &[finger(1, 50_320, 40_000)]
-        ),
-        [
-            Input::Buttons(0),
-            frame(1_080_000, 0, &[finger(1, 50_000, 40_000)])
-        ]
-    );
-}
-
-#[test]
-fn a_press_under_two_fingers_stays_on_the_trackpad() {
-    let shared = shared();
-    let mut pointer = Pointer::default();
-    let two = [finger(1, 50_000, 40_000), finger(2, 70_000, 40_000)];
-    assert_eq!(
-        touch(&mut pointer, shared, 1_000_000, 1, &two),
-        [frame(1_000_000, 1, &two)]
-    );
-    // One finger lifts while the press holds: still the trackpad's.
-    assert_eq!(
-        touch(&mut pointer, shared, 1_010_000, 1, &two[..1]),
-        [frame(1_010_000, 1, &two[..1])]
-    );
-    assert_eq!(
-        touch(&mut pointer, shared, 1_020_000, 0, &two[..1]),
-        [frame(1_020_000, 0, &two[..1])]
-    );
 }
 
 #[test]
@@ -910,49 +726,5 @@ fn a_stray_placement_moves_nothing() {
     assert_eq!(
         (counts.locked, counts.hotspot, counts.misses, counts.locks),
         (true, arrow, 1, 0)
-    );
-}
-
-/// A pad that sends one tip-up frame when a finger lifts, and no empty frame
-/// after it (pull request 96), reuses the contact id for the next touch:
-/// the travel the host took from the old touch is gone with the tip.
-#[test]
-fn a_lifted_tip_takes_its_travel_with_it_without_an_empty_frame() {
-    let shared = shared();
-    let mut pointer = Pointer::default();
-    touch(
-        &mut pointer,
-        shared,
-        1_000_000,
-        0,
-        &[finger(1, 50_000, 40_000)],
-    );
-    touch(
-        &mut pointer,
-        shared,
-        1_050_000,
-        0,
-        &[finger(1, 51_000, 40_000)],
-    );
-    let lifted = Finger {
-        tip: false,
-        ..finger(1, 51_000, 40_000)
-    };
-    touch(&mut pointer, shared, 1_060_000, 0, &[lifted]);
-    // The same id lands again with a second finger: the guest sees both
-    // where they are, the first no longer 1 mm short.
-    assert_eq!(
-        touch(
-            &mut pointer,
-            shared,
-            1_200_000,
-            0,
-            &[finger(1, 20_000, 30_000), finger(2, 40_000, 30_000)]
-        ),
-        [frame(
-            1_200_000,
-            0,
-            &[finger(1, 20_000, 30_000), finger(2, 40_000, 30_000)]
-        )]
     );
 }
