@@ -184,11 +184,12 @@ impl Emitter<'_> {
             .unwrap_or_else(|| {
                 available
                     .max_by_key(|&index| {
-                        next_use(
-                            self.effects,
-                            self.current + 1,
-                            self.resident[index].unwrap().guest,
-                        )
+                        let resident = self.resident[index].unwrap();
+                        let next = next_use(self.effects, self.current + 1, resident.guest);
+                        // The plan's order (`allocation::Emitter::allocate_value`):
+                        // a value no later use reads first, then a clean one, whose
+                        // eviction costs no store, then the furthest next use.
+                        (next == usize::MAX, !resident.dirty, next)
                     })
                     .expect("three pinned operands leave a result slot")
             });
