@@ -4,7 +4,8 @@
 //! partition holds them, the boot log ([`boot_log`]), the board devices'
 //! flash ([`board_flash`]) and the PMU upcount's anchor ([`rtc_anchor`]),
 //! which the service stores every [`ANCHOR_SECONDS`](super::service) and at
-//! the stop. The image is loaded
+//! the stop, and the last lent Bluetooth controller's address
+//! ([`bluetooth_address`]). The image is loaded
 //! before the bundle, which hands the kernel its newest valid bank; every
 //! sector a committed program or erase changes is stored durably by the
 //! host's service, the guest not waiting, and at the stop, as is the

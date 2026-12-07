@@ -7,8 +7,11 @@
 //! last [`MACHINE_STATE_BYTES`] or more, starting at a [`ALIGNMENT`]
 //! boundary from the partition's start, hold that state in the machine-state
 //! partition's own layout: the NOR image at 0, the SEP's area after it, the
-//! boot log at [`boot_log::OFFSET`](super::boot_log::OFFSET) and the board
-//! devices' flash at [`board_flash::OFFSET`](super::board_flash::OFFSET). The
+//! boot log at [`boot_log::OFFSET`](super::boot_log::OFFSET), the board
+//! devices' flash at [`board_flash::OFFSET`](super::board_flash::OFFSET), the
+//! RTC anchor at [`rtc_anchor::OFFSET`](super::rtc_anchor::OFFSET) and the
+//! last lent Bluetooth controller's address at
+//! [`bluetooth_address::OFFSET`](super::bluetooth_address::OFFSET). The
 //! guest's ANS2 namespace is everything before it. Both are windows of one
 //! shared device ([`Shared::window`]), so no write of one reaches the other.
 use alloc::boxed::Box;
