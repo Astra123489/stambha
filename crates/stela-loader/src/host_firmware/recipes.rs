@@ -910,6 +910,16 @@ pub const MEDIATEK_WIFI: &[Recipe] = &[
         "b94217a951518a9c14095765f367bc5dd7698f2dc033941d6f18fc2ebd6a2ab9",
     ),
     mediatek_wifi(
+        "mediatek/WIFI_MT7902_patch_mcu_1_1_hdr.bin",
+        119328,
+        "d73ba9e982f781221a2b9f10c42031f20a9dce046929fc0d55c791a417efe30a",
+    ),
+    mediatek_wifi(
+        "mediatek/WIFI_RAM_CODE_MT7902_1.bin",
+        716944,
+        "b5958ac72c71fb8405e080f52d378d02b484812b9f1010c8843727056bbfc998",
+    ),
+    mediatek_wifi(
         "mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin",
         137632,
         "7fc9075d6d54b31e0539734614ca971fa52caf41b642a3000c8a4501591a4d98",
@@ -1526,6 +1536,14 @@ pub fn require_wifi(inventory: &mut Inventory, vendor: u16, device: u16) -> Resu
             &[
                 "mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin",
                 "mediatek/WIFI_RAM_CODE_MT7961_1.bin",
+            ],
+        ),
+        (0x14c3, 0x7902) => (
+            "wifi-mt792x",
+            "pci:14c3:7902",
+            &[
+                "mediatek/WIFI_MT7902_patch_mcu_1_1_hdr.bin",
+                "mediatek/WIFI_RAM_CODE_MT7902_1.bin",
             ],
         ),
         (0x14c3, 0x7922 | 0x0616) | (0x0b48, 0x7922) => (

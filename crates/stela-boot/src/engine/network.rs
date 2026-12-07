@@ -243,6 +243,20 @@ impl RootLink {
         Some(self.device.take_join())
     }
 
+    /// The adapter's queued notices (`Link::take_diagnostic`) for a
+    /// service turn, as [`Self::transmit_now`].
+    fn notices_now(&mut self) -> Option<Vec<String>> {
+        // SAFETY: as in `carrier`.
+        let _root = unsafe { RestoreRoot::try_enter(self.root) }?;
+        let mut notices = Vec::new();
+        while notices.len() < 8
+            && let Some(notice) = self.device.take_diagnostic()
+        {
+            notices.push(notice);
+        }
+        Some(notices)
+    }
+
     /// [`Link::adopt_station`] for a service turn, as
     /// [`Self::transmit_now`].
     fn adopt_now(&mut self, mac: Mac) -> Option<bool> {
@@ -1420,6 +1434,10 @@ impl GuestNetwork {
             self.wired_recorded = true;
             let line = stela_boot_core::wifi_prompt::Record::Wired.line();
             output::arguments(format_args!("{line}"));
+        }
+        // The Wi-Fi keeper's notices: each stage and failure, once.
+        for notice in self.link.notices_now().unwrap_or_default() {
+            output::arguments(format_args!("HOST Wi-Fi NOTICE {notice}\n"));
         }
         // What a Wi-Fi join came to, for the next boot's menu.
         if let Some(Some(join)) = self.link.join_now() {
