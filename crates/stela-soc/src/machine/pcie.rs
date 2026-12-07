@@ -50,6 +50,15 @@ pub(super) struct PcieMaster {
     pub(super) darts: Vec<(u32, DeviceId)>,
 }
 
+/// The addresses from the first of the memory windows `memory` to the end
+/// of the last, whichever macOS places the chip's registers in: J473's are
+/// in the second.
+fn chip_window(memory: &[(u64, u64, u64)]) -> (u64, u64) {
+    let start = memory.iter().map(|&(_, cpu, _)| cpu).min().unwrap_or(0);
+    let end = memory.iter().map(|&(_, cpu, bytes)| cpu + bytes).max();
+    (start, end.unwrap_or(start) - start)
+}
+
 impl AppleDevices {
     /// Place `controller`, each port's function reaching RAM through the
     /// DART `darts` gives for that port.
@@ -89,8 +98,9 @@ impl AppleDevices {
             port.endpoint
                 .is_some_and(|endpoint| matches!(endpoint.kind, EndpointKind::Bcm4387))
         });
-        if wlan && let Some(&(_, cpu, bytes)) = controller.memory.first() {
-            stela_engine::machine::engine::user_faults::watch(cpu, bytes);
+        if wlan {
+            let (start, bytes) = chip_window(&controller.memory);
+            stela_engine::machine::engine::user_faults::watch(start, bytes);
         }
         self.register_power_device(controller.config.0, device, false)?;
         if let Some(Controller::V2(id)) = self.aic
@@ -206,5 +216,21 @@ impl AppleDevices {
             }
         }
         lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chip_window;
+
+    /// The crash log watches the dext's doorbell of a real boot.
+    #[test]
+    fn the_watched_window_holds_the_chip_s_registers() {
+        let (start, bytes) = chip_window(&[
+            (0x6_a000_0000, 0x6_a000_0000, 0x2000_0000),
+            (0xc000_0000, 0x6_c000_0000, 0x4000_0000),
+        ]);
+        assert!((start..start + bytes).contains(&0x6_c100_2140));
+        assert_eq!(chip_window(&[]), (0, 0));
     }
 }
