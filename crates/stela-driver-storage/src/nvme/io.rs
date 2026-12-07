@@ -376,9 +376,17 @@ impl Controller {
     /// waits for, as one an event or a lost errand began, has no other
     /// caller to move it.
     pub(super) fn room(&self) -> bool {
+        self.room_for(self.max_transfer)
+    }
+
+    /// Whether [`Self::start`] takes a command moving `bytes` now: the pages
+    /// that command holds, not only those of the largest one [`Self::room`]
+    /// answers for. A caller reading more than a page at a time asks this,
+    /// so it never takes pages it cannot be given.
+    pub(super) fn room_for(&self, bytes: usize) -> bool {
         self.fault.is_some()
             || self.shut_down
-            || (self.pool.free.len() >= pages_for(self.max_transfer)
+            || (self.pool.free.len() >= pages_for(bytes)
                 && self.tags.iter().any(|tag| matches!(tag, Tag::Free)))
     }
 
@@ -411,7 +419,7 @@ impl Controller {
         self.held[tag] = self
             .pool
             .take(command_pages(&command))
-            .ok_or(BlockError::Protocol("every NVMe bounce page is in use"))?;
+            .ok_or(BlockError::NoDmaMemory)?;
         if self.recovery.is_some() {
             // Sent once the reset ends ([`Self::restarted`]).
             self.tags[tag] = Tag::Waiting {

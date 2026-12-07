@@ -941,6 +941,13 @@ impl BlockDevice for Service {
     fn room(&self) -> bool {
         drivers_turn::room(turn_here(), host_drivers_taken(), self.inner.room())
     }
+    fn room_for(&self, bytes: usize) -> bool {
+        drivers_turn::room(
+            turn_here(),
+            host_drivers_taken(),
+            self.inner.room_for(bytes),
+        )
+    }
     fn start(&mut self, command: Command) -> Result<u32, BlockError> {
         self.start_with(command, false)
     }
@@ -1073,6 +1080,9 @@ impl BlockDevice for HeldLog {
     }
     fn room(&self) -> bool {
         self.view().room()
+    }
+    fn room_for(&self, bytes: usize) -> bool {
+        self.view().room_for(bytes)
     }
     fn start(&mut self, command: Command) -> Result<u32, BlockError> {
         self.device().start(command)

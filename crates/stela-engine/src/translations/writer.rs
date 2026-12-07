@@ -103,7 +103,13 @@ const LOOKS_PER_SECOND: u64 = 10;
 /// The work a step does between looks at the clock: records encoded, page
 /// keys merged, or records indexed.
 pub const STEP_WORK: usize = 32;
-/// The most bytes a write step queues.
+/// The most bytes a write step queues, and the most a merge reads at once.
+///
+/// It may be more than one storage command moves: a piece of this size takes
+/// its own share of the device's bounce pages, so a caller starts one only
+/// once the device answers that it has room for that many bytes
+/// (`BlockDevice::room_for`), and one that finds none waits for a later step
+/// rather than failing the merge for the rest of the boot.
 pub const PIECE_BYTES: u64 = 512 << 10;
 /// Full merges a boot runs when its pack reached its share and the file
 /// holds records of earlier boots: each writes up to [`KEPT_EIGHTHS`] of

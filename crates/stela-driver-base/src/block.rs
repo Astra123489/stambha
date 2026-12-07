@@ -1189,6 +1189,17 @@ pub trait BlockDevice {
         false
     }
 
+    /// Whether [`Self::start`] takes a command moving `bytes` now.
+    ///
+    /// [`Self::room`] answers for the largest transfer the device moves, so a
+    /// caller moving more than that asks here instead: a device whose pages
+    /// are its bounce memory refuses rather than starting a command it cannot
+    /// give memory to. The default answers for [`Self::room`] alone, and so
+    /// refuses what that does not already cover.
+    fn room_for(&self, bytes: usize) -> bool {
+        bytes <= self.identity().features.max_transfer && self.room()
+    }
+
     /// Submit `command` and return its tag.
     fn start(&mut self, _command: Command) -> Result<u32, BlockError> {
         Err(BlockError::Unsupported(
@@ -1286,6 +1297,10 @@ impl<D: BlockDevice + ?Sized> BlockDevice for Box<D> {
 
     fn room(&self) -> bool {
         (**self).room()
+    }
+
+    fn room_for(&self, bytes: usize) -> bool {
+        (**self).room_for(bytes)
     }
 
     fn start(&mut self, command: Command) -> Result<u32, BlockError> {

@@ -248,9 +248,14 @@ const BOUNCE_BYTES: usize = 128 * 1024;
 /// earlier command left in the pool's pages, so a read-back of a write the
 /// disk did not take fails.
 const READ_POISON: u8 = 0xa5;
-/// The I/O bounce pages of one controller: as much memory as eight commands
+/// The I/O bounce pages of one controller: as much memory as thirty commands
 /// of [`BOUNCE_BYTES`] take, which many more small commands share.
-const POOL_PAGES: usize = 256;
+///
+/// It was eight, which the guest's own disk traffic could take whole while
+/// the translation store's compaction read the pack: a command found no page
+/// free, and a merge that read nothing was given up for the rest of the boot.
+/// Four MiB a controller leaves room for both.
+const POOL_PAGES: usize = 1024;
 const _: () = assert!(POOL_PAGES >= pages_for(BOUNCE_BYTES) && POOL_PAGES <= u16::MAX as usize);
 // Linux PCI NVME_MAX_BYTES bounds the logical command range independently of
 // payload storage. Write Zeroes transfers no host data through the bounce pool.
@@ -1657,6 +1662,12 @@ impl BlockDevice for Namespace {
 
     fn room(&self) -> bool {
         self.removed.is_some() || self.controller.borrow().room()
+    }
+
+    /// [`Self::room`] for a command of `bytes`, whose bounce pages are more
+    /// than the largest command's.
+    fn room_for(&self, bytes: usize) -> bool {
+        self.removed.is_some() || self.controller.borrow().room_for(bytes)
     }
 
     /// Asynchronous events and rescans move on first, never waiting
