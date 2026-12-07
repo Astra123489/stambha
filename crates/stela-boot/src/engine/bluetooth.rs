@@ -143,7 +143,7 @@ pub struct HostBluetooth {
     /// Whether the failure is still to be told to the guest's function.
     failure_due: bool,
     /// Commands the model answered Unknown HCI Command, to report.
-    unknown: Vec<u16>,
+    unknown: Vec<stela_soc::usb::hci::model::Unknown>,
     /// The command count reported last.
     reported_commands: u64,
     /// The guest function's trace, to report.
@@ -433,6 +433,7 @@ impl HostBluetooth {
             return None;
         };
         match hci.initialization()? {
+            Ok(InitializationReport::Intel(report)) => Some(report.address),
             Ok(InitializationReport::Realtek(report)) => Some(report.address),
             Ok(InitializationReport::Broadcom(report)) => Some(report.address),
             Ok(InitializationReport::MediaTek(report)) => Some(report.address),
@@ -440,11 +441,18 @@ impl HostBluetooth {
         }
     }
 
-    /// The guest's USB function for this controller.
-    pub fn kind(&self) -> UsbBluetooth {
+    /// The lent controller's own address, for the machine state to keep.
+    pub fn lent_address(&self) -> Option<[u8; 6]> {
+        self.lent.then(|| self.chip_address()).flatten()
+    }
+
+    /// The guest's USB function for this controller. `last` is the last lent
+    /// controller's address, which the model takes, and a lent controller
+    /// whose driver gave none until the guest reads its own.
+    pub fn kind(&self, last: Option<[u8; 6]>) -> UsbBluetooth {
         match self.controller {
-            _ if self.lent => UsbBluetooth::Bridged(self.chip_address()),
-            Controller::Modeled => UsbBluetooth::Model,
+            _ if self.lent => UsbBluetooth::Bridged(self.chip_address().or(last)),
+            Controller::Modeled => UsbBluetooth::Model(last),
             _ => UsbBluetooth::Host,
         }
     }
@@ -536,12 +544,9 @@ impl HostBluetooth {
                  which keeps its own\n"
             ));
         }
-        for opcode in self.unknown.drain(..) {
+        for unknown in self.unknown.drain(..) {
             output::arguments(format_args!(
-                "BLUETOOTH model: unknown command {opcode:#06x} (OGF {:#04x} OCF {:#05x}) \
-                 answered Unknown HCI Command\n",
-                opcode >> 10,
-                opcode & 0x3ff
+                "BLUETOOTH model: unknown command {unknown} answered Unknown HCI Command\n"
             ));
         }
         let (up, counters) = status.unwrap_or_default();

@@ -579,7 +579,7 @@ impl Hci {
 
     /// Opcodes the model (or the bridge's shadow) answered Unknown HCI
     /// Command that were not taken before, each once.
-    pub fn take_unknown(&mut self) -> Vec<u16> {
+    pub fn take_unknown(&mut self) -> Vec<model::Unknown> {
         let state = &mut self.state;
         if let Some(bridge) = state.bridge.as_mut() {
             return bridge.take_unknown();
@@ -1487,7 +1487,7 @@ mod tests {
         command(&mut hci, &[0x4c, 0xfc, 1, 9]).unwrap();
         assert_eq!(read(&mut hci, EVENTS, EVENT_PACKET)[0][5], UNKNOWN_COMMAND);
         assert_eq!(read(&mut hci, EVENTS, EVENT_PACKET)[0][5], UNKNOWN_COMMAND);
-        assert_eq!(hci.take_unknown(), [0xfc4c]);
+        assert_eq!(hci.take_unknown().iter().map(|u| u.opcode).collect::<Vec<_>>(), [0xfc4c]);
         assert_eq!(hci.counters().vendor_refused, 2);
         assert_eq!(hci.counters().unknown, 2);
         // Write BD_ADDR is the module's own, and a bus reset undoes it.
@@ -1834,7 +1834,7 @@ mod tests {
         command(&mut hci, &[0x4c, 0xfc, 1, 9]).unwrap();
         assert_eq!(hci.take(), None);
         assert_eq!(read(&mut hci, EVENTS, EVENT_PACKET)[0][5], UNKNOWN_COMMAND);
-        assert_eq!(hci.take_unknown(), [0xfc4c]);
+        assert_eq!(hci.take_unknown().iter().map(|u| u.opcode).collect::<Vec<_>>(), [0xfc4c]);
         assert_eq!(hci.counters().commands, 2);
         assert_eq!(hci.counters().vendor_refused, 1);
         let directions: Vec<_> = hci.take_captured().iter().map(|c| c.direction).collect();

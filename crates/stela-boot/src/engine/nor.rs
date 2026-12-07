@@ -17,7 +17,8 @@ use crate::output;
 use alloc::{boxed::Box, format, vec::Vec};
 use stela_drivers::block::{BlockDevice, BlockError, Shared, Submission};
 use {
-    stela_formats::boot_bundle::Nvram, stela_runtime::pc::board_flash, stela_runtime::pc::boot_log,
+    stela_formats::boot_bundle::Nvram, stela_runtime::pc::bluetooth_address,
+    stela_runtime::pc::board_flash, stela_runtime::pc::boot_log,
     stela_runtime::pc::machine_state, stela_runtime::pc::rtc_anchor,
     stela_soc::machine::AppleDevices, stela_soc::machine::RtcAnchor,
     stela_soc::machine::nor::persist, stela_soc::machine::sep_state, stela_soc_data::nor::CAPACITY,
@@ -78,6 +79,42 @@ pub struct HostNor {
     stores: persist::Stores,
     /// The PMU upcount's anchor, when the partition holds its region.
     anchor: Option<AnchorStore>,
+    /// The last lent Bluetooth controller's address, when the partition
+    /// holds its region.
+    bluetooth: Option<(Box<dyn BlockDevice>, bluetooth_address::Saved)>,
+}
+
+/// The last lent Bluetooth controller's region ([`bluetooth_address`]), when
+/// the partition holds it and its device reads; otherwise say why there is
+/// none.
+fn open_bluetooth(
+    disk: &Shared,
+    block: u64,
+    available: u64,
+) -> Option<(Box<dyn BlockDevice>, bluetooth_address::Saved)> {
+    if available < bluetooth_address::PARTITION_BYTES {
+        output::arguments(format_args!(
+            "BLUETOOTH ADDRESS off: the machine-state partition holds {available:#x} bytes; the \
+             address needs {:#x}\n",
+            bluetooth_address::PARTITION_BYTES
+        ));
+        return None;
+    }
+    let opened = disk
+        .window(
+            bluetooth_address::OFFSET / block,
+            bluetooth_address::BYTES / block,
+        )
+        .and_then(|window| {
+            let mut device: Box<dyn BlockDevice> = Box::new(window);
+            let saved = bluetooth_address::Saved::read(&mut *device)?;
+            Ok((device, saved))
+        });
+    opened
+        .inspect_err(|error| {
+            output::arguments(format_args!("BLUETOOTH ADDRESS off: {error}\n"));
+        })
+        .ok()
 }
 
 /// The RTC anchor's region ([`rtc_anchor`]): the anchor this boot started
@@ -239,11 +276,13 @@ impl HostNor {
         open_log(&disk, block, available);
         let board_flash = BoardFlash::open(&disk, block, available);
         let anchor = AnchorStore::open(&disk, block, available);
+        let bluetooth = open_bluetooth(&disk, block, available);
         (
             Self {
                 device,
                 stores: persist::Stores::new(),
                 anchor,
+                bluetooth,
             },
             image,
             Nvram { bank, proxy },
@@ -317,6 +356,34 @@ impl HostNor {
             store.waiting = Some(anchor);
         }
         AnchorStore::advance(&mut self.anchor, None);
+    }
+
+    /// The last lent Bluetooth controller's address, `lent` when this boot
+    /// lends one, which is kept for the boots that lend none. A failed store
+    /// costs those boots the address, not this one.
+    pub fn bluetooth_address(&mut self, lent: Option<[u8; 6]>) -> Option<[u8; 6]> {
+        let Some((device, saved)) = self.bluetooth.as_mut() else {
+            return lent;
+        };
+        let Some(lent) = lent else {
+            if saved.address().is_some() {
+                output::arguments(format_args!(
+                    "BLUETOOTH ADDRESS the last lent controller's is at hand, so macOS keeps \
+                     its pairings while none is lent\n"
+                ));
+            }
+            return saved.address();
+        };
+        match saved.keep(&mut **device, lent) {
+            Ok(false) => {}
+            Ok(true) => output::arguments(format_args!(
+                "BLUETOOTH ADDRESS the lent controller's is kept for boots that lend none\n"
+            )),
+            Err(error) => {
+                output::arguments(format_args!("BLUETOOTH ADDRESS refusal: {error}\n"));
+            }
+        }
+        Some(lent)
     }
 
     /// Move the stores on without waiting.

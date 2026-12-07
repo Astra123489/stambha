@@ -626,7 +626,7 @@ impl Bridge {
 
     /// Opcodes the shadow answered Unknown HCI Command that were not taken
     /// before, each once.
-    pub fn take_unknown(&mut self) -> Vec<u16> {
+    pub fn take_unknown(&mut self) -> Vec<super::model::Unknown> {
         self.shadow.take_unknown()
     }
 

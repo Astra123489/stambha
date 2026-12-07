@@ -1094,7 +1094,7 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
     let Storage {
         backing,
         source,
-        host_nor,
+        mut host_nor,
         nor_image,
         sep_state,
         board_flash,
@@ -1271,6 +1271,13 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
     cpu.state.x[0] = x0;
     let now = stela_engine::machine::Host::counter(&mut bare);
     hardware_step("place-devices");
+    let lent_bluetooth = host_bluetooth
+        .as_ref()
+        .and_then(bluetooth::HostBluetooth::lent_address);
+    let last_bluetooth = match host_nor.as_mut() {
+        Some(nor) => nor.bluetooth_address(lent_bluetooth),
+        None => lent_bluetooth,
+    };
     let Placed {
         mut devices,
         restore_usb,
@@ -1288,7 +1295,9 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
             rtc_anchor: host_nor.as_ref().and_then(nor::HostNor::loaded_anchor),
             usb_disks,
             guest_mac: guest_network.as_ref().map(network::GuestNetwork::mac),
-            guest_bluetooth: host_bluetooth.as_ref().map(bluetooth::HostBluetooth::kind),
+            guest_bluetooth: host_bluetooth
+                .as_ref()
+                .map(|bluetooth| bluetooth.kind(last_bluetooth)),
             // As the disk-port count below reads it: only with host input.
             guest_trackpad: options
                 .guest_trackpad()
