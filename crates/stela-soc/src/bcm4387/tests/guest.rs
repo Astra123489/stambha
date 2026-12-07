@@ -529,7 +529,7 @@ fn a_joined_guest_follows_the_stations_link_roams_and_losses() {
     turn.join = Some(&joined);
     let _ = host.serve(&turn);
     assert!(host.chip.linked());
-    assert_eq!(kinds(&host.events()).last(), Some(&(0, 0, 0)));
+    assert_eq!(kinds(&host.events()).last(), Some(&(46, 6, 0)));
     assert_eq!(host.ioctl(52, &[0; 4], 0).0, 0);
     assert!(host.serve(&turn).is_empty());
     assert!(!host.chip.linked());
@@ -567,4 +567,79 @@ fn an_escan_abort_ends_the_waiting_scan_and_starts_none() {
     assert!(log.contains("WLAN scan 7 aborted"), "{log}");
     assert!(!log.contains("WLAN scan 7 complete"), "{log}");
     assert!(!log.contains("sync 8"), "{log}");
+}
+
+/// Boot 47's order after the setup, then the join macOS never got to: AWDL
+/// is refused, the chip is reset and started again, and an open network is
+/// joined by the BSSID macOS named though the station is on another of its
+/// BSSs, with the keyed event that ends macOS's join, and left with the
+/// link-down it waits for.
+#[test]
+fn boot_47s_order_reaches_a_join_and_a_leave() {
+    const NAMED: [u8; 6] = [0x10, 1, 1, 1, 1, 1];
+    let mut host = started();
+    let cap = host.ioctl(262, b"cap\0", 0x404).1;
+    assert!(String::from_utf8_lossy(&cap).contains(" evt_ext"));
+    assert_eq!(host.ioctl(2, &[], 0).0, 0);
+    assert_eq!(host.ioctl(263, b"nolinkup\0\0\0\0\0", 0).0, 0);
+    let mut awdl = b"awdl_if\0".to_vec();
+    awdl.resize(28, 0);
+    assert_eq!(host.ioctl(263, &awdl, 0).0, -23);
+    assert!(host.events().is_empty());
+    crate::apcie::function::Function::reset(&mut host.chip);
+
+    let mut host = started();
+    assert_eq!(host.ioctl(2, &[], 0).0, 0);
+    let home = around().remove(0);
+    let list = [home.clone()];
+    host.escan(3);
+    let _ = host.serve(&view(0, &list, 1));
+    assert_eq!(kinds(&host.events()), [(69, 8, 0), (69, 0, 0)]);
+    let mut ssid = vec![0u8; 0x48];
+    ssid[0] = 4;
+    ssid[4..8].copy_from_slice(b"Home");
+    ssid[0x2a] = 1;
+    ssid[0x32..0x38].copy_from_slice(&NAMED);
+    assert_eq!(host.ioctl(26, &ssid, 0).0, 0);
+    let commands = host.serve(&view(1, &list, 1));
+    assert!(matches!(
+        &commands[..],
+        [HostCommand::Join {
+            secret: Secret::Open,
+            ..
+        }]
+    ));
+    let outcome = Join::Joined {
+        ssid: b"Home".to_vec(),
+    };
+    let on = HostView {
+        carrier: true,
+        association: Some(&home),
+        join: Some(&outcome),
+        ..view(2, &list, 1)
+    };
+    let _ = host.serve(&on);
+    assert_eq!(
+        kinds(&host.events()),
+        [(3, 0, 0), (7, 0, 0), (16, 0, 0), (0, 0, 0), (46, 6, 0)]
+    );
+    assert_eq!(host.ioctl(23, &[], 6), (0, NAMED.to_vec()));
+    let on = HostView { join: None, ..on };
+    let _ = host.serve(&on);
+    assert!(host.events().is_empty(), "no roam to where it already is");
+    assert_eq!(host.ioctl(52, &[0; 12], 0).0, 0);
+    let _ = host.serve(&HostView {
+        now_ms: 2_000,
+        ..on
+    });
+    let log = host.chip.take_trace().concat();
+    assert!(
+        log.contains("ioctl 26; event 3/0/0/0; event 7/0/0/0; event 16/0/0/1;"),
+        "{log}"
+    );
+    assert!(
+        log.contains("event 16/0/0/0; ioctl 52;"),
+        "link down: {log}"
+    );
+    assert!(!log.contains("Home"), "names and statuses only");
 }

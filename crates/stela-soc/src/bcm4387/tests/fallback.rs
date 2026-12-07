@@ -4,8 +4,8 @@
 use super::guest::{started, view};
 use super::*;
 use crate::bcm4387::host::{
-    BRING_UP_MS, DRIVER_START_MS, FIRMWARE_START_MS, MAX_RESETS, Progress, STALL_MS, STEADY_MS,
-    UNUSED_MS, Watch,
+    BRING_UP_MS, DRIVER_START_MS, FIRMWARE_START_MS, MAX_RESETS, Progress, REFUSED_MS, STALL_MS,
+    STEADY_MS, UNUSED_MS, Watch,
 };
 
 fn progress(touched: bool, booted: bool, up: bool, stalled: bool) -> Progress {
@@ -226,8 +226,9 @@ fn resets_count_until_the_interface_stays_up() {
     assert!(!host.chip.active());
 }
 
-/// Memory the model cannot reach through the DART is its own refusal: the
-/// chip falls back and the machine's service goes on.
+/// Memory the model cannot reach through the DART is its own refusal: one
+/// that passes (boot 47's, right after a reset) costs nothing, one that
+/// lasts makes the chip fall back, and the machine's service goes on.
 #[test]
 fn a_refused_dma_falls_back_and_the_service_goes_on() {
     struct Refusing;
@@ -240,9 +241,18 @@ fn a_refused_dma_falls_back_and_the_service_goes_on() {
         }
     }
     let mut host = started();
-    host.control(&[0x09; 40]);
     host.w0(0x2a20, 0);
     assert!(host.chip.service(&mut Refusing).is_ok());
+    assert!(host.chip.active());
+    let _ = host.serve(&view(0, &[], 0));
+    let _ = host.serve(&view(2 * REFUSED_MS, &[], 0));
+    assert!(host.chip.active(), "it passed");
+    host.w0(0x2a20, 0);
+    for now_ms in [2 * REFUSED_MS, 3 * REFUSED_MS] {
+        assert!(host.chip.pending(), "tried again");
+        assert!(host.chip.service(&mut Refusing).is_ok());
+        let _ = host.chip.serve(&view(now_ms, &[], 0));
+    }
     assert!(!host.chip.active());
     assert!(host.chip.fallback().unwrap().contains("refused"));
 }

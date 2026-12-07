@@ -52,6 +52,9 @@ fn from_disk(
     // (osfmk/kern/startup.h), converted to ticks only when overridden.
     // System sleep is not modeled, so `noidle` stops the idle timer that
     // would ask for it.
+    // `bcom.feature.flags` 4 is the Wi-Fi driver's "no AWDL" (its feature
+    // bit 2, `AppleBCMWLANCore::getCARD_CAPABILITIES`), which the modeled
+    // chip does not have (`stela_soc::bcm4387`); nothing else reads it.
     // The guest's Bluetooth controller is a USB function on the native hub
     // (`stela_soc::usb::hci`), so the tree says the board's Bluetooth is on
     // USB: `/arm-io/bluetooth` `transport-encoding` 0, where J473's says 7
@@ -64,7 +67,8 @@ fn from_disk(
         ecid: options.ecid,
         boot_command: options.boot_command,
         boot_args: format!(
-            "-v serial=3 serial-device-name=uart0 ml-timeout-debug-ack={} noidle=1",
+            "-v serial=3 serial-device-name=uart0 ml-timeout-debug-ack={} noidle=1 \
+             bcom.feature.flags=0x4",
             stela_boot_core::guest_timeouts::picoseconds(DEBUG_ACK_SECONDS)
         ),
         ..boot_bundle::Options::default()

@@ -209,6 +209,12 @@ pub const STALL_MS: u64 = 120_000;
 /// macOS attached scans at once, and one it could not attach (boot 46)
 /// would leave the user without a network.
 pub const UNUSED_MS: u64 = 60_000;
+/// How long a refusal of the model's (a DMA address with no mapping) may
+/// last before the chip falls back for it.
+pub const REFUSED_MS: u64 = 5_000;
+/// How often the boot log gets a line of what macOS's driver and the chip
+/// said to each other.
+pub const ACTIVITY_MS: u64 = 1_000;
 /// How many chip resets (PERST#, a link down or a Function Level Reset)
 /// macOS may make without the interface staying up ([`STEADY_MS`]) before
 /// the chip counts as failing in a loop. A driver's start makes one or two
