@@ -1104,3 +1104,71 @@ fn a_join_never_uses_an_earlier_networks_key() {
     assert!(host.serve(&view(5, &networks, 1)).is_empty());
     assert!(kinds(&host.events()).contains(&(0, 1, 0)), "refused");
 }
+
+/// Wi-Fi off and on in macOS's menu: macOS leaves the network, the driver
+/// quiesces without touching the chip's power (`powerOff`, DriverKit driver
+/// 0x100148778), and on, asks what `powerOn` (0x100234810) asks, scans and
+/// joins by itself. No answer is one it resets the chip for
+/// (`Host::ioctl`), and the chip never was.
+#[test]
+fn wifi_off_and_on_again_rejoins_without_a_reset() {
+    let mut host = joined_home();
+    let networks = around();
+    assert_eq!(host.ioctl(52, &[0; 12], 12).0, 0);
+    for set in [&b"event_msgs"[..], b"txcapstate", b"scanmac", b"ecounters"] {
+        let input = [set, &[0; 5]].concat();
+        assert_eq!(host.ioctl(263, &input, input.len() as u16).0, 0);
+    }
+    let _ = host.serve(&view(1_000, &networks, 1));
+    assert!(!host.chip.linked());
+    for get in [
+        &b"mpc_dur"[..],
+        b"pm_dur",
+        b"bus:wakeup_data",
+        b"spmi_scan_fwd",
+    ] {
+        assert_eq!(host.get(get, 16).0, -23);
+    }
+    assert_eq!(host.ioctl(127, &[0; 10], 12).0, 0);
+    assert_eq!(host.ioctl(83, &[], 4).0, 0);
+    assert_eq!(host.ioctl(263, b"nolinkup\0\0\0\0\0", 13).0, 0);
+    host.escan(2);
+    let _ = host.serve(&view(30_000, &networks, 1));
+    let _ = host.events();
+    host.key(4, 0x80, Some(b"correct horse"));
+    host.join(b"Home");
+    let joined = Join::Joined {
+        ssid: b"Home".to_vec(),
+    };
+    let mut up = view(30_010, &networks, 1);
+    up.carrier = true;
+    up.association = Some(&networks[0]);
+    assert_eq!(host.serve(&up).len(), 1);
+    up.join = Some(&joined);
+    let _ = host.serve(&up);
+    assert!(host.chip.linked());
+    assert_eq!(host.chip.resets, 0);
+}
+
+/// A join the station has not ended ends for macOS before its own 17 s,
+/// and one that ends later brings no link up.
+#[test]
+fn a_slow_join_times_out_before_macos_gives_it_up() {
+    const { assert!(JOIN_WAIT_MS < 17_000) };
+    let mut host = started();
+    let networks = around();
+    host.key(4, 0x80, Some(b"correct horse"));
+    host.join(b"Home");
+    let _ = host.serve(&view(0, &networks, 1));
+    let _ = host.serve(&view(JOIN_WAIT_MS, &networks, 1));
+    assert_eq!(kinds(&host.events()), [(0, 2, 0)]);
+    let joined = Join::Joined {
+        ssid: b"Home".to_vec(),
+    };
+    let mut late = view(JOIN_WAIT_MS + 1, &networks, 1);
+    late.carrier = true;
+    late.association = Some(&networks[0]);
+    late.join = Some(&joined);
+    let _ = host.serve(&late);
+    assert!(!host.chip.linked());
+}

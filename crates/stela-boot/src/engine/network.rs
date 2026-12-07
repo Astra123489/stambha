@@ -1328,6 +1328,12 @@ impl GuestNetwork {
                                 self.link.device.location(),
                                 if taken { "joining" } else { "refused" }
                             ));
+                            // An adapter that joins nothing, a wired one
+                            // macOS moved to, says so at once.
+                            if !taken {
+                                self.wifi.join =
+                                    Some(stela_drivers::net::Join::Failed { ssid: ssid.clone() });
+                            }
                             true
                         }
                         None => false,

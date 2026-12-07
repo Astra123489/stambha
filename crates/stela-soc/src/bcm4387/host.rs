@@ -50,10 +50,11 @@ use zeroize::Zeroizing;
 pub const SCAN_WAIT_MS: u64 = 8_000;
 /// The shortest gap between two scans the chip asks of the station.
 pub const HOST_SCAN_MS: u64 = 10_000;
-/// The longest a guest's join waits for the station's outcome: a scan, an
-/// SAE exchange, the association and the 4-way handshake each within the
-/// keeper's own bounds, with room.
-pub const JOIN_WAIT_MS: u64 = 60_000;
+/// The longest a guest's join waits for the station's outcome. macOS gives
+/// a join 17 s (`WCLJoinManager::getJoinTimeOut`), and a link that comes up
+/// after that is one it leaves, so it hears of the timeout before. The
+/// station goes on with the network: macOS's next try finds it joined.
+pub const JOIN_WAIT_MS: u64 = 15_000;
 /// How long the guest stays joined while the station has lost the network,
 /// as a firmware's own roam rides out a beacon loss: the station's keeper
 /// joins again by itself (a 100 ms pause, its scan, its join and handshake),
