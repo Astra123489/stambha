@@ -713,3 +713,214 @@ fn boot_47s_order_reaches_a_join_and_a_leave() {
     );
     assert!(!log.contains("Home"), "names and statuses only");
 }
+
+impl Host {
+    /// An iovar's value as Apple's driver takes it: `bytes` of it, with the
+    /// name's length asked for too.
+    fn get(&mut self, name: &[u8], bytes: usize) -> (i16, Vec<u8>) {
+        let output = (bytes + name.len() + 1).next_multiple_of(4);
+        let input = [name, &[0]].concat();
+        let (status, answer) = self.ioctl(262, &input, output as u16);
+        assert!(status != 0 || answer.len() > bytes + name.len());
+        (status, answer)
+    }
+
+    /// What macOS reads once its link is up, each with the length its
+    /// driver wants, or it leaves (`getExtendedBssInfo`, boot 51), and the
+    /// first frame each way on flow ring `flow`.
+    fn use_network(&mut self, flow: u16, akm: u8) {
+        let (status, rates) = self.ioctl(114, &[], 20);
+        assert_eq!((status, rates.len()), (0, 20));
+        assert!((1..=16).contains(&rates[0]));
+        let (status, set) = self.get(b"cur_rateset", 0x34);
+        assert_eq!((status, &set[..4]), (0, &rates[..4]));
+        let (status, rsn) = self.get(b"wpaie", 0x101);
+        assert_eq!((status, rsn[0], rsn[1], rsn[19]), (0, 48, 20, akm));
+        assert_eq!(self.ioctl(136, &1932u32.to_le_bytes(), 1932).1.len(), 1932);
+        assert_eq!(self.ioctl(77, &[], 4), (0, vec![1, 0, 0, 0]));
+        assert_eq!(self.get(b"chanspec", 16).1[..2], 0xd02cu16.to_le_bytes());
+        for (name, bytes) in [(&b"nrate"[..], 4), (b"wme_ac_sta", 16), (b"vndr_ie", 4)] {
+            assert_eq!(self.get(name, bytes).0, 0);
+        }
+        // The frames counted grow with each reading, traffic or not.
+        let frames = |host: &mut Self| {
+            let (status, info) = host.get(b"sta_info", 0x108);
+            assert_eq!((status, info[0]), (0, 4));
+            u32::from_le_bytes(info[0x58..0x5c].try_into().unwrap())
+        };
+        let before = frames(self);
+        assert!(frames(self) > before);
+
+        let mut create = vec![0u8; 40];
+        create[0] = 0x03;
+        create[22..24].copy_from_slice(&flow.to_le_bytes());
+        create[28..30].copy_from_slice(&16u16.to_le_bytes());
+        create[30..32].copy_from_slice(&48u16.to_le_bytes());
+        create[32..40].copy_from_slice(&FLOW.to_le_bytes());
+        self.control(&create);
+        self.doorbell();
+        let created = self.completions(0);
+        assert!(created.iter().any(|item| item[0] == 0x04
+            && item[8..10] == [0, 0]
+            && item[10..12] == flow.to_le_bytes()));
+        // ARP in LLC and SNAP form, as the driver may write it.
+        let payload = [&[0xaa, 0xaa, 3, 0, 0, 0, 8, 6][..], &[0x11; 28]].concat();
+        self.put(TX_DATA, &payload);
+        let mut post = vec![0u8; 48];
+        post[0] = 0x0f;
+        post[4..8].copy_from_slice(&0x0003_0009u32.to_le_bytes());
+        post[8..14].fill(0xff);
+        post[14..20].copy_from_slice(&MAC);
+        post[20..22].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        post[32..40].copy_from_slice(&TX_DATA.to_le_bytes());
+        post[42..44].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        self.submit(usize::from(flow), FLOW, 16, 48, &post);
+        self.doorbell();
+        let sent = self.chip.take_frame().unwrap();
+        assert_eq!((&sent[12..14], sent.len()), (&[8, 6][..], 14 + 28));
+        let status = self.completions(1);
+        assert_eq!((status[0][0], &status[0][14..16]), (0x10, &[0, 0][..]));
+        assert_eq!(status[0][4..8], 0x0003_0009u32.to_le_bytes());
+
+        let mut post = vec![0u8; 32];
+        post[0] = 0x11;
+        post[4..8].copy_from_slice(&5u32.to_le_bytes());
+        post[10..12].copy_from_slice(&2048u16.to_le_bytes());
+        post[24..32].copy_from_slice(&RX.to_le_bytes());
+        self.submit(1, RINGS[1], ITEMS[1].0, 32, &post);
+        self.doorbell();
+        assert!(self.chip.deliver(&[0xff; 60]));
+        self.chip.service(&mut self.memory).unwrap();
+        let landed = self.completions(2);
+        assert_eq!((landed[0][0], landed[0][14]), (0x12, 60));
+        assert_eq!(frames(self), before + 3, "two readings and a frame");
+
+        let mut delete = vec![0u8; 40];
+        delete[0] = 0x05;
+        delete[8..10].copy_from_slice(&flow.to_le_bytes());
+        self.control(&delete);
+        self.doorbell();
+        assert!(self.completions(0).iter().any(|item| item[0] == 0x06));
+    }
+}
+
+/// Boot 51's join, whole: macOS joins a WPA3 network, reads its rates,
+/// sends and receives, leaves and joins again. The disassociation's buffer
+/// comes back, without which the driver resets the chip.
+#[test]
+fn a_network_is_joined_used_left_and_joined_again() {
+    let mut host = started();
+    let networks = around();
+    let home = networks[1].clone();
+    let joined = Join::Joined {
+        ssid: b"Home".to_vec(),
+    };
+    let _ = host.serve(&view(0, &networks, 1));
+    assert_eq!(host.get(b"sta_info", 0x108).0, -17, "not joined");
+    for (turn, flow) in [(1_000, 3), (90_000, 4)] {
+        host.key(4, 0x4_0000, Some(b"correct horse"));
+        host.join(b"Home");
+        let mut up = view(turn, &networks, 1);
+        assert_eq!(host.serve(&up).len(), 1);
+        up.carrier = true;
+        up.association = Some(&home);
+        up.join = Some(&joined);
+        let _ = host.serve(&up);
+        assert!(host.chip.linked());
+        assert_eq!(host.events().len(), 5);
+        host.use_network(flow, 8);
+        let leave = [8, 0, 0, 0, 0xa0, 0, 0, 0, 0, 2, 0, 0];
+        assert_eq!(host.ioctl(52, &leave, 12), (0, leave.to_vec()));
+        up.join = None;
+        let _ = host.serve(&up);
+        assert!(!host.chip.linked());
+    }
+    assert!(host.chip.active());
+}
+
+/// The first flow ring Apple's driver makes is past its debug ring, 2:
+/// the submission rings the chip has less its flow rings.
+#[test]
+fn flow_rings_start_past_the_debug_ring() {
+    let mut host = Host::new();
+    let shared = host.boot();
+    let info = host.r2(shared + 0x30);
+    let limits = host.r2(info + 0x34);
+    assert_eq!((limits >> 16) - (limits & 0xffff), 3);
+}
+
+/// The chip holds the 512 receive buffers it said it takes and leaves the
+/// rest on the ring; a frame that uses one makes room for the next, with no
+/// doorbell.
+#[test]
+fn receive_buffers_past_the_chip_s_own_stay_on_the_ring() {
+    let mut host = joined_home();
+    let post = |host: &mut Host, id: u32| {
+        let mut post = vec![0u8; 32];
+        post[0] = 0x11;
+        post[4..8].copy_from_slice(&id.to_le_bytes());
+        post[10..12].copy_from_slice(&2048u16.to_le_bytes());
+        post[24..32].copy_from_slice(&RX.to_le_bytes());
+        host.submit(1, RINGS[1], ITEMS[1].0, 32, &post);
+    };
+    for part in 0..4 {
+        for id in 0..128 {
+            post(&mut host, part * 128 + id);
+        }
+        host.doorbell();
+    }
+    for id in 512..520 {
+        post(&mut host, id);
+    }
+    host.doorbell();
+    // Two laps of the ring taken, eight items left.
+    assert_eq!(host.host32(H2D_R + 4), 0);
+    for _ in 0..9 {
+        assert!(host.chip.deliver(&[0xff; 60]));
+    }
+    host.chip.service(&mut host.memory).unwrap();
+    assert_eq!(host.completions(2).len(), 9);
+    assert_eq!(host.host32(H2D_R + 4), 8);
+}
+
+/// A flow ring with the debug ring's ID is refused.
+#[test]
+fn a_flow_ring_never_takes_a_live_ring_s_id() {
+    let mut host = started();
+    let mut create = vec![0u8; 40];
+    create[0] = 0x1b;
+    create[8..10].copy_from_slice(&2u16.to_le_bytes());
+    create[16..24].copy_from_slice(&FLOW.to_le_bytes());
+    create[24..26].copy_from_slice(&64u16.to_le_bytes());
+    create[26..28].copy_from_slice(&40u16.to_le_bytes());
+    host.control(&create);
+    let mut flow = vec![0u8; 40];
+    flow[0] = 0x03;
+    flow[22..24].copy_from_slice(&2u16.to_le_bytes());
+    flow[28..30].copy_from_slice(&256u16.to_le_bytes());
+    flow[30..32].copy_from_slice(&48u16.to_le_bytes());
+    host.control(&flow);
+    host.doorbell();
+    let answers = host.completions(0);
+    let refused = answers.iter().find(|item| item[0] == 0x04).unwrap();
+    assert_eq!(refused[8..12], [1, 0, 2, 0]);
+}
+
+fn joined_home() -> Host {
+    let mut host = started();
+    let networks = around();
+    let joined = Join::Joined {
+        ssid: b"Home".to_vec(),
+    };
+    host.key(4, 0x80, Some(b"correct horse"));
+    host.join(b"Home");
+    let _ = host.serve(&view(0, &networks, 1));
+    let mut up = view(1, &networks, 1);
+    up.carrier = true;
+    up.association = Some(&networks[0]);
+    up.join = Some(&joined);
+    let _ = host.serve(&up);
+    assert!(host.chip.linked());
+    let _ = host.events();
+    host
+}
