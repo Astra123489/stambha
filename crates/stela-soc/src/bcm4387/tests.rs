@@ -201,10 +201,16 @@ impl Host {
 
     /// Completions the dongle wrote on D2H ring `index` since the last call.
     fn completions(&mut self, index: usize) -> Vec<Vec<u8>> {
+        self.completions_up_to(index, usize::MAX)
+    }
+
+    /// The first `most` of them, the rest left on the ring.
+    fn completions_up_to(&mut self, index: usize, most: usize) -> Vec<Vec<u8>> {
         let (items, bytes) = ITEMS[2 + index];
         let write = self.host32(D2H_W + 4 * index as u64) as u16;
+        assert!(write < items, "Apple's driver panics: Invalid index");
         let mut out = Vec::new();
-        while self.d2h_read[index] != write {
+        while self.d2h_read[index] != write && out.len() < most {
             let mut item = vec![0u8; usize::from(bytes)];
             let at = RINGS[2 + index] + u64::from(self.d2h_read[index]) * u64::from(bytes);
             self.memory.read(at, &mut item).unwrap();

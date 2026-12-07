@@ -1053,6 +1053,20 @@ fn driver_crashed(crashes: u32) {
             fault.pc, fault.lr, fault.address, fault.syndrome, fault.frames
         ));
     }
+    match stela_engine::machine::engine::user_faults::take_abort() {
+        Some(abort) => output::arguments(format_args!(
+            "WIFI NATIVE driver ended itself by system call {} ({:#x}, {:#x}) lr={:#x} frames={:x?}: {}\n",
+            abort.call,
+            abort.arguments[0],
+            abort.arguments[1],
+            abort.lr,
+            abort.frames,
+            abort.reason
+        )),
+        None => output::arguments(format_args!(
+            "WIFI NATIVE driver made no system call that ends it\n"
+        )),
+    }
 }
 
 /// The guest console's panic and quiet watch (`guest_watch`), fed the lines

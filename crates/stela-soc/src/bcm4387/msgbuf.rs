@@ -1734,7 +1734,10 @@ impl Dongle {
         let mut blocked = [false; 8];
         let mut kept = VecDeque::new();
         while let Some((index, mut message)) = self.outbox.pop_front() {
-            if blocked[index] {
+            // A deleted flow ring's frames have their statuses on the ring
+            // before the answer: the host frees the ring with it.
+            if blocked[index] || message[0] == kind::FLOW_RING_DELETE_CMPLT && blocked[D2H_TX] {
+                blocked[index] = true;
                 kept.push_back((index, message));
                 continue;
             }

@@ -4,6 +4,7 @@ use super::*;
 use crate::bcm4387::host::{
     Credential, HOST_SCAN_MS, HostCommand, HostView, JOIN_WAIT_MS, RECONNECT_GRACE_MS, SCAN_WAIT_MS,
 };
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use stela_drivers::net::Join;
 use stela_drivers::net::Mac;
 use stela_drivers::net::wifi::network::Secret;
@@ -1171,4 +1172,276 @@ fn a_slow_join_times_out_before_macos_gives_it_up() {
     late.join = Some(&joined);
     let _ = host.serve(&late);
     assert!(!host.chip.linked());
+}
+
+/// A host that checks each completion as Apple's driver does, which panics
+/// at an index past a ring and at a completion it cannot match: every
+/// request ID is one it posted and completes once (IDs are used again, 0
+/// among them), every item has its lap's phase, and a frame lies whole in
+/// its buffer. It looks at its rings only when the chip interrupted it,
+/// often late and not to their end.
+struct Checked {
+    host: Host,
+    seed: u64,
+    /// The flow ring in use, `None` while its deletion waits.
+    flow: Option<u16>,
+    next_flow: u16,
+    tx_free: Vec<u32>,
+    /// Each frame on a flow ring or its status on the way, by request ID.
+    tx_posted: BTreeMap<u32, u16>,
+    rx_free: Vec<u32>,
+    rx_posted: BTreeSet<u32>,
+    /// The frames given to the chip and not seen yet, in order.
+    down: VecDeque<Vec<u8>>,
+    interrupted: bool,
+    sent: u32,
+    left_chip: u32,
+    dropped: u32,
+    given: u32,
+    statuses: u32,
+    deletions: u32,
+}
+
+const FLOW_ITEMS: u16 = 256;
+const TX_IDS: u32 = 700;
+const RX_IDS: u32 = 768;
+const RX_BYTES: u64 = 0x800;
+const TX_SLOTS: u64 = HOST + 0x40_0000;
+const RX_SLOTS: u64 = HOST + 0x50_0000;
+
+impl Checked {
+    fn new(seed: u64) -> Self {
+        let mut host = joined_home();
+        host.memory
+            .0
+            .resize(0x50_0000 + (RX_IDS * 0x800) as usize, 0);
+        host.flow_ring(3, FLOW_ITEMS);
+        Self {
+            host,
+            seed,
+            flow: Some(3),
+            next_flow: 3,
+            tx_free: (0..TX_IDS).rev().collect(),
+            tx_posted: BTreeMap::new(),
+            rx_free: (0..RX_IDS).rev().collect(),
+            rx_posted: BTreeSet::new(),
+            down: VecDeque::new(),
+            interrupted: true,
+            sent: 0,
+            left_chip: 0,
+            dropped: 0,
+            given: 0,
+            statuses: 0,
+            deletions: 0,
+        }
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        self.seed % limit
+    }
+
+    fn room(&mut self, ring: usize, items: u16) -> u16 {
+        let read = self.host.host32(H2D_R + 4 * ring as u64) as u16;
+        assert!(read < items, "Apple's driver panics: Invalid index");
+        (read + items - self.host.h2d_write[ring] - 1) % items
+    }
+
+    fn post_buffers(&mut self) {
+        for _ in 0..self.room(1, ITEMS[1].0) {
+            let Some(id) = self.rx_free.pop() else { break };
+            let mut post = vec![0u8; 32];
+            post[0] = 0x11;
+            post[4..8].copy_from_slice(&id.to_le_bytes());
+            post[10..12].copy_from_slice(&(RX_BYTES as u16).to_le_bytes());
+            let address = RX_SLOTS + u64::from(id) * RX_BYTES;
+            post[24..32].copy_from_slice(&address.to_le_bytes());
+            self.host.submit(1, RINGS[1], ITEMS[1].0, 32, &post);
+            assert!(self.rx_posted.insert(id));
+        }
+    }
+
+    fn send(&mut self, most: u64) {
+        let Some(flow) = self.flow else { return };
+        let room = u64::from(self.room(usize::from(flow), FLOW_ITEMS));
+        for _ in 0..most.min(room) {
+            let Some(id) = self.tx_free.pop() else { break };
+            let data = TX_SLOTS + u64::from(id) * 64;
+            let mut payload = [0u8; 46];
+            payload[..4].copy_from_slice(&self.sent.to_le_bytes());
+            self.host.put(data, &payload);
+            let mut post = vec![0u8; 48];
+            post[0] = 0x0f;
+            post[4..8].copy_from_slice(&id.to_le_bytes());
+            post[8..14].fill(0xff);
+            post[14..20].copy_from_slice(&MAC);
+            post[20..22].copy_from_slice(&[8, 0]);
+            post[32..40].copy_from_slice(&data.to_le_bytes());
+            post[42..44].copy_from_slice(&46u16.to_le_bytes());
+            self.host
+                .submit(usize::from(flow), FLOW, FLOW_ITEMS, 48, &post);
+            assert_eq!(self.tx_posted.insert(id, flow), None);
+            self.sent += 1;
+        }
+    }
+
+    /// Delete the flow ring, frames on it and all.
+    fn delete(&mut self) {
+        if let Some(flow) = self.flow.take() {
+            let mut delete = vec![0u8; 40];
+            delete[0] = 0x05;
+            delete[8..10].copy_from_slice(&flow.to_le_bytes());
+            self.host.control(&delete);
+        }
+    }
+
+    fn give(&mut self, most: u64) {
+        for _ in 0..most {
+            let mut frame = vec![self.given as u8; 60 + self.below(1455) as usize];
+            frame[..6].copy_from_slice(&MAC);
+            frame[12..14].copy_from_slice(&[8, 0]);
+            frame[14..18].copy_from_slice(&self.given.to_le_bytes());
+            if !self.host.chip.has_room() || !self.host.chip.deliver(&frame) {
+                break;
+            }
+            self.down.push_back(frame);
+            self.given += 1;
+        }
+    }
+
+    /// The host's network takes the guest's frames, in order. Only a
+    /// deleted flow ring's may be missing, those past the chip's backlog.
+    fn carry(&mut self, most: u64) {
+        for _ in 0..most {
+            let Some(frame) = self.host.chip.take_frame() else {
+                break;
+            };
+            let number = u32::from_le_bytes(frame[14..18].try_into().unwrap());
+            assert!(number >= self.left_chip, "{number} again or late");
+            self.dropped += number - self.left_chip;
+            self.left_chip = number + 1;
+            let deleted = self.deletions + u32::from(self.flow.is_none());
+            assert!(self.dropped <= deleted * u32::from(FLOW_ITEMS));
+            assert!(self.dropped == 0 || deleted > 0);
+        }
+    }
+
+    fn service(&mut self, doorbell: bool) {
+        if doorbell {
+            self.host.doorbell();
+        } else if self.host.chip.pending() {
+            self.host.chip.service(&mut self.host.memory).unwrap();
+        }
+        self.interrupted |= self.host.chip.take_message();
+    }
+
+    fn read_rings(&mut self, most: usize) {
+        if !core::mem::take(&mut self.interrupted) {
+            return;
+        }
+        let word = |item: &[u8]| u32::from_le_bytes(item[4..8].try_into().unwrap());
+        let half = |item: &[u8], at: usize| u16::from_le_bytes([item[at], item[at + 1]]);
+        let sent = self.host.completions_up_to(1, most);
+        let received = self.host.completions_up_to(2, most);
+        self.interrupted = sent.len() == most || received.len() == most;
+        for item in sent {
+            assert_eq!(item[0], 0x10);
+            let flow = self.tx_posted.remove(&word(&item));
+            assert_eq!(flow, Some(half(&item, 10)), "status for an unsent frame");
+            self.tx_free.insert(0, word(&item));
+            self.statuses += 1;
+        }
+        for item in received {
+            assert_eq!(item[0], 0x12);
+            let id = word(&item);
+            assert!(self.rx_posted.remove(&id), "a buffer not posted");
+            let (length, offset) = (u64::from(half(&item, 14)), u64::from(half(&item, 16)));
+            assert!(length + offset <= RX_BYTES);
+            let mut frame = vec![0u8; length as usize];
+            let at = RX_SLOTS + u64::from(id) * RX_BYTES + offset;
+            self.host.memory.read(at, &mut frame).unwrap();
+            assert!(Some(frame) == self.down.pop_front(), "another frame");
+            self.rx_free.insert(0, id);
+        }
+        for item in self.host.completions(0) {
+            if item[0] != 0x06 {
+                continue;
+            }
+            // Every frame's status is on the ring before the answer.
+            let flow = half(&item, 10);
+            for item in self.host.completions(1) {
+                assert_eq!(self.tx_posted.remove(&word(&item)), Some(half(&item, 10)));
+                self.tx_free.insert(0, word(&item));
+                self.statuses += 1;
+            }
+            assert!(self.tx_posted.values().all(|&on| on != flow));
+            self.deletions += 1;
+            self.next_flow = if self.next_flow == 6 {
+                3
+            } else {
+                self.next_flow + 1
+            };
+            let flow = self.next_flow;
+            let mut create = vec![0u8; 40];
+            create[0] = 0x03;
+            create[22..24].copy_from_slice(&flow.to_le_bytes());
+            create[28..30].copy_from_slice(&FLOW_ITEMS.to_le_bytes());
+            create[30..32].copy_from_slice(&48u16.to_le_bytes());
+            create[32..40].copy_from_slice(&FLOW.to_le_bytes());
+            self.host.h2d_write[usize::from(flow)] = 0;
+            for indices in [H2D_W, H2D_R] {
+                self.host.put(indices + 4 * u64::from(flow), &[0; 4]);
+            }
+            self.host.control(&create);
+            self.service(true);
+            self.flow = Some(flow);
+        }
+    }
+}
+
+/// A hundred thousand frames each way, every ring many times round, with a
+/// host and a host network that lag, rings left full and flow rings deleted
+/// with frames on them: no completion breaks a rule Apple's driver panics
+/// for, no other frame is lost or
+/// changes place, and no interrupt is missing.
+#[test]
+fn a_hundred_thousand_frames_each_way_keep_the_driver_s_rules() {
+    const FRAMES: u32 = 100_000;
+    let mut guest = Checked::new(0x9e37_79b9_7f4a_7c15);
+    let mut quiet = 0;
+    while guest.statuses < FRAMES || guest.left_chip < FRAMES || guest.given < FRAMES {
+        quiet += 1;
+        assert!(quiet < 200_000, "the data path stalled");
+        let most = guest.below(300);
+        guest.post_buffers();
+        guest.send(most);
+        guest.give(most / 2);
+        if guest.below(150) == 0 {
+            guest.delete();
+        }
+        let doorbell = guest.below(3) != 0;
+        guest.service(doorbell);
+        let carried = guest.below(300);
+        guest.carry(carried);
+        if guest.below(4) != 0 {
+            let most = 1 + guest.below(400) as usize;
+            guest.read_rings(most);
+        }
+    }
+    // Everything on its way arrives, the chip ringing for each part.
+    for _ in 0..200 {
+        guest.post_buffers();
+        guest.service(true);
+        guest.carry(u64::MAX);
+        guest.read_rings(usize::MAX);
+    }
+    assert!(guest.tx_posted.is_empty() && guest.down.is_empty());
+    assert_eq!(guest.statuses, guest.sent);
+    // A last deletion may have dropped the last frames.
+    assert!(guest.left_chip + u32::from(FLOW_ITEMS) > guest.sent);
+    assert!(guest.dropped < FRAMES / 10, "{} dropped", guest.dropped);
+    assert!(guest.deletions > 10, "{}", guest.deletions);
+    assert!(guest.host.chip.active(), "{:?}", guest.host.chip.fallback());
 }

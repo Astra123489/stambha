@@ -1723,8 +1723,14 @@ impl<H: Host, D: Devices> Machine<H, D> {
             successors.extend(successor);
             dynamic_site = dynamic_site.or(dynamic);
             let ending = u32::try_from(instructions).unwrap_or(u32::MAX);
+            let at = physical + (terminal_pc - pc);
+            let mut before = [0; 4];
+            if !at.is_multiple_of(FETCH_PAGE) {
+                self.host.read_ram(at - INSTRUCTION, &mut before);
+            }
+            let words = [u32::from_le_bytes(before), terminal];
             if let Some(exit) =
-                self.complete_transition_natively(code, code_bytes, terminal_pc, terminal, ending)
+                self.complete_transition_natively(code, code_bytes, terminal_pc, words, ending)
             {
                 dynamic_site = dynamic_site.or(Some(exit));
             }
