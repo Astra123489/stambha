@@ -1251,10 +1251,13 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
             .observed
             .iter()
             .position(|known| known.observation.bss().bssid == bss.bssid);
-        let mut latest = bss.clone();
-        if let Some(known) = known {
-            latest.keep_name_of(self.client.observed[known].observation.bss());
-        }
+        let latest = match known {
+            Some(known) => self.client.observed[known]
+                .observation
+                .bss()
+                .followed_by(bss.clone()),
+            None => bss.clone(),
+        };
         let heard = station::Heard {
             observation: Arc::new(association::NativeBssObservation { bss: latest }),
             at: self.clock.now_us(),

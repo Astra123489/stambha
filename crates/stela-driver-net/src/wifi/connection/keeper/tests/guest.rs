@@ -333,6 +333,9 @@ fn a_guest_network_not_in_range_gives_the_preferred_place_back() {
     assert!(keeper.directed, "the scan names the guest's network");
     keeper.poll();
     keeper.poll();
+    assert!(keeper.take_join().is_none(), "one miss is scanned again");
+    assert!(keeper.directed);
+    keeper.poll();
     assert_eq!(
         keeper.take_join(),
         Some(crate::Join::NotInRange {
@@ -380,6 +383,10 @@ fn a_guest_join_that_fails_in_association_is_reported_failed() {
     assert!(keeper.join_network(b"cafe", Secret::Open));
     keeper.network = keeper.candidates[0].0.clone();
     keeper.failed(0, String::from("listed: association refused"));
+    assert!(keeper.take_join().is_none(), "tried once more, at once");
+    assert!(matches!(keeper.state, State::Leaving { at: 0 }));
+    assert_eq!(keeper.failures, 0);
+    keeper.failed(0, String::from("listed: association refused"));
     assert_eq!(
         keeper.take_join(),
         Some(crate::Join::Failed {
@@ -389,4 +396,36 @@ fn a_guest_join_that_fails_in_association_is_reported_failed() {
     assert!(keeper.candidates.is_empty(), "back to scanning only");
     assert!(!keeper.join_network(b"", Secret::Open));
     assert!(!keeper.join_network(&[b'x'; 33], Secret::Open));
+}
+
+/// A BSS an active scan knows by its probe response alone is listened for
+/// on its channel before the join, once; a beacon is joined at once.
+#[test]
+fn a_probe_response_is_followed_by_a_listen_for_the_beacon() {
+    use crate::wifi::scan::result::Kind;
+    let mut response = heard(1, b"cafe", -50, false);
+    response.kind = Kind::ProbeResponse;
+    let mut keeper = listed(saved(b"cafe", Secret::Open), vec![response.clone()]);
+    keeper.choose(0);
+    assert!(keeper.confirming, "the listen was asked for");
+    assert!(keeper.chosen.is_none());
+    keeper.choose(0);
+    assert!(keeper.chosen.is_some(), "no second listen");
+    let mut keeper = listed(
+        saved(b"cafe", Secret::Open),
+        vec![heard(1, b"cafe", -50, false)],
+    );
+    keeper.choose(0);
+    assert!(!keeper.confirming && keeper.chosen.is_some());
+
+    // The beacon stands through a later probe response; a beacon replaces
+    // either.
+    let mut hidden = heard(1, b"", -70, false);
+    hidden.ssid = None;
+    let kept = hidden.followed_by(response.clone());
+    assert_eq!((kept.kind, kept.signal_dbm), (Kind::Beacon, Some(-50)));
+    assert_eq!(kept.ssid.as_deref(), Some(&b"cafe"[..]));
+    let beacon = response.followed_by(hidden);
+    assert_eq!((beacon.kind, beacon.signal_dbm), (Kind::Beacon, Some(-70)));
+    assert_eq!(beacon.ssid.as_deref(), Some(&b"cafe"[..]));
 }
