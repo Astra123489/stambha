@@ -276,6 +276,9 @@ impl Touch {
                 }
             }
             self.send(lift + later, now, 0, &base, out);
+            if let Some(frame) = out.last_mut() {
+                *frame = frame.keep();
+            }
         }
     }
 

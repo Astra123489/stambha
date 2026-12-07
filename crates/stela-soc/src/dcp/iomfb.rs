@@ -111,7 +111,7 @@ use super::Log;
 use super::abi::{self, Fields, IO_RETURN_SUCCESS, Interface, LINK_UNSUPPORTED, Method, Packed};
 use super::avipc::DisplayState;
 use super::compose::{Compose, Composition, Pages};
-use super::host_cursor::{Shared, Tracker};
+use super::host_cursor::{Image, Shared, Tracker};
 use super::link::SHARED_VARIABLES;
 use super::modes::{self, Advertised};
 use super::rpc::{Callback, Service, Step};
@@ -839,6 +839,9 @@ pub struct Methods {
     /// `--host-cursor on`: the pointer's layer shown where the host's
     /// pointer is ([`super::host_cursor`]).
     host_cursor: Option<Tracker>,
+    /// The guest's placements of its pointer whose pixels are still to be
+    /// read ([`Self::look_at_cursor`]), with the counter at each.
+    cursor_seen: Vec<(scanout::Layer, u64)>,
     /// The layer slots the guest's swaps put on screen at the last present,
     /// which [`Self::shown`] holds with the pointer where the host showed
     /// it; `None` before the first.
@@ -1053,6 +1056,7 @@ impl Methods {
             in_place: false,
             compose_stall_reported: false,
             host_cursor: None,
+            cursor_seen: Vec::new(),
             shown_guest: None,
             shown: None,
             unshown: 0,
@@ -1145,6 +1149,23 @@ impl Methods {
     pub(super) fn set_host_cursor(&mut self, shared: &'static Shared) {
         shared.set_screen(self.mode.width, self.mode.height);
         self.host_cursor = Some(Tracker::new(shared));
+    }
+
+    /// Whether the guest placed its pointer since [`Self::look_at_cursor`].
+    pub fn cursor_seen(&self) -> bool {
+        !self.cursor_seen.is_empty()
+    }
+
+    /// Tell the host cursor of the guest's new placements of its pointer,
+    /// with each surface's pixels read through `read` (as
+    /// [`Self::present`]'s).
+    pub fn look_at_cursor(&mut self, read: &mut impl FnMut(u64, &mut [u8]) -> bool) {
+        for (layer, at) in core::mem::take(&mut self.cursor_seen) {
+            if let Some(tracker) = &mut self.host_cursor {
+                let image = pointer_image(&layer.surface, read);
+                tracker.observe_image(&layer, (self.mode.width, self.mode.height), at, image);
+            }
+        }
     }
 
     /// `planes` with the pointer's layer where the host's pointer is, while
@@ -1524,7 +1545,12 @@ impl Methods {
     /// queue the completion of every latched swap, oldest first. A swap is
     /// never completed before the pixels it shows are consumed; a failed
     /// present keeps every swap and the latch for a retry.
-    pub fn present(&mut self, now: u64, read: impl FnMut(u64, &mut [u8]) -> bool) -> Result<()> {
+    pub fn present(
+        &mut self,
+        now: u64,
+        mut read: impl FnMut(u64, &mut [u8]) -> bool,
+    ) -> Result<()> {
+        self.look_at_cursor(&mut read);
         let Some(batch) = self.batch(now) else {
             return Ok(());
         };
@@ -1778,6 +1804,13 @@ impl Methods {
             && before.destination != after.destination
         {
             tracker.shared().drawn(cursor);
+        }
+        if let (Some(tracker), Some(layer), Some(shown)) = (
+            &mut self.host_cursor,
+            &guest[CURSOR_SLOT],
+            &planes[CURSOR_SLOT],
+        ) {
+            tracker.drew(layer, shown, (self.mode.width, self.mode.height));
         }
         self.shown = Some(planes);
         self.shown_guest = Some(guest);
@@ -2869,7 +2902,11 @@ impl Methods {
             && let Some(tracker) = &mut self.host_cursor
             && let Some(layer) = &shown[CURSOR_SLOT]
         {
-            tracker.observe(layer, (self.mode.width, self.mode.height), self.now);
+            if self.cursor_seen.len() == QUEUED_SWAPS {
+                let (layer, at) = self.cursor_seen.remove(0);
+                tracker.observe_image(&layer, (self.mode.width, self.mode.height), at, None);
+            }
+            self.cursor_seen.push((*layer, self.now));
         }
         let mut fenced = submission.fenced();
         self.early_fences.retain(|&(swap, surface)| {
@@ -2975,6 +3012,34 @@ impl Methods {
             });
         }
     }
+}
+
+/// The pixels of a pointer's `surface`, at most 256 each way; `None` for
+/// another surface, one `read` does not reach or one with nothing drawn.
+fn pointer_image(
+    surface: &scanout::Surface,
+    read: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> Option<Image> {
+    let plain = matches!(
+        surface.format,
+        scanout::PixelFormat::Bgra8888 | scanout::PixelFormat::Rgba8888
+    );
+    if !plain || surface.width > 256 || surface.height > 256 {
+        return None;
+    }
+    let mut row = alloc::vec![0; surface.width as usize * 4];
+    let mut pixels = Vec::with_capacity((surface.width * surface.height) as usize);
+    for y in 0..u64::from(surface.height) {
+        let at = surface.iova.checked_add(y * u64::from(surface.stride))?;
+        if !read(at, &mut row) {
+            return None;
+        }
+        pixels.extend(
+            row.chunks_exact(4)
+                .map(|pixel| u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]])),
+        );
+    }
+    Image::new(surface.width as usize, pixels)
 }
 
 /// What each slot shows, bottom to top, over a black background. A layer

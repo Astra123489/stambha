@@ -1883,6 +1883,19 @@ impl AppleDevices {
             }
             self.service_dcp_link(index, cpu, memory, now)?;
             let master = &self.dcp_masters[index];
+            if let Some((surface, stream)) = master.surface
+                && let Some((asc, dart)) = self.bus.pair_mut::<Asc, Dart>(master.asc, surface)
+                && let Some(coprocessor) = asc.firmware_mut::<dcp::Coprocessor>()
+                && coprocessor.cursor_seen()
+            {
+                let mut access = Access::new(cpu, now, &mut self.latch);
+                coprocessor.look_at_cursor(&mut Port {
+                    iommu: dart,
+                    stream,
+                    memory,
+                    access: &mut access,
+                });
+            }
             let mut finished = Ok(false);
             let presenting = self
                 .bus

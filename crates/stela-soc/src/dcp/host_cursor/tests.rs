@@ -272,7 +272,12 @@ fn a_mouse_and_a_touchpad_press_share_the_tablet_buttons() {
     let mut pointer = Pointer::default();
     let mut inputs = vec![Input::MouseButtons(0b010)];
     pointer.convert(shared, &mut inputs, 1, TSC_HZ);
-    assert_eq!(inputs, [Input::Buttons(0b010)]);
+    // A press before any move takes the host's position with it.
+    let middle = Input::Move {
+        x: tablet(1280, 2560),
+        y: tablet(800, 1600),
+    };
+    assert_eq!(inputs, [middle, Input::Buttons(0b010)]);
     touch(
         &mut pointer,
         shared,
