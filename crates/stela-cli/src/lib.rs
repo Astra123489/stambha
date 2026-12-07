@@ -83,7 +83,7 @@ enum CliCommand {
     License,
     /// Display the project SECURITY.md
     Security,
-    /// Display the project LICENSE
+    /// Display the project CONTRIBUTING.md
     Contributing,
     /// Display the project NOTICE
     Notice,
