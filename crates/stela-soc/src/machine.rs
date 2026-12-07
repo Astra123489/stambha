@@ -424,8 +424,10 @@ pub enum UsbBluetooth {
     /// A generic controller whose packets go to one of the host's.
     Host,
     /// Apple's internal USB Bluetooth module, answered by the controller
-    /// model: powered, with no radio, finding nothing.
-    Model,
+    /// model: powered, with no radio, finding nothing. The address, in HCI
+    /// order, is the last lent controller's, which bluetoothd's pairings are
+    /// bound to; without one, the board's model address.
+    Model(Option<[u8; 6]>),
     /// Apple's internal USB Bluetooth module with one of the host's
     /// controllers lent behind it (`crate::usb::hci::bridge`): the model
     /// answers its vendor commands, the host's controller the standard ones

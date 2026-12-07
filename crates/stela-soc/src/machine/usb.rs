@@ -14,7 +14,7 @@ fn bluetooth_function(kind: UsbBluetooth, ecid: u64) -> Hci {
     let address = || crate::usb::hci::model::address(ecid);
     match kind {
         UsbBluetooth::Host => Hci::new(),
-        UsbBluetooth::Model => Hci::modeled(address()),
+        UsbBluetooth::Model(last) => Hci::modeled(last.unwrap_or_else(address)),
         UsbBluetooth::Bridged(chip) => Hci::bridged(chip.unwrap_or_else(address)),
     }
 }
@@ -343,7 +343,7 @@ impl AppleDevices {
 
     /// Opcodes the modeled controller answered Unknown HCI Command, each
     /// once.
-    pub fn bluetooth_unknown(&mut self) -> Vec<u16> {
+    pub fn bluetooth_unknown(&mut self) -> Vec<crate::usb::hci::model::Unknown> {
         self.usb_bluetooth()
             .map(|hci| hci.take_unknown())
             .unwrap_or_default()
@@ -653,9 +653,13 @@ mod tests {
         let chip = [0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x02];
         let bridged = bluetooth_function(UsbBluetooth::Bridged(Some(chip)), ecid);
         assert_eq!(bridged.model_address(), Some(chip));
-        let modeled = bluetooth_function(UsbBluetooth::Model, ecid);
+        let modeled = bluetooth_function(UsbBluetooth::Model(None), ecid);
         assert!(modeled.bridge_counters().is_none());
         assert_eq!(modeled.model_address(), Some(address));
+        // With the last lent controller's address, the model's is that.
+        let modeled = bluetooth_function(UsbBluetooth::Model(Some(chip)), ecid);
+        assert!(modeled.bridge_counters().is_none());
+        assert_eq!(modeled.model_address(), Some(chip));
         let host = bluetooth_function(UsbBluetooth::Host, ecid);
         assert_eq!((host.model_address(), host.bridge_counters()), (None, None));
     }
