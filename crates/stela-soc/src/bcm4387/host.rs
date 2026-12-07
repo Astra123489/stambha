@@ -429,8 +429,10 @@ impl Guest {
                 } => match credential.secret() {
                     Some(secret) if !ssid.is_empty() => {
                         chip.note(format!(
-                            "WLAN join asked of the host station with a {} key\n",
-                            credential.kind()
+                            "WLAN join asked of the host station with a {} key; the network \
+                             offers {}\n",
+                            credential.kind(),
+                            offered(view.scan, &ssid)
                         ));
                         self.join = Some(PendingJoin {
                             ssid: ssid.clone(),
@@ -551,6 +553,73 @@ impl Guest {
             }
         }
     }
+}
+
+/// The key managements the network's access points advertise in their RSN
+/// elements, which is what macOS and the host station each choose from: for
+/// the log, the suite types, with frame protection.
+fn offered(scan: &[Scanned], ssid: &[u8]) -> String {
+    let mut offers: Vec<String> = Vec::new();
+    for bss in scan.iter().filter(|bss| bss.ssid == ssid) {
+        let offer = match element(&bss.elements, 48) {
+            Some(rsn) => rsn_offer(rsn).unwrap_or(String::from("a malformed RSN element")),
+            None if bss.capabilities & 0x10 == 0 => String::from("open"),
+            None => String::from("no RSN element"),
+        };
+        if !offers.contains(&offer) {
+            offers.push(offer);
+        }
+    }
+    match offers.is_empty() {
+        true => String::from("nothing the last scan heard"),
+        false => offers.join(", "),
+    }
+}
+
+/// The contents of the first element `id`.
+fn element(mut elements: &[u8], id: u8) -> Option<&[u8]> {
+    while let [kind, length, rest @ ..] = elements {
+        let value = rest.get(..usize::from(*length))?;
+        if *kind == id {
+            return Some(value);
+        }
+        elements = &rest[value.len()..];
+    }
+    None
+}
+
+fn rsn_offer(rsn: &[u8]) -> Option<String> {
+    // The version and group cipher, then two counted lists of suites.
+    let count = |at: usize| {
+        Some(usize::from(u16::from_le_bytes([
+            *rsn.get(at)?,
+            *rsn.get(at + 1)?,
+        ])))
+    };
+    let akms = 8 + 4 * count(6)?;
+    let end = akms + 2 + 4 * count(akms)?;
+    let types: Vec<String> = rsn
+        .get(akms + 2..end)?
+        .chunks(4)
+        .map(|suite| match suite {
+            [0x00, 0x0f, 0xac, 1 | 5] => String::from("802.1X"),
+            [0x00, 0x0f, 0xac, 2] => String::from("PSK"),
+            [0x00, 0x0f, 0xac, 6] => String::from("PSK-SHA256"),
+            [0x00, 0x0f, 0xac, 8] => String::from("SAE"),
+            [0x00, 0x0f, 0xac, 18] => String::from("OWE"),
+            [.., kind] => format!("type {kind}"),
+            [] => String::new(),
+        })
+        .collect();
+    let protection = match rsn.get(end).map_or(0, |low| low & 0xc0) {
+        0x80 => "optional",
+        0xc0 => "required",
+        _ => "off",
+    };
+    Some(format!(
+        "{} (frame protection {protection})",
+        types.join("+")
+    ))
 }
 
 /// Answer scan `sync_id` with the station's list, the BSS it is joined to

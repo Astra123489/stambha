@@ -1023,3 +1023,84 @@ fn a_heavy_download_is_bounded_and_no_stall() {
     host.chip.service(&mut host.memory).unwrap();
     assert!(!host.chip.dongle.as_mut().unwrap().stalled());
 }
+
+/// Each kind of network: its scan result has the access point's own RSN
+/// element, from which macOS chooses, the key macOS gives goes to the
+/// station, the log says what the network offers, and `wpaie` has the key
+/// management macOS chose.
+#[test]
+fn each_security_type_is_listed_as_advertised_and_joined_with_its_key() {
+    let rsn = |akms: &[u8], protection: u8| {
+        let mut rsn = vec![1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4];
+        rsn.extend_from_slice(&[akms.len() as u8, 0]);
+        for &akm in akms {
+            rsn.extend_from_slice(&[0x00, 0x0f, 0xac, akm]);
+        }
+        rsn.extend_from_slice(&[protection, 0]);
+        [&[48, rsn.len() as u8][..], &rsn].concat()
+    };
+    let cases = [
+        (rsn(&[2], 0), 0x80, Some(2), "PSK (frame protection off)"),
+        (
+            rsn(&[2, 8], 0x80),
+            0x4_0000,
+            Some(8),
+            "PSK+SAE (frame protection optional)",
+        ),
+        (
+            rsn(&[8], 0xc0),
+            0x4_0000,
+            Some(8),
+            "SAE (frame protection required)",
+        ),
+        (Vec::new(), 0, None, "open"),
+    ];
+    for (element, wpa_auth, akm, offers) in cases {
+        let mut network = around()[0].clone();
+        network.elements = [&[0, 4][..], b"Home", &element].concat();
+        network.capabilities = if akm.is_some() { 0x11 } else { 0x01 };
+        let networks = [network];
+        let mut host = started();
+        host.escan(1);
+        let _ = host.serve(&view(0, &networks, 1));
+        assert_eq!(host.events()[0].data[12 + 128..], networks[0].elements);
+        let _ = host.chip.take_trace();
+        match akm {
+            Some(_) => host.key(4, wpa_auth, Some(b"correct horse")),
+            None => host.key(0, 0, None),
+        }
+        host.join(b"Home");
+        let commands = host.serve(&view(1, &networks, 1));
+        let [HostCommand::Join { secret, .. }] = &commands[..] else {
+            panic!("{commands:?}")
+        };
+        assert_eq!(matches!(secret, Secret::Passphrase(_)), akm.is_some());
+        assert_eq!(matches!(secret, Secret::Open), akm.is_none());
+        let log = host.chip.take_trace().concat();
+        assert!(log.contains(&format!("offers {offers}\n")), "{log}");
+        let joined = Join::Joined {
+            ssid: b"Home".to_vec(),
+        };
+        let mut up = view(2, &networks, 1);
+        up.carrier = true;
+        up.association = Some(&networks[0]);
+        up.join = Some(&joined);
+        let _ = host.serve(&up);
+        assert!(host.chip.linked());
+        let _ = host.events();
+        let (status, element) = host.get(b"wpaie", 0x101);
+        assert_eq!((status, element[19]), (0, akm.unwrap_or(0)));
+    }
+}
+
+/// A network macOS gives no key for is refused, whatever key an earlier
+/// join had.
+#[test]
+fn a_join_never_uses_an_earlier_networks_key() {
+    let mut host = joined_home();
+    host.key(4, 0x80, None);
+    host.join(b"Cafe");
+    let networks = around();
+    assert!(host.serve(&view(5, &networks, 1)).is_empty());
+    assert!(kinds(&host.events()).contains(&(0, 1, 0)), "refused");
+}

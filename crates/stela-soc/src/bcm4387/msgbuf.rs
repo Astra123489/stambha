@@ -1473,7 +1473,9 @@ impl Dongle {
         let credential = if self.wsec == 0 && self.wpa_auth == 0 {
             Credential::Open
         } else {
-            self.credential.clone().unwrap_or(Credential::Missing)
+            // Given before each join (`performJoin`), so an earlier
+            // network's is never this one's.
+            self.credential.take().unwrap_or(Credential::Missing)
         };
         self.log.push(format!(
             "WLAN join requested: {} bytes of SSID, {}, wsec {:#x} wpa_auth {:#x}\n",
