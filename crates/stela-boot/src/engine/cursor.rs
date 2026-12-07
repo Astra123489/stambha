@@ -145,7 +145,10 @@ impl Cursor {
 /// placements the hotspot explained; the hotspot, the hotspots taken, the
 /// placements away from the edges it did not explain (the pointer stayed at
 /// the host's position with it) and those the guest held whole on the
-/// screen against an edge (over a Dock at the bottom, say). Every rate is
+/// screen against an edge (over a Dock at the bottom, say); the placements
+/// whose pixels did not tell where the tip is; the presses given, how far
+/// the position of one stood from the pointer last shown at most, and the
+/// jumps of over 50 pixels on screen with no position given. Every rate is
 /// over the whole window, still time included: `drawn` against `given` is
 /// the share of the moves the display showed, at most one a vblank.
 fn host_cursor(wall: u64, tsc_hz: u128) -> Option<String> {
@@ -161,7 +164,8 @@ fn host_cursor(wall: u64, tsc_hz: u128) -> Option<String> {
     Some(alloc::format!(
         "HOST CURSOR given_per_second={} drawn_per_second={} alone_per_second={} \
          guest_moves_per_second={} given_unlocked={} divergence_px={}/{} samples={} locked={} \
-         hotspot={},{} locks={} misses={} edges={} shapes={} warps={}\n",
+         hotspot={},{} locks={} misses={} edges={} shapes={} warps={} \
+         guessed={} clicks={} click_off_px={} jumps={}\n",
         rate(counts.given),
         rate(counts.drawn),
         rate(counts.alone),
@@ -178,5 +182,9 @@ fn host_cursor(wall: u64, tsc_hz: u128) -> Option<String> {
         counts.edges,
         counts.shapes,
         counts.warps,
+        counts.guessed,
+        counts.clicks,
+        counts.clicked_off,
+        counts.jumps,
     ))
 }
