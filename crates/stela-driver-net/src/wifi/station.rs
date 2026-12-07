@@ -829,6 +829,13 @@ impl Station {
             let reason = wire::departure(frame)?;
             return self.remove(Some(Failure::PeerDeparture(reason)));
         }
+        // ieee80211_rx_mgmt drops a management frame no exchange awaits.
+        // While the association is configured (a slower MT7902 takes about
+        // two seconds), the AP's next frame (an action or a repeated
+        // response) is dropped, not taken as a stale join that ends it.
+        if self.phase == Phase::Configuring {
+            return Err(Error::Unsupported("management frame while configuring"));
+        }
         let pending = self.pending.ok_or(Error::Stale)?;
         if !pending.queued {
             return Err(Error::NotQueued);
