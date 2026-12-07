@@ -863,6 +863,26 @@ pub const INTEL_WIFI: &[Recipe] = &[
         "2da92f02418fbde8d8210eb582d9697faa222f8ee2da229e29b8a108ea5c4c5c",
     ),
     intel_wifi(
+        "intel/iwlwifi/iwlwifi-bz-b0-gf-a0-100.ucode",
+        1837584,
+        "9055e8a3605c59bf52122b171fe0888a2be3c0eaaab096cfdd4e71e441dcd429",
+    ),
+    intel_wifi(
+        "intel/iwlwifi/iwlwifi-bz-b0-gf-a0.pnvm",
+        55208,
+        "f9d1db89359af5426d4b912eddbccc29260c98991ea2b5be07154519198f3572",
+    ),
+    intel_wifi(
+        "intel/iwlwifi/iwlwifi-bz-b0-hr-b0-100.ucode",
+        1584768,
+        "e89e6aacde17f7d270a4c7772ef2981ee46fc74638bef1477af02820482c6de0",
+    ),
+    intel_wifi(
+        "intel/iwlwifi/iwlwifi-bz-b0-hr-b0.pnvm",
+        1788,
+        "9c6bfcd07d6e15711eb8e5e7aba83018999c2d65079fe38997641001c0a46eeb",
+    ),
+    intel_wifi(
         "intel/iwlwifi/iwlwifi-gl-c0-fm-c0-c106.ucode",
         2134660,
         "39a016632105fb327ba45f084a9d7f3775f3d238c20830ec9825d1773affde4d",
@@ -1575,8 +1595,15 @@ fn intel_wifi_images(device: u16) -> &'static [&'static str] {
             "iwlwifi-ma-b0-gf-a0-89.ucode",
             "iwlwifi-ma-b0-gf-a0.pnvm",
         ],
-        // Bz MACs.
-        0xa840 | 0x7740 | 0x4d40 => &["iwlwifi-bz-b0-fm-c0-c106.ucode", "iwlwifi-bz-b0-fm-c0.pnvm"],
+        // Bz MACs, with a Wi-Fi 7, AX211 or AX201 radio.
+        0xa840 | 0x7740 | 0x4d40 => &[
+            "iwlwifi-bz-b0-fm-c0-c106.ucode",
+            "iwlwifi-bz-b0-fm-c0.pnvm",
+            "iwlwifi-bz-b0-gf-a0-100.ucode",
+            "iwlwifi-bz-b0-gf-a0.pnvm",
+            "iwlwifi-bz-b0-hr-b0-100.ucode",
+            "iwlwifi-bz-b0-hr-b0.pnvm",
+        ],
         // Sc MACs.
         0xe440 | 0xe340 | 0xd340 | 0x6e70 | 0xd240 => &["iwlwifi-sc-a0-fm-c0-c106.ucode"],
         _ => &[],

@@ -493,7 +493,7 @@ impl<'a, Q: BootIo> RomBoot<'a, Q> {
         if !(16..=maximum).contains(&entries) || !entries.is_power_of_two() {
             return Err(Error::QueueSize);
         }
-        firmware.require_family(family)?;
+        firmware.require_api(profile.firmware_api())?;
         if firmware.phy_sku().is_none() {
             return Err(Error::PhyConfiguration);
         }

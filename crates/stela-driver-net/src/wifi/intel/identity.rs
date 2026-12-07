@@ -276,6 +276,8 @@ fn images(
     const SO: &str = "iwlwifi-so-a0-gf-a0.pnvm";
     const MA: &str = "iwlwifi-ma-b0-gf-a0.pnvm";
     const BZ: &str = "iwlwifi-bz-b0-fm-c0.pnvm";
+    const BZ_GF: &str = "iwlwifi-bz-b0-gf-a0.pnvm";
+    const BZ_HR: &str = "iwlwifi-bz-b0-hr-b0.pnvm";
     const GL: &str = "iwlwifi-gl-c0-fm-c0.pnvm";
     if radio == RF_FM {
         return Some(match (mac, step, radio_step) {
@@ -295,6 +297,8 @@ fn images(
         (MAC_TY, _, RF_GF) => ("iwlwifi-ty-a0-gf-a0-89.ucode", Some(TY)),
         (MAC_SO | MAC_SOF, _, RF_GF) => ("iwlwifi-so-a0-gf-a0-89.ucode", Some(SO)),
         (MAC_MA, STEP_B, RF_GF) => ("iwlwifi-ma-b0-gf-a0-89.ucode", Some(MA)),
+        (MAC_BZ | MAC_BZ_W, STEP_B, RF_GF) => ("iwlwifi-bz-b0-gf-a0-100.ucode", Some(BZ_GF)),
+        (MAC_BZ | MAC_BZ_W, STEP_B, RF_HR2) => ("iwlwifi-bz-b0-hr-b0-100.ucode", Some(BZ_HR)),
         _ => return None,
     })
 }
@@ -394,7 +398,9 @@ impl Profile {
         }
         let fitted = match radio {
             RF_HR2 => mac != MAC_TY,
-            RF_GF => family == Family::Ax210,
+            // A Bz MAC also comes with AX211's radio. Sc's firmware for it
+            // has its PNVM inside the image alone, which nothing here reads.
+            RF_GF => family == Family::Ax210 || matches!(mac, MAC_BZ | MAC_BZ_W),
             RF_FM => family >= Family::Bz,
             _ => false,
         };
@@ -483,6 +489,16 @@ impl Profile {
     }
     pub fn family(&self) -> Family {
         self.family
+    }
+    /// The API this function's firmware has: `iwl_rf_gf` and `iwl_rf_hr` ask
+    /// for 100 on a Bz MAC, which iwlmvm drives with them
+    /// (`iwl_drv_is_wifi7_supported`), and the FM radio for the family's.
+    pub fn firmware_api(&self) -> u32 {
+        if self.family >= Family::Bz && self.radio != Rf::Fm {
+            100
+        } else {
+            self.family.firmware_api()
+        }
     }
     pub fn platform(&self) -> Platform {
         self.platform
@@ -603,6 +619,14 @@ pub const fn device_images(id: u16) -> &'static [&'static str] {
         "iwlwifi-ma-b0-gf-a0-89.ucode",
         "iwlwifi-ma-b0-gf-a0.pnvm",
     ];
+    const BZ: &[&str] = &[
+        "iwlwifi-bz-b0-fm-c0-c106.ucode",
+        "iwlwifi-bz-b0-fm-c0.pnvm",
+        "iwlwifi-bz-b0-gf-a0-100.ucode",
+        "iwlwifi-bz-b0-gf-a0.pnvm",
+        "iwlwifi-bz-b0-hr-b0-100.ucode",
+        "iwlwifi-bz-b0-hr-b0.pnvm",
+    ];
     match id {
         AX200 => &["iwlwifi-cc-a0-77.ucode"],
         AX210 => &["iwlwifi-ty-a0-gf-a0-89.ucode", "iwlwifi-ty-a0-gf-a0.pnvm"],
@@ -610,9 +634,7 @@ pub const fn device_images(id: u16) -> &'static [&'static str] {
         _ => match device(id) {
             Some((Family::Ax200, _)) => QU,
             Some((Family::Ax210, _)) => SO,
-            Some((Family::Bz, _)) => {
-                &["iwlwifi-bz-b0-fm-c0-c106.ucode", "iwlwifi-bz-b0-fm-c0.pnvm"]
-            }
+            Some((Family::Bz, _)) => BZ,
             Some((Family::Sc, _)) => &["iwlwifi-sc-a0-fm-c0-c106.ucode"],
             None => &[],
         },
@@ -697,7 +719,7 @@ pub fn stage<'a>(
         })?;
     let firmware = Firmware::parse(source.bytes())
         .and_then(|fw| {
-            fw.require_family(profile.family)?;
+            fw.require_api(profile.firmware_api())?;
             Ok(fw)
         })
         .map_err(|error| StageError::Firmware { request, error })?;
@@ -994,6 +1016,50 @@ mod tests {
         assert_eq!(hr.family(), gf.family());
         assert_eq!(hr.channel_inventory(), Inventory::Extended);
         assert_eq!(gf.channel_inventory(), Inventory::UltraHighBand);
+    }
+
+    /// mrethan4387's Core Ultra 5 226V (8086:a840, subsystem 8086:0094)
+    /// stopped at `UnsupportedRadio(537972736)`: CSR_HW_RF_ID 0x2010d000, an
+    /// AX211's GF radio with its jacket bit, on a Bz MAC.
+    #[test]
+    fn a_bz_mac_takes_an_ax211s_or_ax201s_radio_with_its_own_api_100_image() {
+        let bz = |radio_id: u32, subsystem_device: u16, step: u32| {
+            Profile::select(Observed {
+                radio_id,
+                silicon: Silicon {
+                    cnv: step << 24 | 0x900,
+                    ..Silicon::default()
+                },
+                ..integrated(BZ_LISTED, 0x460, RF_GF, subsystem_device)
+            })
+        };
+        let gf = bz(537_972_736, 0x0094, STEP_B).unwrap();
+        assert_eq!((gf.family(), gf.radio()), (Family::Bz, Rf::Gf));
+        assert_eq!(gf.firmware_request().name, "iwlwifi-bz-b0-gf-a0-100.ucode");
+        assert_eq!(gf.pnvm_request().unwrap().name, "iwlwifi-bz-b0-gf-a0.pnvm");
+        assert_eq!(gf.firmware_api(), 100);
+        assert_eq!(gf.channel_inventory(), Inventory::UltraHighBand);
+        assert_eq!(gf.eht_limits([0; 3], false), None, "Wi-Fi 6E has no EHT");
+        let hr = bz(RF_HR2 << 12, 0x0094, STEP_B).unwrap();
+        assert_eq!(hr.radio(), Rf::Hr);
+        assert_eq!(hr.firmware_request().name, "iwlwifi-bz-b0-hr-b0-100.ucode");
+        assert_eq!(hr.firmware_api(), 100);
+        assert_eq!(hr.channel_inventory(), Inventory::Extended);
+        let fm = bz(RF_FM << 12 | STEP_C << 8, 0x0094, STEP_B).unwrap();
+        assert_eq!(fm.firmware_api(), 106);
+        // AX411's CDB, a step with no firmware, and an Sc MAC stay refused.
+        assert!(matches!(
+            bz(537_972_736 | CDB, 0x0094, STEP_B),
+            Err(IdentityError::UnsupportedRadio(_))
+        ));
+        assert_eq!(
+            bz(537_972_736, 0x0094, STEP_C),
+            Err(IdentityError::UnsupportedStep(0x460))
+        );
+        assert!(matches!(
+            Profile::select(integrated(0xe440, 0x480, RF_GF, 0x0094)),
+            Err(IdentityError::UnsupportedRadio(_))
+        ));
     }
 
     #[test]
