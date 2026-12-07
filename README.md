@@ -74,6 +74,21 @@ command keeps its original name until the rename to `stambha` lands.
   and many fixes from your logs ([full changelog](https://github.com/garvitsurana271/stambha/releases/tag/v0.6.5))
 - **The next big release:** big speed work, real sleep, and an installer app with a hardware check
 
+## Known limitations
+
+- **WebGL does not work in Safari, and neither does Metal in any sandboxed helper process.** The Metal
+  plugin lives in `/Library/GPUBundles`, which macOS permits for most processes — Safari's own UI process
+  loads it and gets a device. But `com.apple.WebKit.GPU`, the process Safari delegates WebGL to, refuses to
+  map it: `Sandbox: com.apple.WebKit.GPU deny(1) file-map-executable
+  /Library/GPUBundles/StelaGPU.bundle/Contents/MacOS/StelaGPU`. That profile is compiled into Apple's
+  signed WebKit binary, so it cannot be read or changed from outside. `replayd` is refused the same file,
+  so this is every tightly-profiled helper, not WebKit specifically. A page's canvas is created and
+  immediately lost, the page itself stays responsive. Moving the plugin does not help:
+  `/System/Library/Extensions` is read-only, and `/Library/Apple/System/Library/Extensions` is not an
+  overlay of it. This is the same reason `system_profiler SPDisplaysDataType` lists no GPU: it enumerates
+  devices, and enumeration is what needs the plugin.
+- **DaVinci Resolve's timeline renders one frame and then stops**, for the same reason.
+
 ## Contributing
 
 Pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Testing on your hardware and posting a hardware
