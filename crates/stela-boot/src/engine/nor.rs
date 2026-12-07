@@ -80,13 +80,13 @@ pub struct HostNor {
     anchor: Option<AnchorStore>,
     /// The last lent Bluetooth controller's address, when the partition
     /// holds its region.
-    bluetooth: Option<(Box<dyn BlockDevice>, bluetooth_address::Saved)>,
+    bluetooth: Option<bluetooth_address::Opened>,
 }
 
 /// The last lent Bluetooth controller's region ([`bluetooth_address`]), when
 /// the partition holds it and its device reads; otherwise say why there is
 /// none.
-fn open_bluetooth(disk: &Shared) -> Option<(Box<dyn BlockDevice>, bluetooth_address::Saved)> {
+fn open_bluetooth(disk: &Shared) -> Option<bluetooth_address::Opened> {
     match bluetooth_address::open(disk) {
         Ok(Some(opened)) => Some(opened),
         Ok(None) => {

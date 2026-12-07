@@ -51,10 +51,13 @@ pub struct Saved {
     sequence: u64,
 }
 
+/// The region's device and what it holds.
+pub type Opened = (Box<dyn BlockDevice>, Saved);
+
 /// The region on the machine-state partition `disk`, as a device of its own,
 /// and what it holds; `None`, with nothing read or written, for a partition
 /// too small for it.
-pub fn open(disk: &Shared) -> Result<Option<(Box<dyn BlockDevice>, Saved)>, BlockError> {
+pub fn open(disk: &Shared) -> Result<Option<Opened>, BlockError> {
     let whole = disk.whole();
     let block = u64::from(whole.identity().block_size.max(1));
     if whole.identity().blocks.saturating_mul(block) < PARTITION_BYTES {
