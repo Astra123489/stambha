@@ -665,7 +665,10 @@ mod chip_config_tests {
         let bytes = packet.bytes();
         assert_eq!(bytes.len(), 64 + 328);
         // cid, MCU_Q_SET, no ext cid and no ext ack.
-        assert_eq!((bytes[36], bytes[38], bytes[41], bytes[43]), (0xca, 1, 0, 0));
+        assert_eq!(
+            (bytes[36], bytes[38], bytes[41], bytes[43]),
+            (0xca, 1, 0, 0)
+        );
         assert_eq!(bytes[64..72], [0; 8]);
         assert_eq!(&bytes[72..86], b"KeepFullPwr 1 ");
         assert!(!packet.expects_response());
