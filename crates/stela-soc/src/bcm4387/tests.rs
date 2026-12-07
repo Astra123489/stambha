@@ -374,8 +374,12 @@ fn the_drivers_firmware_setup_gets_what_it_ends_without() {
     let (status, list) = host.ioctl(261, &[0x10, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0x410);
     assert_eq!((status, &list[..4]), (0, &[0x10, 4, 0, 0][..]));
     let count = u32::from_le_bytes(list[12..16].try_into().unwrap()) as usize;
-    assert_eq!(list.len(), 16 + 4 * count);
-    assert!(list[16..].chunks(4).any(|country| country == b"IN\0\0"));
+    assert_eq!(list.len(), 0x410, "the whole buffer");
+    assert!(
+        list[16..16 + 4 * count]
+            .chunks(4)
+            .any(|country| country == b"IN\0\0")
+    );
     for setter in [2, 38, 47, 116] {
         assert_eq!(host.ioctl(setter, &[0; 4], 0).0, 0, "ioctl {setter}");
     }
@@ -384,8 +388,13 @@ fn the_drivers_firmware_setup_gets_what_it_ends_without() {
         .chunks(4)
         .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
         .collect();
-    assert_eq!((status, words[0] as usize), (0, words.len() - 1));
-    assert_eq!((words[1], *words.last().unwrap()), (0x1001, 0xd0a5));
+    let count = words[0] as usize;
+    assert_eq!((status, words[1], words[count]), (0, 0x1001, 0xd0a5));
+    // Boot 45: the driver takes the name from the answer's length and wants
+    // 10 bytes of `txcapver` or more; 14 were answered, 5 left.
+    let name = b"txcapver\0";
+    let (status, answer) = host.ioctl(262, name, 9 + 0x200);
+    assert_eq!((status, answer.len() - name.len()), (0, 0x200));
 }
 
 /// What Apple's driver sends beyond brcmfmac's messages is answered: D3

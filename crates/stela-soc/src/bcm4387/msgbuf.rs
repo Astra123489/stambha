@@ -266,6 +266,8 @@ pub struct Dongle {
     pub(super) unanswered: Option<String>,
     /// Logged unknown names and message types.
     unknown: Vec<String>,
+    /// The commands logged so far ([`Self::log_command`]).
+    commands: Vec<String>,
     /// The set iovars' names logged so far ([`SET_NAMES`] at most).
     set_names: Vec<String>,
     pub(super) requests: VecDeque<Request>,
@@ -290,8 +292,9 @@ pub enum JoinFailure {
     Timeout,
 }
 
-/// How many set iovars' names the log names.
+/// How many set iovars' names the log names, and how many commands.
 const SET_NAMES: usize = 256;
+const COMMANDS: usize = 768;
 
 /// Frames the model holds for the guest or the host before it drops more.
 const FRAME_BACKLOG: usize = 256;
@@ -330,6 +333,7 @@ impl Dongle {
             up: false,
             unanswered: None,
             unknown: Vec::new(),
+            commands: Vec::new(),
             set_names: Vec::new(),
             requests: VecDeque::new(),
             transmitted: VecDeque::new(),
@@ -590,6 +594,15 @@ impl Dongle {
                 self.outbox.push_back((D2H_CONTROL, ack));
                 let (status, mut answer) = self.ioctl(command, &data, output);
                 answer.truncate(output);
+                // The firmware returns the whole buffer the host asked for.
+                // Apple's host takes the iovar's name from a get's length
+                // (`AppleBCMWLANCommand::complete`, DriverKit driver
+                // 0x1001ca1f4) and fails what is left under its minimum:
+                // `txcapver`'s is 10 bytes (boot 45, line 5777).
+                if status == 0 && !answer.is_empty() {
+                    answer.resize(output, 0);
+                }
+                self.log_command(command, &data, output, status, answer.len());
                 self.answers
                     .push_back((transaction, command, status, answer));
             }
@@ -736,6 +749,38 @@ impl Dongle {
             }
         }
         Ok(())
+    }
+
+    /// Each kind of command once: its iovar or ioctl, its lengths and its
+    /// status, never its value.
+    fn log_command(
+        &mut self,
+        command: u32,
+        data: &[u8],
+        output: usize,
+        status: i16,
+        answered: usize,
+    ) {
+        let name = match command {
+            ioctl::GET_VAR | ioctl::SET_VAR => {
+                let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+                let verb = if command == ioctl::GET_VAR {
+                    "get"
+                } else {
+                    "set"
+                };
+                format!("{verb} {}", String::from_utf8_lossy(&data[..end]))
+            }
+            _ => format!("ioctl {command}"),
+        };
+        let line = format!("{name} status {status}");
+        if self.commands.len() < COMMANDS && !self.commands.contains(&line) {
+            self.log.push(format!(
+                "WLAN {line}: {} bytes in, {answered} of {output} out\n",
+                data.len()
+            ));
+            self.commands.push(line);
+        }
     }
 
     /// Answer one ioctl: its status and the bytes the host reads back.
@@ -953,12 +998,6 @@ impl Dongle {
                 if let Some(password) = Credential::from_wsec_info(value) {
                     self.credential = Some(password);
                 }
-            }
-            "clmload" | "txcapload" | "calload" => {
-                self.log.push(format!(
-                    "WLAN {name} chunk of {} bytes accepted\n",
-                    value.len()
-                ));
             }
             _ => {}
         }
