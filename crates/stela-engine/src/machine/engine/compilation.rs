@@ -2625,6 +2625,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// handling is timed for.
     pub(super) fn count_device_access(&mut self, physical: u64) {
         self.statistics.device_accesses += 1;
+        self.note_user_access(physical);
         self.device_registers.entry(physical).or_default().accesses += 1;
         self.timed_device = Some(physical);
     }

@@ -107,6 +107,7 @@ mod tags;
 pub mod tier2;
 mod tier2_check;
 mod unprivileged;
+pub mod user_faults;
 mod watch;
 pub use budget::RunBudget;
 

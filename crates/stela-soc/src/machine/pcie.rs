@@ -83,6 +83,15 @@ impl AppleDevices {
                 .map(device, physical, bytes, physical)
                 .map_err(|error| refuse!("PCIe window placement: {error}", ?error))?;
         }
+        // A crash of macOS's Wi-Fi driver is told from the faults of the
+        // process that drives the chip.
+        let wlan = controller.ports.iter().any(|port| {
+            port.endpoint
+                .is_some_and(|endpoint| matches!(endpoint.kind, EndpointKind::Bcm4387))
+        });
+        if wlan && let Some(&(_, cpu, bytes)) = controller.memory.first() {
+            stela_engine::machine::engine::user_faults::watch(cpu, bytes);
+        }
         self.register_power_device(controller.config.0, device, false)?;
         if let Some(Controller::V2(id)) = self.aic
             && let Some(aic) = self.bus.device_mut::<Aic2>(id)

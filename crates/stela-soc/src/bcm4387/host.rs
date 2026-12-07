@@ -28,8 +28,9 @@
 //!
 //! Fallback: [`Watch`] decides when macOS's Wi-Fi driver cannot use the
 //! chip; the chip then stops owning the guest's network, which goes back
-//! to the USB Ethernet bridge (`AppleDevices::network_carrier`), and
-//! refuses joins.
+//! to the USB Ethernet bridge (`AppleDevices::network_carrier`), refuses
+//! joins, lists no networks, and fails the setup of a driver that starts
+//! again, so a driver that crashes cannot crash until macOS panics.
 use super::msgbuf::JoinFailure;
 use super::{Bcm4387, Bss, Request, Scanned};
 use alloc::{format, string::String, vec::Vec};
@@ -71,6 +72,8 @@ pub struct HostView<'a> {
     /// Whether macOS has its USB Ethernet interface up: its network stack
     /// runs.
     pub guest_alive: bool,
+    /// How many times macOS's kernel said its Wi-Fi driver has crashed.
+    pub driver_crashes: u32,
 }
 
 /// What the station is asked to do for the guest.
@@ -220,6 +223,9 @@ pub const ACTIVITY_MS: u64 = 1_000;
 /// the chip counts as failing in a loop. A driver's start makes one or two
 /// (`AppleBCMWLANBusInterfacePCIe::reset` halts the chip with its port off).
 pub const MAX_RESETS: u32 = 3;
+/// How many crashes of its driver the chip falls back after: XNU panics at
+/// the fourth (boot 48).
+pub const MAX_CRASHES: u32 = 2;
 
 /// How far macOS's Wi-Fi driver got with the chip ([`Watch::check`]).
 #[derive(Debug, Clone, Copy, Default)]
@@ -234,6 +240,8 @@ pub struct Progress {
     pub stalled: bool,
     /// The resets since the interface last stayed up.
     pub resets: u32,
+    /// The driver's crashes this boot.
+    pub crashes: u32,
 }
 
 /// The deadlines that decide macOS's Wi-Fi driver cannot use the chip, so
@@ -261,6 +269,12 @@ impl Watch {
     /// Why the chip has failed at `now_ms`, if it has; `guest_alive` is
     /// whether macOS's network runs.
     pub fn check(&mut self, now_ms: u64, guest_alive: bool, progress: Progress) -> Option<String> {
+        if progress.crashes >= MAX_CRASHES {
+            return Some(format!(
+                "macOS's Wi-Fi driver crashed {} times",
+                progress.crashes
+            ));
+        }
         if progress.resets > MAX_RESETS {
             return Some(format!(
                 "macOS's Wi-Fi driver reset the chip {} times",
@@ -535,8 +549,12 @@ impl Guest {
 }
 
 /// Answer scan `sync_id` with the station's list, the BSS it is joined to
-/// among them.
+/// among them; with no network after the fallback.
 fn answer_scan(chip: &mut Bcm4387, sync_id: u16, view: &HostView<'_>) {
+    if chip.failed.is_some() {
+        chip.scan_done(sync_id);
+        return;
+    }
     for heard in view.scan {
         chip.scan_result(sync_id, &Bss::from(heard));
     }

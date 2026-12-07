@@ -73,7 +73,7 @@ use core::{
     arch::x86_64::{__cpuid, __cpuid_count},
     cell::RefCell,
     fmt,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use host::{Config, RamRange};
 use stela_boot_core::{
@@ -1020,10 +1020,39 @@ pub(super) fn write_guest_output(taken: console_lines::Queued, more: impl FnMut(
         writing.write(guest_dropped, more, |fragment| {
             guest_line(fragment);
             session::console_line(&fragment.text);
-            GUEST_WATCH.try_with(|watch| watch.line(now, &fragment.text, fragment.beginning));
+            let crashes = GUEST_WATCH.try_with(|watch| {
+                watch.line(now, &fragment.text, fragment.beginning);
+                watch.driver_crashes()
+            });
+            if let Some(crashes) = crashes
+                && crashes > DRIVER_CRASHES.swap(crashes, Ordering::Relaxed)
+            {
+                driver_crashed(crashes);
+            }
         });
     });
     session::minute();
+}
+
+/// How many times macOS's kernel said its Wi-Fi driver has crashed, for the
+/// chip to stop the crashes before the kernel panics (`network`).
+static DRIVER_CRASHES: AtomicU32 = AtomicU32::new(0);
+
+/// macOS's Wi-Fi driver crashed: where its process last faulted, the crash
+/// last. Addresses as the process had them; the PC of its last access to
+/// the chip is in `IOPCIDevice::MemoryRead32` or a sibling, which gives the
+/// shared cache's slide.
+fn driver_crashed(crashes: u32) {
+    let (access, faults) = stela_engine::machine::engine::user_faults::take();
+    output::arguments(format_args!(
+        "WIFI NATIVE driver crash {crashes}: last chip access at pc={access:#x}, last faults:\n"
+    ));
+    for fault in faults {
+        output::arguments(format_args!(
+            "WIFI NATIVE driver fault pc={:#x} lr={:#x} far={:#x} esr={:#x} frames={:x?}\n",
+            fault.pc, fault.lr, fault.address, fault.syndrome, fault.frames
+        ));
+    }
 }
 
 /// The guest console's panic and quiet watch (`guest_watch`), fed the lines

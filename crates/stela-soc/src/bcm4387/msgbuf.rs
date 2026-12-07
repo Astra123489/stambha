@@ -276,6 +276,9 @@ pub struct Dongle {
     pub(super) up: bool,
     /// A message the model cannot answer, which the chip falls back on.
     pub(super) unanswered: Option<String>,
+    /// The chip fell back ([`super::Bcm4387::fail`]) before this start: the
+    /// driver's setup is to fail ([`Self::setup_refused`]).
+    pub(super) refuse_setup: bool,
     /// Logged unknown names and message types.
     unknown: Vec<String>,
     /// The commands logged so far ([`Self::log_command`]).
@@ -310,6 +313,21 @@ const COMMANDS: usize = 768;
 /// The entries of one activity line, and the lines of one firmware start.
 const ACTIVITY: usize = 48;
 const ACTIVITY_LINES: u32 = 400;
+
+/// The noise floor each BSS is reported with.
+const NOISE_DBM: i16 = -95;
+/// Zero bytes each event's buffer has after its data, counted in the
+/// message's length and not in the event's. Apple's driver copies an event
+/// to the end of a page with a guard page after it (`IO80211CagedBuffer::
+/// copyIn`, IO80211DriverKit 0x1807d24c8), and `processScanResults`
+/// (DriverKit driver 0x1001cce94) copies a result's whole length, its
+/// 12-byte header included, from after that header: with nothing after the
+/// data it read past the page and the driver died of SIGBUS (boot 48).
+const EVENT_TAIL: usize = 256;
+/// What an event's length stays under the buffer the driver posted:
+/// `completeRxEventMsg` (0x1001a0944) drops one whose length and 12 pass
+/// the 2048 bytes it posted 2044 of.
+const EVENT_SPARE: usize = 8;
 
 /// Frames the model holds for the guest or the host before it drops more.
 const FRAME_BACKLOG: usize = 256;
@@ -351,6 +369,7 @@ impl Dongle {
             joined_bss: None,
             up: false,
             unanswered: None,
+            refuse_setup: false,
             unknown: Vec::new(),
             commands: Vec::new(),
             set_names: Vec::new(),
@@ -619,7 +638,7 @@ impl Dongle {
                 // (`AppleBCMWLANCommand::complete`, DriverKit driver
                 // 0x1001ca1f4) and fails what is left under its minimum:
                 // `txcapver`'s is 10 bytes (boot 45, line 5777).
-                if status == 0 && !answer.is_empty() {
+                if status == 0 && !answer.is_empty() && !self.setup_refused(command, &data) {
                     answer.resize(output, 0);
                 }
                 self.log_command(command, &data, output, status, answer.len());
@@ -838,6 +857,14 @@ impl Dongle {
             ));
             self.commands.push(line);
         }
+    }
+
+    /// Whether this is the `txcapver` a driver started after the fallback
+    /// gets too short an answer for. Its setup then fails, which the driver
+    /// tries three times before it leaves Wi-Fi down, with no crash for the
+    /// kernel to count (boot 45 ran on for 10 minutes after it).
+    fn setup_refused(&self, command: u32, data: &[u8]) -> bool {
+        self.refuse_setup && command == ioctl::GET_VAR && data.starts_with(b"txcapver\0")
     }
 
     /// Answer one ioctl: its status and the bytes the host reads back.
@@ -1343,9 +1370,11 @@ impl Dongle {
             self.outbox.push_back((D2H_CONTROL, done));
         }
         while !self.events.is_empty() && !self.event_buffers.is_empty() {
-            let packet = self.events.pop_front().expect("checked");
+            let mut packet = self.events.pop_front().expect("checked");
             let buffer = self.event_buffers.pop_front().expect("checked");
-            let length = packet.len().min(usize::from(buffer.bytes));
+            let room = usize::from(buffer.bytes).saturating_sub(EVENT_SPARE);
+            packet.resize(packet.len() + EVENT_TAIL, 0);
+            let length = packet.len().min(room);
             host.write(buffer.address, &packet[..length])?;
             let mut done = header(kind::WL_EVENT, buffer.id);
             put16(&mut done, 12, length as u16);
@@ -1362,6 +1391,11 @@ impl Dongle {
             put16(&mut done, 14, length as u16);
             // `BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_3`.
             put16(&mut done, 18, 1);
+            // The rate (a legacy ratespec, 54 Mb/s in 500 kb/s) and the
+            // signal `rxCompRingDrain` (DriverKit driver 0x100211218) keeps
+            // for each packet.
+            put32(&mut done, 20, 108);
+            done[28] = self.joined_bss.as_ref().map_or(-50, |bss| bss.rssi) as u8;
             self.outbox.push_back((D2H_RX, done));
         }
         Ok(())
@@ -1485,10 +1519,12 @@ pub fn bss_info(bss: &Bss) -> Vec<u8> {
     info[19..19 + ssid.len()].copy_from_slice(ssid);
     put16(&mut info, 72, chanspec(bss.band, bss.channel));
     put16(&mut info, 78, bss.rssi as u16);
+    // The noise floor, which the SNR below is over.
+    info[80] = NOISE_DBM as i8 as u8;
     info[88] = bss.channel.min(255) as u8;
     put16(&mut info, 116, BSS_INFO_BYTES as u16);
     put32(&mut info, 120, ies.len() as u32);
-    put16(&mut info, 124, (bss.rssi + 95).max(0) as u16);
+    put16(&mut info, 124, (bss.rssi - NOISE_DBM).max(0) as u16);
     info.extend_from_slice(ies);
     info
 }
