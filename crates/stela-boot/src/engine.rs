@@ -14,7 +14,7 @@ use reports::*;
 use run::*;
 use stela_contracts::refuse;
 mod start;
-pub(crate) use start::entry;
+pub(crate) use start::{entry, in_takeover};
 mod aml;
 mod amx_profile;
 mod audio;

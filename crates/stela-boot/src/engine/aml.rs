@@ -131,6 +131,36 @@ pub(super) fn running_here() -> Option<stela_drivers::platform::acpi::Location> 
     unsafe { stela_drivers::platform::acpi::running() }
 }
 
+/// The takeover part a running step's detail names, without the method
+/// shown after it.
+fn takeover_name(detail: &str) -> &str {
+    detail.split(": ").next().unwrap_or(detail)
+}
+
+/// During the firmware takeover, the screen names the method about to write
+/// PCI configuration, before the write: one that never completes stops the
+/// processor where no watchdog's NMI is taken. The name stays until the
+/// next one or the next part, so it is the last such write, not always
+/// what runs. Drawn only when it changes.
+fn show_configuration_write(address: impl core::fmt::Display) {
+    if !super::start::in_takeover() {
+        return;
+    }
+    // SAFETY: inside ACPICA, on its only processor, between its calls.
+    let Some(at) = (unsafe { stela_drivers::platform::acpi::running() }) else {
+        return;
+    };
+    let detail = crate::status::detail();
+    let next = alloc::format!(
+        "{}: last PCI write {} to {address}",
+        takeover_name(&detail),
+        at.method.as_str()
+    );
+    if next != detail {
+        crate::status::progress_shown(&next);
+    }
+}
+
 /// What the provider reports once, as unsupported.
 #[derive(Clone, Copy)]
 enum Gap {
@@ -313,6 +343,7 @@ impl Provider {
             bytes,
             value,
             |address, offset, width, piece| {
+                show_configuration_write(address);
                 pci.write_before_census(address, offset, width, piece)
                     .map_err(|error| (address, offset, error))
             },
@@ -818,9 +849,17 @@ unsafe extern "C" fn write_port(context: *mut c_void, port: u64, value: u32, wid
             |at| alloc::string::String::from(at.method.as_str()),
         );
         let detail = crate::status::detail();
-        crate::status::progress(&alloc::format!(
-            "{detail}: {by} calls the firmware's system management code"
-        ));
+        if super::start::in_takeover() {
+            // Whole before the write, which may never return.
+            crate::status::progress_shown(&alloc::format!(
+                "{}: {by} calls the firmware's system management code ({value:#x})",
+                takeover_name(&detail)
+            ));
+        } else {
+            crate::status::progress(&alloc::format!(
+                "{detail}: {by} calls the firmware's system management code"
+            ));
+        }
         (by, detail, host::rdtsc())
     });
     // SAFETY: as in `read_port`.
@@ -846,7 +885,11 @@ unsafe extern "C" fn write_port(context: *mut c_void, port: u64, value: u32, wid
         if let Some(line) = line {
             output::arguments(format_args!("{line}"));
         }
-        crate::status::progress(&detail);
+        if super::start::in_takeover() {
+            crate::status::progress_shown(&detail);
+        } else {
+            crate::status::progress(&detail);
+        }
     }
     AE_OK
 }
@@ -1053,6 +1096,7 @@ unsafe extern "C" fn write_pci(
         let Some((address, offset)) = native_address(id, register) else {
             return AE_BAD_PARAMETER;
         };
+        show_configuration_write(address);
         return match pci.write_before_census(address, offset, (width / 8) as u16, value as u32) {
             Ok(()) => AE_OK,
             Err(error) => {
