@@ -19,7 +19,9 @@
 //!
 //! A panic whose backtrace names a native Wi-Fi driver
 //! (`wifi_native::panic_record`) is named too, once, so the boot can leave
-//! the record that turns native Wi-Fi off for the next one.
+//! the record that turns native Wi-Fi off for the next one. So is the panic
+//! for a Wi-Fi driver that crashed too many times, whose crashes are counted
+//! ([`Watch::driver_crashes`]) so the chip can stop them before that.
 use crate::wifi_native::{Driver, panic_record};
 use alloc::string::String;
 
@@ -67,8 +69,9 @@ pub enum Event {
     Panicked { line: String, keep_running: bool },
     /// The hold after the panic ended with no reset: stop the run.
     Stop(Panic),
-    /// The panic's log names this native Wi-Fi driver as a kext in its
-    /// backtrace; given once, after [`Event::Panicked`].
+    /// The panic's log names this native Wi-Fi driver, as a kext in its
+    /// backtrace or as the driver that crashed too many times; given once,
+    /// after [`Event::Panicked`].
     NativeWifi(Driver),
     /// The console has been quiet this many seconds before the guest's
     /// first frame, since `last` (none: no line yet).
@@ -93,6 +96,8 @@ pub struct Watch {
     /// [`Event::NativeWifi`] was given.
     wifi: Option<Driver>,
     wifi_said: bool,
+    /// The most crashes of the Wi-Fi driver the kernel said.
+    driver_crashes: u32,
 }
 
 impl Watch {
@@ -107,7 +112,13 @@ impl Watch {
             warned: false,
             wifi: None,
             wifi_said: false,
+            driver_crashes: 0,
         }
+    }
+
+    /// How many times the kernel said macOS's Wi-Fi driver has crashed.
+    pub fn driver_crashes(&self) -> u32 {
+        self.driver_crashes
     }
 
     /// Go on after a panic instead of stopping (`--keep-running-on-panic`).
@@ -128,6 +139,9 @@ impl Watch {
         }
         self.last = Some((now, kept(text)));
         self.warned = false;
+        if let Some(crashes) = panic_record::driver_crashes(text) {
+            self.driver_crashes = self.driver_crashes.max(crashes);
+        }
         match &mut self.panic {
             Some(panic) => {
                 panic.lines = panic.lines.saturating_add(1).min(PANIC_LINES);
@@ -140,7 +154,8 @@ impl Watch {
                     at: now,
                     line: kept(text),
                     lines: 0,
-                })
+                });
+                self.wifi = panic_record::panic_driver(text);
             }
             None => {}
         }

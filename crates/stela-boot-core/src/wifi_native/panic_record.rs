@@ -22,7 +22,9 @@ use alloc::{format, string::String};
 /// What each record line starts with, after the log's time stamp.
 pub const RECORD: &str = "WIFI NATIVE RECORD ";
 /// The build whose records this one follows.
-pub const BUILD: &str = "test6-c";
+pub const BUILD: &str = "test6-j";
+/// The BCM WLAN driver's bundle, as the kernel names it.
+const DEXT: &str = "com.apple.DriverKit-AppleBCMWLAN";
 /// The guest console line `AppleOLYHAL::start` begins with (its entry
 /// IOLog, `"%s::%s: entry with provider %p"`): the native Wi-Fi drivers
 /// started.
@@ -90,10 +92,27 @@ impl Driver {
 /// the panic's backtrace: `com.apple.driver.AppleOLYHAL(1.0)[UUID]@0x...`,
 /// after its indentation. A `dependency:` line names a kext the one in the
 /// backtrace links against, not one on the stack, and counts for nothing.
+/// The BCM WLAN driver runs outside the kernel, in its own process: its
+/// crashes panic the kernel with a line that names its server or bundle
+/// (boot 48) and no kext of the path in the backtrace.
 pub fn panic_driver(line: &str) -> Option<Driver> {
+    if line.contains("has crashed too many times")
+        && (line.contains("com.apple.bcmwlan") || line.contains(DEXT))
+    {
+        return Some(Driver::BcmWlan);
+    }
     let (id, rest) = line.trim_start().split_once('(')?;
     // A version, then the UUID in brackets: no other line has this shape.
     rest.contains(")[").then(|| Driver::of_id(id))?
+}
+
+/// The crashes of the BCM WLAN driver this boot, as the kernel counts them
+/// when it starts the driver: `Driver com.apple.DriverKit-AppleBCMWLAN has
+/// crashed 2 time(s)`.
+pub fn driver_crashes(line: &str) -> Option<u32> {
+    let (_, rest) = line.split_once(DEXT)?;
+    let (count, _) = rest.strip_prefix(" has crashed ")?.split_once(" time(s)")?;
+    count.parse().ok()
 }
 
 /// One record line: macOS panicked in `driver`'s code with native Wi-Fi on

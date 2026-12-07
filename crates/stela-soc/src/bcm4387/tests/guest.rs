@@ -10,6 +10,8 @@ use stela_drivers::net::wifi::network::Secret;
 
 /// Event buffers the test host posts: enough for a long scan list.
 const EVENT_BUFFERS: u32 = 48;
+/// The bytes of each 2048 Apple's driver posts.
+const EVENT_BYTES: u16 = 2044;
 
 /// One event the chip posted: type, status, reason, address and data.
 #[derive(Debug, Clone)]
@@ -34,7 +36,7 @@ pub(super) fn started() -> Host {
             0x0d,
             0x7000 + index,
             0x8_0000 + HOST + u64::from(index) * 0x800,
-            0x800,
+            EVENT_BYTES,
         );
     }
     host.doorbell();
@@ -67,7 +69,20 @@ impl Host {
                 address: packet[48..54].try_into().unwrap(),
                 data: packet[72..72 + data_length].to_vec(),
             });
-            self.post(0x0d, id, address, 0x800);
+            // Apple's driver: 8 bytes more than the message's length, from 4
+            // before it, end at a guard page after rounding up to 8; a scan
+            // result's whole length is read from after its 12-byte header.
+            assert!(length + 12 <= 0x800);
+            let page_end = (length + 12).next_multiple_of(8) - 4;
+            if (be(28), be(32)) == (69, 8) {
+                let result = u32::from_le_bytes(packet[72..76].try_into().unwrap()) as usize;
+                assert_eq!(result, data_length);
+                assert!(
+                    72 + 12 + result <= page_end,
+                    "{result} bytes read past the page"
+                );
+            }
+            self.post(0x0d, id, address, EVENT_BYTES);
         }
         if !out.is_empty() {
             self.doorbell();
@@ -124,6 +139,7 @@ pub(super) fn view<'a>(now_ms: u64, scan: &'a [Scanned], generation: u64) -> Hos
         scan,
         join: None,
         guest_alive: true,
+        driver_crashes: 0,
     }
 }
 
@@ -183,6 +199,60 @@ fn an_escan_lists_every_network_the_station_heard() {
     host.escan(0x44);
     let commands = host.serve(&view(1_000 + HOST_SCAN_MS, &networks, 3));
     assert!(matches!(commands[..], [HostCommand::Scan]));
+}
+
+/// What the host card hears: 40 access points, hidden and 32-byte names,
+/// 2.4, 5 and 6 GHz, each with HT, VHT and HE elements and vendor ones, of
+/// every length modulo 8 up to more than a result holds. Each result stays
+/// within what Apple's driver may read (`Host::events`), and its elements
+/// are whole.
+#[test]
+fn a_crowded_scan_s_results_stay_within_the_driver_s_guarded_page() {
+    let element = |id: u8, bytes: usize| [&[id, bytes as u8][..], &vec![0x5a; bytes]].concat();
+    let networks: Vec<Scanned> = (0..40usize)
+        .map(|index| {
+            let ssid = vec![b'n'; [0, 1, 7, 32][index % 4]];
+            let mut elements = element(0, ssid.len());
+            for (id, bytes) in [
+                (45, 26),
+                (61, 22),
+                (191, 12),
+                (192, 5),
+                (255, 30 + index % 8),
+            ] {
+                elements.extend(element(id, bytes));
+            }
+            for _ in 0..index / 4 {
+                elements.extend(element(221, 200 + index % 8));
+            }
+            Scanned {
+                bssid: Mac([0xa0, 0, 0, 0, 1, index as u8]),
+                ssid,
+                elements,
+                ..around()[index % 3].clone()
+            }
+        })
+        .collect();
+    let mut host = started();
+    host.escan(5);
+    let _ = host.serve(&view(1_000, &networks, 1));
+    let events = host.events();
+    assert_eq!(events.len(), 41);
+    for (event, network) in events.iter().zip(&networks) {
+        assert_eq!((event.kind, event.status), (69, 8));
+        assert_eq!(listed(event).1, network.ssid);
+        let info = &event.data[12..];
+        let mut rest = &info[128..];
+        assert!(network.elements.starts_with(rest));
+        assert_eq!(info[120..124], (rest.len() as u32).to_le_bytes());
+        while let [_, length, ..] = *rest {
+            rest = rest
+                .get(2 + usize::from(length)..)
+                .expect("a whole element");
+        }
+        assert!(rest.is_empty());
+    }
+    assert_eq!((events[40].kind, events[40].status), (69, 0));
 }
 
 /// With no list yet, a scan waits for the station's next one; with none

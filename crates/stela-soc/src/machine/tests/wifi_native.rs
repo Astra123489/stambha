@@ -162,6 +162,7 @@ fn a_chip_dma_the_dart_does_not_map_falls_back_without_a_dart_fault() {
             scan: &[],
             join: None,
             guest_alive: true,
+            driver_crashes: 0,
         });
     }
     let reason = d.wlan_mut(0).unwrap().fallback().map(String::from);

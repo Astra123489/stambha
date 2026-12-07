@@ -450,6 +450,7 @@ impl Bcm4387 {
                 up: self.up_seen,
                 stalled: self.dongle.as_ref().is_some_and(msgbuf::Dongle::stalled),
                 resets: self.resets,
+                crashes: view.driver_crashes,
             };
             if let Some(reason) = self.watch.check(view.now_ms, view.guest_alive, progress) {
                 self.fail(reason);
@@ -525,6 +526,7 @@ impl Bcm4387 {
         }
         let nvram = self.ram32(SHARED_WORD);
         let mut dongle = msgbuf::Dongle::new(self.mac);
+        dongle.refuse_setup = self.failed.is_some();
         let mut image = Vec::new();
         let shared = dongle.publish(self.free_ram(msgbuf::SHARED_BYTES), &mut image);
         for (address, bytes) in image {

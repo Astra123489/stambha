@@ -263,3 +263,41 @@ fn only_a_panic_s_own_backtrace_names_a_native_wifi_driver() {
     ));
     assert_eq!(dependency.poll(2, false), None);
 }
+
+/// Boot 48's console (2026-12-07): the Wi-Fi driver, in its own process,
+/// crashed at each scan and the kernel panicked at the fourth crash.
+const DRIVER_CRASHES: &str = "Driver com.apple.AppleUserHIDDrivers has crashed 7 time(s)
+Driver com.apple.DriverKit-AppleBCMWLAN has crashed 0 time(s)
+Driver com.apple.DriverKit-AppleBCMWLAN has crashed 2 time(s)
+";
+const DRIVER_PANIC: &str = "panic(cpu 2 caller 0xfffffe003ac2a9a8): Driver IOUserServer(com.apple.bcmwlan-0x1000007f7) has crashed too many times (reason 2:10)
+Debugger message: panic
+";
+
+#[test]
+fn a_wifi_driver_s_crashes_are_counted_and_its_crash_loop_panic_is_recorded() {
+    for chunk in [1, 7, 4096] {
+        let mut watch = Watch::new();
+        feed(&mut watch, DRIVER_CRASHES.as_bytes(), chunk, 172_000);
+        assert_eq!(watch.driver_crashes(), 2);
+        assert_eq!(watch.poll(173_000, true), None);
+        feed(&mut watch, DRIVER_PANIC.as_bytes(), chunk, 217_000);
+        let at = watch.panic().expect("the header").at;
+        assert!(matches!(
+            watch.poll(at + 1, true),
+            Some(Event::Panicked { .. })
+        ));
+        assert_eq!(
+            watch.poll(at + 2, true),
+            Some(Event::NativeWifi(Driver::BcmWlan)),
+            "chunk {chunk}"
+        );
+    }
+    // Another driver's crash loop is none of native Wi-Fi's.
+    let mut watch = Watch::new();
+    let other = DRIVER_PANIC.replace("com.apple.bcmwlan", "com.apple.hid");
+    feed(&mut watch, other.as_bytes(), 64, 1_000);
+    let at = watch.panic().expect("the header").at;
+    assert!(watch.poll(at + 1, true).is_some());
+    assert_eq!(watch.poll(at + 2, true), None);
+}

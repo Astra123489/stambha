@@ -15,7 +15,50 @@ fn progress(touched: bool, booted: bool, up: bool, stalled: bool) -> Progress {
         up,
         stalled,
         resets: 0,
+        crashes: 0,
     }
+}
+
+/// macOS's kernel panics at its Wi-Fi driver's fourth crash (boot 48), so
+/// after the second the chip falls back, lists no networks, and answers a
+/// driver that starts again as boot 45's, whose setup failed without a
+/// crash; a quiet minute between the crashes changes nothing.
+#[test]
+fn the_second_crash_of_the_driver_ends_the_crashes() {
+    let mut host = started();
+    let networks = guest::around();
+    let mut now = view(0, &networks, 1);
+    now.driver_crashes = 1;
+    let _ = host.serve(&now);
+    assert_eq!(host.ioctl(262, b"txcapver\0", 64).1.len(), 64);
+    assert!(host.chip.active());
+    now.now_ms = 10 * STEADY_MS;
+    now.driver_crashes = 2;
+    let _ = host.serve(&now);
+    assert_eq!(
+        host.chip.fallback(),
+        Some("macOS's Wi-Fi driver crashed 2 times")
+    );
+    host.escan(9);
+    let _ = host.serve(&now);
+    let events = host.events();
+    assert_eq!(events.len(), 1, "no networks");
+    assert_eq!((events[0].kind, events[0].status), (69, 0));
+    // The driver starts the chip again.
+    host.chip.reset();
+    host.chip.boot();
+    assert!(host.chip.dongle.as_ref().unwrap().refuse_setup);
+}
+
+/// The answer itself: 14 bytes, of which the driver takes 5 for the value
+/// and wants 10; every other get is whole.
+#[test]
+fn a_refused_setup_gets_a_short_txcapver() {
+    let mut host = started();
+    host.chip.dongle.as_mut().unwrap().refuse_setup = true;
+    let (status, answer) = host.ioctl(262, b"txcapver\0", 64);
+    assert_eq!((status, answer.len() - b"txcapver\0".len()), (0, 5));
+    assert_eq!(host.ioctl(262, b"clmver\0", 128).1.len(), 128);
 }
 
 /// The deadlines: no driver once macOS's network runs, a bring-up that

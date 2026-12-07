@@ -1313,6 +1313,7 @@ impl GuestNetwork {
             scan: &self.wifi.scan,
             join: join.as_ref(),
             guest_alive: self.up == Some(true),
+            driver_crashes: super::DRIVER_CRASHES.load(core::sync::atomic::Ordering::Relaxed),
         };
         self.wifi.commands.extend(devices.wlan_serve(&view));
         while let Some(command) = self.wifi.commands.front() {
