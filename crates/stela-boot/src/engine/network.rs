@@ -110,8 +110,9 @@ struct RootLink {
     /// The configured Wi-Fi network's name for a Wi-Fi adapter, empty for a
     /// wired one: hidden in what the link says ([`Self::hidden`]).
     ssid: Vec<u8>,
-    /// The names of the networks macOS's own Wi-Fi menu asked the adapter
-    /// to join ([`Self::join_network_now`]), hidden as `ssid` is.
+    /// The names of the networks set for this boot ([`NETWORKS`]) and of
+    /// those macOS's own Wi-Fi menu asked the adapter to join
+    /// ([`Self::join_network_now`]), hidden as `ssid` is.
     guest_names: Vec<Vec<u8>>,
 }
 
@@ -134,16 +135,23 @@ impl RootLink {
     /// `ssid` is the configured Wi-Fi network's name (`--wifi`), kept for a
     /// Wi-Fi adapter alone.
     fn new(device: Adapter, root: u64, ssid: Option<&str>) -> Self {
-        let ssid = match device.wireless() {
-            true => ssid.unwrap_or_default().as_bytes().to_vec(),
-            false => Vec::new(),
+        let (ssid, guest_names) = match device.wireless() {
+            true => (
+                ssid.unwrap_or_default().as_bytes().to_vec(),
+                NETWORKS
+                    .0
+                    .try_borrow()
+                    .map(|networks| networks.iter().map(|(name, _)| name.clone()).collect())
+                    .unwrap_or_default(),
+            ),
+            false => (Vec::new(), Vec::new()),
         };
         Self {
             device: ManuallyDrop::new(device),
             root,
             frames: Rc::default(),
             ssid,
-            guest_names: Vec::new(),
+            guest_names,
         }
     }
 
@@ -175,13 +183,16 @@ impl RootLink {
     }
 
     /// `text` with every network name the link knows hidden: the
-    /// configured one and each macOS asked to join.
+    /// configured one, the saved ones and each macOS asked to join; and any
+    /// MAC address masked.
     fn hide(&self, text: &str) -> String {
-        self.guest_names
+        let text = self
+            .guest_names
             .iter()
             .fold(network_link::hide_ssid(text, &self.ssid), |text, name| {
                 network_link::hide_ssid(&text, name)
-            })
+            });
+        stela_contracts::masked::mask_line(&text).into_owned()
     }
 
     /// The adapter's state line (`Link::diagnostic`) with the network's
@@ -244,7 +255,8 @@ impl RootLink {
     }
 
     /// The adapter's queued notices (`Link::take_diagnostic`) for a
-    /// service turn, as [`Self::transmit_now`].
+    /// service turn, as [`Self::transmit_now`], names and addresses hidden
+    /// ([`Self::hide`]): a join that missed its network names it.
     fn notices_now(&mut self) -> Option<Vec<String>> {
         // SAFETY: as in `carrier`.
         let _root = unsafe { RestoreRoot::try_enter(self.root) }?;
@@ -252,7 +264,7 @@ impl RootLink {
         while notices.len() < 8
             && let Some(notice) = self.device.take_diagnostic()
         {
-            notices.push(notice);
+            notices.push(self.hide(&notice));
         }
         Some(notices)
     }
