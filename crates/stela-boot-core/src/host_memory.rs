@@ -586,18 +586,28 @@ impl GpuPlan {
 /// The share (a fraction's denominator) of the room a pack read on demand
 /// leaves of its budget ([`sizes_with_room`]) that the loader fills with
 /// the pack's first records before the guest starts, at most
-/// [`PRELOAD_MOST`] and for at most [`PRELOAD_MILLIS`]: the rest of the
-/// room still grows the code window and the guest. A merge lays a pack's
-/// records out in the order a boot first used them, so its first bytes are
-/// what the next boot needs first, while every PE is busy and none reads
-/// the stick for it; the reader goes on in that order on PEs whose guest
-/// waits.
-pub const PRELOAD_SHARE: u64 = 4;
-pub const PRELOAD_MOST: u64 = 256 * MIB;
-/// The longest the loader reads ahead. Reading a whole 498 MB pack would
-/// hold the boot 14 s on a USB 2 stick (35 MB/s) and 5 s on a USB 3 one
-/// (100 MB/s); two seconds reads its first 70 or 200 MB, the boot's start.
-pub const PRELOAD_MILLIS: u64 = 2000;
+/// [`PRELOAD_MOST`] and for at most [`PRELOAD_MILLIS`]. A merge lays a
+/// pack's records out in the order a boot first used them, so its first
+/// bytes are what the next boot needs first, while every PE is busy and
+/// none reads the device for it; the reader goes on in that order on PEs
+/// whose guest waits.
+///
+/// The whole of that room, because the alternative is worse than the
+/// memory: a record not read ahead is read on demand while an app starts,
+/// and BOOT 42 measured **142 ms** for one such read against **1556 MB/s**
+/// read ahead. The room is what the pack's own budget leaves past its
+/// indexes, so taking all of it holds the pack and nothing the guest would
+/// have had.
+pub const PRELOAD_SHARE: u64 = 1;
+/// The most the loader reads ahead whatever the room. 2 GiB covers the
+/// largest pack this board's store bound allows (3 GiB, whose records are
+/// under 1.5 GiB); the room binds below it.
+pub const PRELOAD_MOST: u64 = 2048 * MIB;
+/// The longest the loader reads ahead. The old 2 s was chosen for a USB 2
+/// stick (35 MB/s); this board reads the pack at 1556 MB/s, so a whole
+/// 1.5 GiB pack takes about a second and the bound is headroom, not the
+/// limit.
+pub const PRELOAD_MILLIS: u64 = 8000;
 /// Below this bound the loader reads nothing ahead.
 pub const PRELOAD_FLOOR: u64 = 4 * MIB;
 
