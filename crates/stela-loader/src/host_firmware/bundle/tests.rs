@@ -973,7 +973,7 @@ fn a_gpu_lacking_files_is_told_why_in_the_order_a_user_can_act_on() {
 /// their digests beside the others.
 #[test]
 fn a_stick_with_another_ports_files_still_gives_this_build_its_own() {
-    const FILES: usize = 481;
+    const FILES: usize = 483;
     let own = complete();
     let object =
         |sha256: &str, length: usize, source: &str, revision: &str, member: &str, license: &str| {
