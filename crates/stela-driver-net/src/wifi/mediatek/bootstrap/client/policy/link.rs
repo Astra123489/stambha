@@ -776,9 +776,15 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> ManagedLink<I, Q
         Self::reconcile(s);
         Ok(result?)
     }
+    /// [`LinkControlError::Backpressure`] while commands are left for the
+    /// next call.
     pub fn configure(&mut self) -> Result<(), LinkControlError> {
         let now = self.now();
-        Ok(self.state_mut().client.configure_modern(now)?)
+        self.state_mut().client.configure_modern(now)?;
+        match self.phase() {
+            Phase::AwaitingModernAdmission => Err(LinkControlError::Backpressure),
+            _ => Ok(()),
+        }
     }
     /// The real OS supplicant supplies the authenticated material and RSC.
     pub fn install_key(

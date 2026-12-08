@@ -386,7 +386,7 @@ mod tests {
             choice_tile("macOS", ChoiceKind::Mac),
             choice_tile("Install macOS", ChoiceKind::Setup),
             firmware_tile("Windows Boot Manager"),
-            wifi_tile("Not set up"),
+            wifi_tile("Choose in macOS or here"),
         ]);
         if long {
             tiles.insert(

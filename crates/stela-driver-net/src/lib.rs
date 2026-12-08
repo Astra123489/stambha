@@ -53,8 +53,23 @@ pub fn check_frame(frame: &[u8]) -> Result<(), LinkError> {
 }
 
 /// An Ethernet MAC address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct Mac(pub [u8; 6]);
+
+/// The vendor's half and the last byte, as `stela_contracts::masked::Mac`
+/// writes an address: an error's `{:?}` reaches the boot log people post.
+impl core::fmt::Debug for Mac {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let [a, b, c, _, _, last] = self.0;
+        write!(f, "Mac({a:02x}:{b:02x}:{c:02x}:..:..:{last:02x})")
+    }
+}
+
+#[test]
+fn a_mac_s_debug_text_is_masked() {
+    let mac = Mac([2, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    assert_eq!(alloc::format!("{mac:?}"), "Mac(02:11:22:..:..:55)");
+}
 
 impl Mac {
     pub const BROADCAST: Self = Self([0xff; 6]);
