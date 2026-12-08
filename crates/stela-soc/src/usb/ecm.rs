@@ -329,7 +329,7 @@ fn descriptors(mac: Mac, model: Model) -> Descriptors {
         other_speed: Some((qualifier, configuration(FULL_SPEED_PACKET, 32))),
         strings: vec![
             String::from("Stela"),
-            String::from("Stela USB Ethernet"),
+            String::from("Stambha USB Ethernet"),
             format!("{a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X}"),
             format!("{a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X}"),
         ],
