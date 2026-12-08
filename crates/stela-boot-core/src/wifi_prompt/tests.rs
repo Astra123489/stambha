@@ -31,6 +31,7 @@ fn open(earlier: Earlier) -> Facts {
         held: false,
         no_menu: false,
         network: false,
+        native: false,
     }
 }
 
@@ -185,6 +186,22 @@ fn a_boot_nobody_may_be_at_never_opens_the_page() {
                 ..open(failed)
             },
             Closed::NoMenu,
+        ),
+        // macOS's own menu chooses, after a failed join too.
+        (
+            Facts {
+                native: true,
+                ..open(earlier(b""))
+            },
+            Closed::Native,
+        ),
+        (
+            Facts {
+                native: true,
+                network: true,
+                ..open(failed)
+            },
+            Closed::Native,
         ),
         // A wired network was up: Ethernet does the job.
         (open(after_power_off(&[Record::Wired])), Closed::Wired),

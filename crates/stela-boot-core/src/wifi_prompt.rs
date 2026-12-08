@@ -1,6 +1,11 @@
 //! Whether the startup menu opens the Wi-Fi page by itself, and the record
 //! a boot leaves for the next one's menu to decide it by.
 //!
+//! A boot that starts macOS by itself with macOS's own Wi-Fi hardware
+//! (`wifi_native`) opens no page: the network is chosen in macOS's Wi-Fi
+//! menu, as on a Mac. The rest is for every other boot, such as a new USB's,
+//! whose Install macOS may need a network before there is a macOS.
+//!
 //! On a PC with a Wi-Fi chip the driver starts, a boot with no network to
 //! join opens the page (`stela-boot`'s `wifi_menu`) before the menu, and a
 //! boot after one whose join failed opens it on that network with its
@@ -212,6 +217,9 @@ pub struct Facts {
     pub no_menu: bool,
     /// The boot has a network to join: `--wifi`, or a usable saved one.
     pub network: bool,
+    /// The menu starts macOS by itself, and that boot gives it its own
+    /// Wi-Fi hardware wherever Wi-Fi is its network.
+    pub native: bool,
 }
 
 /// The page opens by itself.
@@ -229,6 +237,7 @@ pub enum Closed {
     Unsupported,
     Held,
     NoMenu,
+    Native,
     Unread,
     Restart,
     Stopped,
@@ -244,6 +253,7 @@ impl Closed {
             Self::Unsupported => "no Wi-Fi chip the driver starts",
             Self::Held => "the menu holds for setup",
             Self::NoMenu => "the startup choices open no menu",
+            Self::Native => "the network is chosen in macOS's own Wi-Fi menu",
             Self::Unread => "the earlier boot's log could not be read",
             Self::Restart => "the earlier boot ended in a restart macOS asked for",
             Self::Stopped => "the earlier boot stopped",
@@ -265,6 +275,9 @@ pub fn decide(facts: &Facts) -> Result<Prompt, Closed> {
     }
     if facts.no_menu {
         return Err(Closed::NoMenu);
+    }
+    if facts.native {
+        return Err(Closed::Native);
     }
     let earlier = facts.earlier.ok_or(Closed::Unread)?;
     match earlier.ending {

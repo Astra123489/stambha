@@ -475,6 +475,25 @@ impl<'a> Menu<'a> {
         }
     }
 
+    /// Whether the menu starts macOS by itself, at once or after its
+    /// countdown, with macOS's own Wi-Fi hardware wherever Wi-Fi is its
+    /// network (`stela_boot_core::wifi_native`).
+    fn starts_native_wifi(&self) -> bool {
+        use stela_boot_core::wifi_native::{Asked, turned_off};
+        let Some(Item::Choice(n, ChoiceKind::Mac)) = self.items.first() else {
+            return false;
+        };
+        (self.glance || self.countdown.is_some())
+            && System::parse(&self.choices.entries[*n].options).is_ok_and(|system| {
+                let asked = Asked {
+                    chip: system.wifi_native,
+                    port: system.wifi_native_port,
+                    off: system.no_wifi_native,
+                };
+                system.guest_network && !turned_off(asked, crate::log_file::earlier_wifi_native())
+            })
+    }
+
     /// What `W`, or Enter on the Wi-Fi tile, opens: the Wi-Fi page, or the
     /// page saying why the PC's Wi-Fi is not available.
     fn wifi_pick(&self) -> Option<Pick> {
@@ -792,8 +811,11 @@ pub fn choose(
         return options.into();
     };
     let hardware = crate::wifi_menu::hardware();
-    let prefer = prompt_wifi(volume, &choices, &hardware);
     let (disk, found) = startup_disk(volume, &choices, pending);
+    let early = (choices.timeout_seconds != 0)
+        .then(|| Menu::new(&choices, None, (disk.clone(), found), pending));
+    let native = early.as_ref().is_some_and(Menu::starts_native_wifi);
+    let prefer = prompt_wifi(volume, &choices, &hardware, native);
     // The first choice as it starts with no menu, recording a found disk
     // when it is a macOS choice.
     let first = |volume: &mut FileSystem, n: usize| {
@@ -811,7 +833,8 @@ pub fn choose(
     if choices.timeout_seconds == 0 && pressed().is_none() {
         return with_prefer(first(volume, 0), prefer.as_deref()).into();
     }
-    let mut opened = Menu::new(&choices, None, (disk.clone(), found), pending);
+    let mut opened =
+        early.unwrap_or_else(|| Menu::new(&choices, None, (disk.clone(), found), pending));
     if opened.glance
         && !asked()
         && let Some(Item::Choice(n, _)) = opened.items.first()
@@ -829,11 +852,13 @@ pub fn choose(
 /// the driver starts (`hardware`): with no network set up, or on the one the
 /// earlier boot could not join. Never on a boot that may run with nobody at
 /// the PC (see `wifi_prompt`); a console with no input leaves it at once.
+/// Nor on one that starts macOS by itself with its own Wi-Fi (`native`).
 /// The network chosen there, which `--wifi-prefer` names for this boot.
 fn prompt_wifi(
     volume: &mut FileSystem,
     choices: &Choices,
     hardware: &stela_boot_core::wifi_hardware::Hardware,
+    native: bool,
 ) -> Option<String> {
     use stela_boot_core::{options::DEFAULT_WIFI_KEY, wifi_hardware::Hardware, wifi_prompt};
     let system = choices.entries.iter().find_map(|entry| {
@@ -859,6 +884,7 @@ fn prompt_wifi(
         held: false,
         no_menu: choices.timeout_seconds == 0,
         network: configured.is_some() || !saved.is_empty(),
+        native,
     };
     let decided = wifi_prompt::decide(&facts);
     output::arguments(format_args!("{}", wifi_prompt::line(&decided)));
