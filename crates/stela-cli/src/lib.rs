@@ -78,16 +78,22 @@ const NOTICE: &str = include_str!("../../../NOTICE");
 #[derive(clap::Subcommand)]
 enum CliCommand {
     /// Display the project README.md
+    #[command(hide = true)]
     Readme,
     /// Display the project license
+    #[command(hide = true)]
     License,
     /// Display the project SECURITY.md
+    #[command(hide = true)]
     Security,
     /// Display the project CONTRIBUTING.md
+    #[command(hide = true)]
     Contributing,
     /// Display the project NOTICE
+    #[command(hide = true)]
     Notice,
     /// Display the project DISCLAIMER
+    #[command(hide = true)]
     Disclaimer,
     #[command(flatten)]
     Setup(setup::Command),
@@ -139,9 +145,7 @@ impl Cli {
             Some(CliCommand::Contributing) => Ok(Action::Contributing),
             Some(CliCommand::Notice) => Ok(Action::Notice),
             Some(CliCommand::Disclaimer) => Ok(Action::Disclaimer),
-            Some(CliCommand::Setup(command)) => {
-                Ok(Action::Setup(command.request(global)?))
-            }
+            Some(CliCommand::Setup(command)) => Ok(Action::Setup(command.request(global)?)),
             None => Ok(Action::Setup(setup::Request::home(global))),
         }
     }
@@ -174,10 +178,7 @@ pub fn main() -> ExitCode {
         eprintln!("{text}");
         return ExitCode::from(2);
     }
-    let result = match Cli::parse()
-        .action()
-        .unwrap_or_else(|error| error.exit())
-    {
+    let result = match Cli::parse().action().unwrap_or_else(|error| error.exit()) {
         Action::Readme => {
             print!("{README}");
             return ExitCode::SUCCESS;
@@ -295,7 +296,9 @@ mod tests {
     }
 
     pub(crate) fn parse(words: &[&str]) -> Result<setup::Request, clap::Error> {
-        match Cli::try_parse_from(std::iter::once("stela").chain(words.iter().copied()))?.action()? {
+        match Cli::try_parse_from(std::iter::once("stela").chain(words.iter().copied()))?
+            .action()?
+        {
             Action::Setup(request) => Ok(request),
             _ => panic!("expected a setup command"),
         }
@@ -319,6 +322,23 @@ mod tests {
             "boot-log",
         ] {
             assert!(!help.contains(hidden), "{hidden}: {help}");
+        }
+        for text in [
+            "readme",
+            "license",
+            "security",
+            "contributing",
+            "notice",
+            "disclaimer",
+        ] {
+            assert!(
+                !help.contains(&format!(
+                    "
+  {text} "
+                )),
+                "{text}: {help}"
+            );
+            assert!(Cli::try_parse_from(["stela", text]).is_ok(), "{text}");
         }
         assert!(
             help.contains("-n, --dry-run") && help.contains("-y, --yes"),
