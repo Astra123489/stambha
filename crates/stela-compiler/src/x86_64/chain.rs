@@ -134,6 +134,15 @@ pub const DYNAMIC_EXIT_BYTES: usize = EXIT_POINT_BYTES + 5 + EXIT_RETURN_BYTES;
 pub const EXIT_POINT_BYTES: usize = MAX_PAD + PATCH_BYTES;
 /// [`crate::GuestState::exit_rsp`], from RDI.
 pub const EXIT_RSP_OFFSET: i32 = core::mem::offset_of!(crate::GuestState, exit_rsp) as i32;
+/// [`crate::GuestState::engine_rsp`], from RDI: where the entry saved the
+/// engine's own stack pointer before switching to the frames' stack.
+pub const ENGINE_RSP_OFFSET: i32 = core::mem::offset_of!(crate::GuestState, engine_rsp) as i32;
+/// [`crate::GuestState::frame_top`], from RDI: the top of this PE's paired
+/// frame stack, where an entry with no frames to keep starts.
+pub const FRAME_TOP_OFFSET: i32 = core::mem::offset_of!(crate::GuestState, frame_top) as i32;
+/// [`crate::GuestState::frame_rsp`], from RDI: the RSP a resumed run starts
+/// at, below the top by the frames it left.
+pub const FRAME_RSP_OFFSET: i32 = core::mem::offset_of!(crate::GuestState, frame_rsp) as i32;
 /// [`crate::GuestState::page_base`], from RDI: the page of the guest code
 /// native code runs, which position independent code adds its addresses'
 /// offsets to.
