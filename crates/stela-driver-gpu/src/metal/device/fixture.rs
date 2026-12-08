@@ -222,6 +222,9 @@ pub(crate) struct MockBackend {
     /// until that job is adopted, the creation defers again with a job of
     /// the same key; then it takes the pipeline.
     pub(crate) graphics_gate: Option<Arc<AtomicBool>>,
+    /// This many gated graphics creations whose job was adopted fail, as
+    /// one whose compile failed.
+    pub(crate) failing_graphics: u8,
     /// Graphics creations' keys whose jobs were left and not yet adopted,
     /// and those adopted.
     graphics_waiting: Vec<[u8; 32]>,
@@ -555,6 +558,11 @@ impl Backend for MockBackend {
                     self.graphics_waiting.push(key);
                 }
                 return Err(crate::metal::compiler::DEFERRED);
+            }
+            if self.failing_graphics > 0 {
+                self.failing_graphics -= 1;
+                self.graphics_made.clear();
+                return Err(crate::metal::deferred::FAILED_IN_BACKGROUND);
             }
         }
         self.source(info.source)?;

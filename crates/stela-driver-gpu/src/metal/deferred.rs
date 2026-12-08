@@ -260,6 +260,12 @@ pub const fn busy_wait_millis() -> u64 {
 pub const COMPILING: Error =
     Error::Unsupported("a render pipeline still compiles in the background");
 
+/// A creation in the background whose job failed: the call goes on without
+/// the pipeline, rather than compile it in its turn, and a later look leaves
+/// a job for it again.
+pub const FAILED_IN_BACKGROUND: Error =
+    Error::Unsupported("a render pipeline whose compile in the background failed");
+
 /// How long a process waits for jobs ([`Waited`]) before its calls go on
 /// without the render pipelines jobs still make ([`COMPILING`]), in
 /// milliseconds: half of the 40 s WindowServer's watchdog gives it. At

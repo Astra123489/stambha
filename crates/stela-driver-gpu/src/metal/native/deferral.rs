@@ -47,7 +47,7 @@ use super::{NativeBackend, failure, objects, raw};
 use crate::metal::{
     compiler::{DEFERRED, PinnedNir, pin_nir},
     deferred::{
-        Done, Job, JobLock, Made, Owner,
+        Done, FAILED_IN_BACKGROUND, Job, JobLock, Made, Owner,
         kept::{Kept, Taken},
     },
     error::{Error, Result},
@@ -194,11 +194,6 @@ pub(super) struct Deferral {
     /// fails rather than create in the call.
     background: bool,
 }
-
-/// A creation in the background whose job failed: the call goes on without
-/// the pipeline, rather than compile it in its turn.
-const FAILED_IN_BACKGROUND: Error =
-    Error::Unsupported("a render pipeline whose compile in the background failed");
 
 impl Default for Kept<MadePipeline> {
     fn default() -> Self {
@@ -471,11 +466,13 @@ impl NativeBackend {
         let lock = self.deferral.deferring.clone()?;
         if self.deferral.failed.contains(&key) {
             // In the background the call goes on without it: compiling it
-            // in the turn could hold every call for the whole compile.
-            return self
-                .deferral
-                .background
-                .then_some(Err(FAILED_IN_BACKGROUND));
+            // in the turn could hold every call for the whole compile. The
+            // next look leaves a job again, as memory may have run short.
+            if self.deferral.background {
+                self.deferral.failed.remove(&key);
+                return Some(Err(FAILED_IN_BACKGROUND));
+            }
+            return None;
         }
         if self.deferral.left.iter().any(|left| left.key == key) {
             return Some(Err(DEFERRED));

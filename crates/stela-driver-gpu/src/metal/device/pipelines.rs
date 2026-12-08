@@ -15,7 +15,7 @@ use crate::metal::{
     abi::{ConversionRounding, DataType, FunctionType, PrimitiveTopologyClass},
     command_buffer::{BoundPipeline, ComputePipelineState, IndirectCompute, RenderPipelineState},
     compiler::DEFERRED,
-    deferred::{COMPILING, Job},
+    deferred::{COMPILING, FAILED_IN_BACKGROUND, Job},
     error::{Error, Result, ensure, require},
     library::{self, Function, Header, Library},
     pipeline::{
@@ -303,8 +303,9 @@ struct PendingCreation {
     /// The device's count of adopted jobs when a draw last looked for the
     /// pipeline: until another job is adopted, draws skip without looking.
     looked: u64,
-    /// Its creation failed after it was answered: it draws nothing.
-    failed: bool,
+    /// How often its creation failed after it was answered: it is tried
+    /// again, each time after twice as many jobs, up to 256.
+    failed: u32,
 }
 
 /// What the device does of render pipelines whose creation goes on in the
@@ -1400,7 +1401,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.pipelines
             .render
             .get(id.0)
-            .is_ok_and(|render| render.pending.is_some_and(|pending| !pending.failed))
+            .is_ok_and(|render| render.pending.is_some())
     }
 
     /// What went on in the background since the last call, with the
@@ -1411,7 +1412,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .pipelines
             .render
             .iter()
-            .filter(|render| render.pending.is_some_and(|pending| !pending.failed))
+            .filter(|render| render.pending.is_some())
             .count() as u64;
         (!report.quiet()).then_some(report)
     }
@@ -1435,6 +1436,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// changes what a second run would change again. A call that left a job
     /// already runs again: it fails with `DEFERRED` and changes nothing.
     pub fn stop_deferring(&mut self) -> Result<()> {
+        // Its draws cannot look for a pipeline made in the background once
+        // it creates in its turn: they are looked for now.
+        let pending: Vec<u32> = self
+            .pipelines
+            .render
+            .iter()
+            .filter(|render| render.pending.is_some())
+            .filter_map(|render| u32::try_from(render.state.id).ok())
+            .collect();
+        for index in pending {
+            let _ = self.made_in_background(index);
+        }
         if self.deferred() {
             return Err(DEFERRED);
         }
@@ -1529,7 +1542,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // was adopted. Its archives' caches are what that job compiles from.
         let pending = vulkan.is_none().then_some(PendingCreation {
             looked: self.background.adopted,
-            failed: false,
+            failed: 0,
         });
         if pending.is_some() {
             self.background.report.pipelines += 1;
@@ -1948,6 +1961,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 self.background.report.skipped_draws += 1;
                 return Err(COMPILING);
             }
+            // Tried again by a later call's draw.
+            Err(FAILED_IN_BACKGROUND) => {
+                self.background.report.skipped_draws += 1;
+                return Err(COMPILING);
+            }
             Err(error) => return Err(error),
         };
         self.pipelines
@@ -1963,16 +1981,15 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// a draw last looked, the creation runs again, as its own call would,
     /// and takes what the job made. Until then, and while the call cannot
     /// look (it deferred, or creates in its turn), [`COMPILING`]: the draw
-    /// draws nothing. A creation that failed draws nothing ever after.
+    /// draws nothing. A creation that failed is tried again later.
     fn made_in_background(&mut self, index: u32) -> Result<Pipeline> {
         let adopted = self.background.adopted;
         let render = self.pipelines.render.get(index)?;
         let pending = render.pending.unwrap_or(PendingCreation {
             looked: adopted,
-            failed: true,
+            failed: 0,
         });
-        if pending.failed
-            || pending.looked == adopted
+        if adopted - pending.looked < 1 << pending.failed.min(8)
             || !self.backend.may_defer()
             || self.deferred()
         {
@@ -2025,7 +2042,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             Ok(None) | Err(Error::OutOfMemory) => {
                 render.pending = Some(PendingCreation {
                     looked: adopted,
-                    failed: false,
+                    failed: pending.failed,
                 });
                 self.background.report.skipped_draws += 1;
                 Err(COMPILING)
@@ -2033,12 +2050,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             Err(_) => {
                 render.pending = Some(PendingCreation {
                     looked: adopted,
-                    failed: true,
+                    failed: pending.failed.saturating_add(1),
                 });
                 self.background.report.skipped_draws += 1;
                 self.unsupported(
                     "draws of a render pipeline whose compile in the background failed after it \
-                     was answered, which draw nothing",
+                     was answered, which draw nothing until it is tried again",
                 );
                 Err(COMPILING)
             }

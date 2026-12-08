@@ -1427,6 +1427,49 @@ fn a_variant_draw_finds_the_pipeline_its_job_made_in_the_background() {
     );
 }
 
+/// A compile that failed in the background, as when memory ran short, is
+/// tried again, and the pipeline draws; a call about to create in its turn
+/// looks for it first.
+#[test]
+fn a_pipeline_that_failed_in_the_background_is_tried_again() {
+    use crate::metal::deferred::COMPILING;
+    let (mut device, lock) = background_device();
+    device.backend.failing_graphics = 1;
+    let vertex = device.new_function(LIBRARY, "vertex", Some(&[])).unwrap();
+    let fragment = device.new_function(LIBRARY, "fragment", Some(&[])).unwrap();
+    let id = device
+        .new_render_pipeline(&bicubic_request(vertex, fragment))
+        .unwrap();
+    device.set_background(false);
+    let state = device.render_pipeline_state(id).unwrap().id;
+    let run = |device: &mut Device<MockBackend, MockCompiler>| {
+        let jobs = device.take_background_jobs();
+        let count = jobs.len();
+        for job in jobs {
+            let done = job.run(&lock.lock.hold(lock.relax));
+            device.backend.adopt_job(done);
+            device.note_adopted(1);
+        }
+        count
+    };
+    let draw = |device: &mut Device<MockBackend, MockCompiler>| {
+        device.render_variant(state, [0; 2], PrimitiveTopologyClass::Unspecified)
+    };
+    assert_eq!(run(&mut device), 1);
+    assert_eq!(draw(&mut device), Err(COMPILING));
+    // Not at once: after two more jobs, of any call.
+    device.note_adopted(1);
+    assert_eq!(draw(&mut device), Err(COMPILING));
+    assert_eq!(run(&mut device), 0);
+    device.note_adopted(1);
+    assert_eq!(draw(&mut device), Err(COMPILING));
+    assert_eq!(run(&mut device), 1);
+    device.note_adopted(1);
+    device.stop_deferring().unwrap();
+    assert!(!device.render_pipeline_pending(id));
+    draw(&mut device).unwrap();
+}
+
 /// A pipeline macOS asks of its archives alone is not answered before they
 /// were looked in: it was, and drew nothing ever after when they lacked it.
 #[test]

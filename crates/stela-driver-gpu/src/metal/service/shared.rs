@@ -975,8 +975,9 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     }
 
     /// Runs a parked render pipeline creation or commit again once its
-    /// process has waited `ticks` for jobs ([`deferred::Waited`]), letting it go on without what the job
-    /// makes ([`deferred::COMPILING`]); zero waits for the job.
+    /// process has waited `ticks` for jobs ([`deferred::Waited`]), letting
+    /// it go on without what the job makes ([`deferred::COMPILING`]); zero
+    /// waits for the job.
     pub fn set_background_after(&self, ticks: u64) {
         self.background_after.store(ticks, Ordering::Release);
     }
