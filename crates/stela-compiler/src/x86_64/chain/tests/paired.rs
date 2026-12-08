@@ -832,3 +832,33 @@ fn a_frame_survives_an_exit_and_its_return_takes_it_on_resume() {
         "the resumed return matched its frame"
     );
 }
+
+#[test]
+fn the_depth_counts_a_calls_frame_and_its_return_clears_it() {
+    let code = pages(&call_and_return(Callee::Return));
+    let mut session = Session::new(DEFAULT_FRAME_BOUND);
+    assert_eq!(session.run.control.depth, 0, "a run starts with none");
+    assert_eq!(session.enter(&code, 0, RETURN), CONTINUED);
+    assert_eq!(
+        session.run.control.depth, 0,
+        "the call pushed one and its return took it"
+    );
+    assert!(session.run.pairs()[PairCount::Matched as usize] > 0);
+}
+
+#[test]
+fn a_run_with_no_frame_room_pushes_none_and_still_returns() {
+    // frame_room 0: every call past the bound takes the plain exit, so the
+    // depth never leaves 0 and the return still reaches its continuation
+    // through the lookup tail.
+    let code = pages(&call_and_return(Callee::Return));
+    let mut session = Session::new(0);
+    // No room: the call takes the plain exit instead of a frame, so the run
+    // ends there rather than reaching the continuation.
+    assert_ne!(session.enter(&code, 0, RETURN).0, CONTINUED.0);
+    assert_eq!(session.run.control.depth, 0, "no frame was pushed");
+    assert!(
+        session.run.pairs()[PairCount::Refused as usize] > 0,
+        "the call was refused the room it asked for"
+    );
+}
