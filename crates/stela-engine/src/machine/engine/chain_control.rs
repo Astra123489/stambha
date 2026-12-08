@@ -268,11 +268,20 @@ impl Owner {
         let control = self.storage.control.get();
         // SAFETY: the sole owner writes these non-budget fields outside native execution.
         unsafe {
-            core::ptr::addr_of_mut!((*control).frame_room).write(if epoch == 0 {
+            let room = if epoch == 0 {
                 0
             } else {
                 bound.saturating_mul(chain::FRAME_BYTES as u32)
-            });
+            };
+            let was = core::ptr::addr_of!((*control).retire_epoch).read();
+            // A frame holds the epoch of its push, and a return takes it only
+            // while the board's epoch is unchanged: once a block is retired
+            // the epoch moves, so the frames the depth counts are stale and go
+            // with it. No room for frames drops them for the same reason.
+            if room == 0 || was != epoch {
+                core::ptr::addr_of_mut!((*control).depth).write(0);
+            }
+            core::ptr::addr_of_mut!((*control).frame_room).write(room);
             core::ptr::addr_of_mut!((*control).retire_epoch).write(epoch);
         }
     }
