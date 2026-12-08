@@ -644,6 +644,9 @@ pub struct Keeper<R: Radio> {
     named_stage: &'static str,
     /// When the keeper entered the stage `named_stage` names.
     stage_since: u64,
+    /// The `stage_since` a departure stuck for 10 s was named at, so that it
+    /// is named once though its counters go on.
+    leaving_named: Option<u64>,
     /// When the running chip reset attempt started, and whether a slow one
     /// was named (MediaTek bring-up).
     recovery_since: Option<u64>,
@@ -781,6 +784,7 @@ impl<R: Radio> Keeper<R> {
             last_error: None,
             named_stage: "",
             stage_since: 0,
+            leaving_named: None,
             recovery_since: None,
             recovery_slow_noted: false,
             lost: None,
@@ -1365,8 +1369,10 @@ impl<R: Radio> Keeper<R> {
                 // wait for good; name it once, with where the station stood.
                 _ if R::NAME.starts_with("MT")
                     && !R::FAILS_THROUGH_RECEIVE
+                    && self.leaving_named != Some(self.stage_since)
                     && now.saturating_sub(self.stage_since) >= JOIN_TIMEOUT_US =>
                 {
+                    self.leaving_named = Some(self.stage_since);
                     let message = format!(
                         "{}: still leaving after 10 s (station {:?}, link {:?}, {})",
                         R::NAME,
