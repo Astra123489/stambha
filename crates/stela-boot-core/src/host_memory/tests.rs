@@ -481,18 +481,18 @@ const USB_3: u64 = 100_000_000;
 const PACK_23: u64 = 498_000_000;
 
 #[test]
-fn a_16_gb_pc_reads_the_first_quarter_gigabyte_of_its_pack_ahead() {
+fn a_pc_reads_the_records_its_packs_indexes_leave_room_for_ahead() {
     // The budget less a 498 MB pack's indexes (about 6 MiB).
     let room = pack_budget(free(16), 8, 8, GpuMemory::Own) - 6 * MIB;
     let bound = preload_bound(room);
-    assert_eq!(bound, 246 * MIB);
-    // Three quarters of the room still grows the window and the guest.
-    assert!(room - bound >= 3 * room / 4 - ALIGNMENT);
-    // An 8 GB PC reads ahead a fourth of its smaller room.
-    assert_eq!(
-        preload_bound(pack_budget(free(8), 8, 8, GpuMemory::Own) - 6 * MIB),
-        122 * MIB
-    );
+    // The whole of that room: a record not read ahead is read on demand
+    // while an app starts, at the 142 ms BOOT 42 measured against the
+    // 1556 MB/s of reading it here.
+    assert_eq!(bound, room / ALIGNMENT * ALIGNMENT);
+    assert!(bound > 246 * MIB, "{bound}");
+    // A smaller PC reads its own room, which is smaller but still whole.
+    let small = pack_budget(free(8), 8, 8, GpuMemory::Own) - 6 * MIB;
+    assert_eq!(preload_bound(small), small / ALIGNMENT * ALIGNMENT);
     // A larger PC reads no more than the most.
     assert_eq!(
         preload_bound(pack_budget(free(128), 16, 16, GpuMemory::Own)),
@@ -546,20 +546,26 @@ fn a_16_gb_pc_holds_its_whole_pack_in_the_background_and_still_grows_its_window(
 }
 
 #[test]
-fn a_preload_holds_the_boot_two_seconds_at_most_whatever_the_stick() {
+fn a_preload_holds_the_boot_its_time_bound_at_most_whatever_the_device() {
     let bound = 246 * MIB;
     // Reading the whole pack before the guest would cost 14 s on USB 2 and
-    // 5 s on USB 3: the reason the read stops at a time bound.
+    // 5 s on USB 3: the reason the read still stops at a time bound.
     assert_eq!(PACK_23 * 1000 / USB_2, 14_228);
     assert_eq!(PACK_23 * 1000 / USB_3, 4_980);
-    // USB 2: the first 70 MB, in the two seconds.
-    assert_eq!(preload_reads(bound, USB_2), (70_000_000, PRELOAD_MILLIS));
-    // USB 3: 200 MB in two seconds, within the bound.
-    assert_eq!(preload_reads(bound, USB_3), (200_000_000, PRELOAD_MILLIS));
-    // A fast stick or an NVMe reads the bound and stops early.
+    // The 8 s bound is generous enough that even a USB 2 stick finishes
+    // the whole bound inside it.
+    let (bytes, millis) = preload_reads(bound, USB_2);
+    assert_eq!(bytes, bound);
+    assert!(millis < PRELOAD_MILLIS, "{millis}");
+    // A device four times slower is stopped by the time bound instead.
+    let (slow, slow_millis) = preload_reads(bound, USB_2 / 4);
+    assert!(slow < bound, "{slow} of {bound}");
+    assert_eq!(slow_millis, PRELOAD_MILLIS);
+    // USB 3 and an NVMe read the whole bound and stop early.
+    assert_eq!(preload_reads(bound, USB_3).0, bound);
     let (bytes, millis) = preload_reads(bound, 400_000_000);
     assert_eq!(bytes, bound);
-    assert!(millis < 700, "{millis}");
+    assert!(millis < PRELOAD_MILLIS, "{millis}");
     // A reader that reads nothing holds the boot no time.
     assert_eq!(preload_reads(0, USB_2), (0, 0));
 }
