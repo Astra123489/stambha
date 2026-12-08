@@ -723,3 +723,112 @@ fn paired_and_looked_up_return_costs() {
         );
     }
 }
+
+/// A PE's paired-frame stack: the region [`crate::x86_64::block_entry`]
+/// switches to, which the engine's own pushes cannot reach.
+struct Frames {
+    stack: Vec<u64>,
+}
+
+/// Words of the frame stack: 64 KiB, far above `DEFAULT_FRAME_BOUND`'s
+/// 64 * 48 = 3072 bytes.
+const FRAMES: usize = 8192;
+
+impl Frames {
+    fn new() -> Self {
+        Self {
+            stack: vec![0u64; FRAMES],
+        }
+    }
+    /// The top, 16-byte aligned as the entry leaves RSP.
+    fn top(&self) -> u64 {
+        (self.stack.as_ptr() as u64 + (FRAMES * 8) as u64) & !0xf
+    }
+}
+
+/// One PE across two native calls: its state, its control and its frame
+/// stack, so the frames a run leaves are the next run's to resume.
+struct Session {
+    run: Run,
+    state: Box<GuestState>,
+    frames: Frames,
+}
+
+impl Session {
+    fn new(bound: u32) -> Self {
+        let mut run = Run::new(bound);
+        let frames = Frames::new();
+        let mut state = Box::new(GuestState::default());
+        state.anchors[Anchor::Control] = &raw mut *run.control as u64;
+        state.account = run.account.0;
+        state.frame_top = crate::ExitStack(frames.top());
+        Self {
+            run,
+            state,
+            frames,
+        }
+    }
+
+    /// Enter `code` at `at` with RSI = `target` on the frames' stack.
+    fn enter(&mut self, code: &Pages, at: usize, target: u64) -> (u64, u64) {
+        let entry = (code.0 as usize + at) as *const u8;
+        let before = stack_pointer();
+        // SAFETY: the code has the block ABI, and the frame stack, the
+        // state and the control outlive the call.
+        let result = unsafe {
+            crate::x86_64::block_entry::enter(entry, &mut *self.state, target, 0)
+        };
+        assert_eq!(stack_pointer(), before, "the engine's stack comes back");
+        self.run.account = Account(self.state.account);
+        (result as u64, (result >> 64) as u64)
+    }
+
+    /// Resume the frames a previous run left, at `exit_rsp - 48 * depth`.
+    fn resume(&mut self, code: &Pages, at: usize, target: u64) -> (u64, u64) {
+        let depth = u64::from(self.run.control.depth);
+        let base = self.state.exit_rsp.0 - FRAME_BYTES as u64 * depth;
+        assert!(
+            base >= self.frames.stack.as_ptr() as u64,
+            "the resume point lies in the frame stack"
+        );
+        self.state.frame_rsp = crate::ExitStack(base);
+        let entry = (code.0 as usize + at) as *const u8;
+        let before = stack_pointer();
+        // SAFETY: as for `enter`, at the base of the frames `depth` counts.
+        let result = unsafe {
+            crate::x86_64::block_entry::resume(entry, &mut *self.state, target, 0)
+        };
+        assert_eq!(stack_pointer(), before, "the engine's stack comes back");
+        self.run.account = Account(self.state.account);
+        (result as u64, (result >> 64) as u64)
+    }
+}
+
+/// A block that is nothing but its return, for a run resumed with a frame.
+fn returning_only() -> Vec<u8> {
+    let mut code = Code::pinned();
+    returning(&mut code.asm());
+    code.into_bytes()
+}
+
+#[test]
+fn a_frame_survives_an_exit_and_its_return_takes_it_on_resume() {
+    let call = pages(&call_and_return(Callee::Exit));
+    let ret = pages(&returning_only());
+    let mut session = Session::new(DEFAULT_FRAME_BOUND);
+    // The callee exits, leaving the call's frame below the entry's.
+    let (first, _) = session.enter(&call, 0, RETURN);
+    assert_ne!(first, CONTINUED.0, "the callee exited before returning");
+    assert_eq!(
+        session.run.control.depth, 1,
+        "the call's frame outlived the exit"
+    );
+    // Resumed with that frame, the return takes it: the continuation the
+    // frame names runs, rather than the return exiting.
+    assert_eq!(session.resume(&ret, 0, RETURN), CONTINUED);
+    assert_eq!(session.run.control.depth, 0, "the frame was taken");
+    assert!(
+        session.run.pairs()[PairCount::Matched as usize] > 0,
+        "the resumed return matched its frame"
+    );
+}
