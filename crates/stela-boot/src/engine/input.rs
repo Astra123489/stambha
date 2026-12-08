@@ -197,6 +197,7 @@ impl HostInput {
     /// at TSC `now` into the guest's absolute pointer's, at the host's
     /// position ([`host_cursor::Pointer::convert`]); otherwise leave them.
     pub fn host_cursor(&mut self, inputs: &mut Vec<Input>, now: u64, tsc_hz: u64) {
+        host_cursor::HOST_CURSOR.tap_waiting(trackpad::tap_waiting());
         self.pointer
             .convert(&host_cursor::HOST_CURSOR, inputs, now, tsc_hz);
     }

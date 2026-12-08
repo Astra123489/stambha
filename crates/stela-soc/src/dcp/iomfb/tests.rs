@@ -3613,6 +3613,8 @@ fn the_host_cursor_follows_every_vblank_while_the_guest_draws() {
         // not matter here.
         let mut present = |methods: &mut Methods, now: u64| {
             if deferred {
+                // As the machine does before it composes.
+                methods.look_at_cursor(&mut |_, _| true);
                 let compose = methods
                     .compose(now, DART_PAGE, |_| Ok(GUEST))
                     .expect("a frame to compose");

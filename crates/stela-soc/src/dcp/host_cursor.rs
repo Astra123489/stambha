@@ -52,6 +52,18 @@
 //! went back and forth between the host's pointer and the guest's lagging
 //! own, 38 times in ten seconds (`locks=38 unlocks=38`).
 //!
+//! Where the tip is in a surface is read from the surface's own pixels once
+//! the shape is known ([`image`]), at an edge too, so no placement's
+//! position is guessed. The guess took another of the positions a band
+//! along an edge holds whenever the guest's lag changed, and kept it at
+//! rest, so the pointer stood away from where a click landed (Garvit's
+//! test6-n: the windows with placements at an edge had a `divergence_px` of
+//! 321 to 573 at most, those without 38 and 73).
+//!
+//! A press always follows the position it was made at, in the tablet's one
+//! queue. After a tap, which is the trackpad's, moves wait until the guest
+//! has read it ([`Shared::tap_waiting`]).
+//!
 //! With `--trackpad`, the touchpad's frames go to the guest's trackpad,
 //! which moves its pointer by one finger's travel itself, with macOS's
 //! acceleration the host cannot follow. So one finger moves the host's
@@ -71,6 +83,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use stela_drivers::input::{Input, POINTER_MAX};
 
+mod image;
+pub use image::Image;
+use image::Images;
 mod touch;
 use touch::Touch;
 pub use touch::TouchCounts;
@@ -83,6 +98,21 @@ const MATCHED: usize = 256;
 /// The host's pointer is still once no position was given for this long,
 /// in counter ticks (200 ms).
 pub const STILL_TICKS: u64 = crate::counter::FREQUENCY_HZ / 5;
+/// The guest has settled once the host gave no position and the guest
+/// placed its pointer nowhere new for this long (1 s: the longest stall
+/// seen was 950 ms).
+const SETTLED_TICKS: u64 = crate::counter::FREQUENCY_HZ;
+/// A new shape's hotspot this near the last one's, each way, is taken after
+/// [`STILL_TICKS`] already.
+const ALIKE: i32 = 32;
+/// The guest's newest placements whose tip is kept.
+const TIPS: usize = 16;
+/// The pointer moving this far on screen with no position given is a jump.
+const JUMP: u64 = 50;
+/// How long moves still wait after the guest read a tap's last frame, and
+/// how long they wait at most, in microseconds.
+const TAP_GRACE_US: u64 = 30_000;
+const TAP_HOLD_US: u64 = 500_000;
 /// The largest pointer surface taken for a pointer, each way.
 const LARGEST: u32 = 256;
 /// The placements away from the edges the hotspot did not explain, each at
@@ -123,6 +153,12 @@ pub struct Shared {
     /// display last set them.
     locked: AtomicBool,
     hotspot: AtomicU64,
+    /// The guest has not read a tap given its trackpad yet.
+    tap: AtomicBool,
+    /// The guest is to be given the host's position again.
+    again: AtomicBool,
+    /// Where the display last showed the pointer's tip.
+    tip: AtomicU64,
 }
 
 /// The host cursor of this boot.
@@ -141,7 +177,11 @@ const SHAPES: usize = 9;
 const ALONE: usize = 10;
 const GIVEN_UNLOCKED: usize = 11;
 const EDGES: usize = 12;
-const COUNTS: usize = 13;
+const CLICKS: usize = 13;
+const CLICKED_OFF: usize = 14;
+const JUMPS: usize = 15;
+const GUESSED: usize = 16;
+const COUNTS: usize = 17;
 
 /// What the host cursor did since the counts were last taken.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -176,6 +216,15 @@ pub struct Counts {
     pub warps: u64,
     /// New hotspots found while the host's pointer was still.
     pub shapes: u64,
+    /// Presses given the tablet, and how far the position of one stood from
+    /// where the display last showed the pointer, at most.
+    pub clicks: u64,
+    pub clicked_off: u64,
+    /// Times the pointer moved over 50 pixels on screen with no position
+    /// given meanwhile.
+    pub jumps: u64,
+    /// Placements whose tip the pixels did not tell.
+    pub guessed: u64,
     /// Whether a hotspot is known now, and the hotspot.
     pub locked: bool,
     pub hotspot: (i32, i32),
@@ -206,7 +255,15 @@ impl Shared {
             counts: [const { AtomicU64::new(0) }; COUNTS],
             locked: AtomicBool::new(false),
             hotspot: AtomicU64::new(0),
+            tap: AtomicBool::new(false),
+            again: AtomicBool::new(false),
+            tip: AtomicU64::new(u64::MAX),
         }
+    }
+
+    /// Whether the guest has yet to read a tap given its trackpad.
+    pub fn tap_waiting(&self, waiting: bool) {
+        self.tap.store(waiting, Ordering::Relaxed);
     }
 
     /// Turn the host cursor on: the input service gives the guest absolute
@@ -254,11 +311,17 @@ impl Shared {
     /// The host's position is `(x, y)`, clamped to the screen, and is given
     /// the guest: the history records it.
     pub fn place(&self, x: i32, y: i32) -> (i32, i32) {
+        let (x, y) = self.set(x, y);
+        self.give(x, y);
+        (x, y)
+    }
+
+    /// The host's position is `(x, y)`, clamped to the screen.
+    fn set(&self, x: i32, y: i32) -> (i32, i32) {
         let (width, height) = self.screen().unwrap_or((1, 1));
         let x = x.clamp(0, width as i32 - 1);
         let y = y.clamp(0, height as i32 - 1);
         self.store(x, y);
-        self.give(x, y);
         (x, y)
     }
 
@@ -306,6 +369,11 @@ impl Shared {
         positions
     }
 
+    /// The hotspots taken since the counts were last taken.
+    fn locks(&self) -> u64 {
+        self.counts[LOCKS].load(Ordering::Relaxed)
+    }
+
     fn count(&self, which: usize, by: u64) {
         self.counts[which].fetch_add(by, Ordering::Relaxed);
     }
@@ -338,6 +406,10 @@ impl Shared {
             edges: take(EDGES),
             warps: take(WARPS),
             shapes: take(SHAPES),
+            clicks: take(CLICKS),
+            clicked_off: take(CLICKED_OFF),
+            jumps: take(JUMPS),
+            guessed: take(GUESSED),
             locked: self.locked.load(Ordering::Relaxed),
             hotspot: unpack(self.hotspot.load(Ordering::Relaxed)),
         }
@@ -376,6 +448,11 @@ pub struct Pointer {
     /// The host's position, as [`Shared`] keeps it, when a touch that may
     /// be a tap landed, until a mouse moves.
     home: Option<u64>,
+    /// The position the guest was last given, and, in microseconds, since
+    /// when moves wait for a tap and when the guest had read it.
+    sent: Option<(i32, i32)>,
+    held_since: Option<u64>,
+    tap_read: Option<u64>,
 }
 
 /// The gain, in 1/256 pixels a count, at `speed` counts a millisecond in
@@ -403,6 +480,8 @@ impl Pointer {
         };
         let now_us = (u128::from(now) * 1_000_000 / u128::from(tsc_hz.max(1))) as u64;
         let late = self.touch.idle(now_us).into_iter().map(Input::Touch);
+        let hold = self.hold(shared, now_us);
+        let again = !hold && shared.again.swap(false, Ordering::AcqRel);
         if !inputs.iter().any(|input| {
             matches!(
                 input,
@@ -413,40 +492,38 @@ impl Pointer {
             )
         }) {
             inputs.splice(0..0, late);
+            // A move that waited for a tap, or one the guest lost.
+            if again || !hold && self.sent.is_some_and(|sent| sent != shared.position()) {
+                self.give(shared, inputs);
+            }
             return;
         }
         let gain = self.gain(inputs, now, tsc_hz);
         let mut converted = Vec::with_capacity(inputs.len());
         converted.extend(late);
-        let mut moved = None;
-        let give = |moved: &mut Option<(i32, i32)>, converted: &mut Vec<Input>| {
-            if let Some((x, y)) = moved.take() {
-                shared.give(x, y);
-                converted.push(Input::Move {
-                    x: tablet(x, width),
-                    y: tablet(y, height),
-                });
-            }
-        };
+        // Each run of motion is given as one move.
+        let mut moved = false;
         for input in inputs.drain(..) {
+            if !matches!(input, Input::Motion { .. } | Input::Touch(_))
+                && core::mem::take(&mut moved)
+                && !hold
+            {
+                self.give(shared, &mut converted);
+            }
             match input {
                 Input::Motion { dx, dy } => {
                     self.home = None;
-                    moved = Some(shared.advance(dx.into(), dy.into(), gain, width, height));
+                    shared.advance(dx.into(), dy.into(), gain, width, height);
+                    moved = true;
                 }
                 Input::Move { x, y } => {
                     self.home = None;
-                    give(&mut moved, &mut converted);
-                    let (x, y) = shared.place(pixel(x, width), pixel(y, height));
-                    converted.push(Input::Move {
-                        x: tablet(x, width),
-                        y: tablet(y, height),
-                    });
+                    shared.set(pixel(x, width), pixel(y, height));
+                    self.give(shared, &mut converted);
                 }
                 Input::MouseButtons(held) => {
-                    give(&mut moved, &mut converted);
                     self.mouse_tablet = held & TABLET_BUTTONS;
-                    self.give_buttons(&mut converted);
+                    self.give_buttons(shared, &mut converted);
                     let side = held & !TABLET_BUTTONS;
                     if side != self.side_buttons {
                         self.side_buttons = side;
@@ -459,32 +536,67 @@ impl Pointer {
                         && let Some(home) = self.home.take()
                         && shared.position.swap(home, Ordering::AcqRel) != home
                     {
-                        moved = Some(shared.position());
+                        moved = true;
                     }
                     if taken.landed {
                         self.home = Some(shared.position.load(Ordering::Acquire));
                     }
                     if let Some((dx, dy)) = taken.travel {
-                        moved = Some(shared.advance(dx, dy, 1, width, height));
+                        shared.advance(dx, dy, 1, width, height);
+                        moved = true;
                     }
-                    // The position first, so a press lands where it is.
-                    give(&mut moved, &mut converted);
+                    // The position first, so a press or a tap lands there.
+                    let tapped = taken.home && self.sent != Some(shared.position());
+                    if core::mem::take(&mut moved) && !hold || tapped {
+                        self.give(shared, &mut converted);
+                    }
                     self.touch_tablet = if taken.tablet {
                         frame.buttons & TABLET_BUTTONS
                     } else {
                         0
                     };
-                    self.give_buttons(&mut converted);
+                    self.give_buttons(shared, &mut converted);
                     converted.extend(taken.frames.into_iter().map(Input::Touch));
                 }
-                other => {
-                    give(&mut moved, &mut converted);
-                    converted.push(other);
-                }
+                other => converted.push(other),
             }
         }
-        give(&mut moved, &mut converted);
+        if moved && !hold {
+            self.give(shared, &mut converted);
+        }
         *inputs = converted;
+    }
+
+    /// Whether moves wait for the guest to read a tap.
+    fn hold(&mut self, shared: &Shared, now_us: u64) -> bool {
+        if shared.tap.load(Ordering::Relaxed) {
+            let since = *self.held_since.get_or_insert(now_us);
+            self.tap_read = None;
+            return now_us.saturating_sub(since) < TAP_HOLD_US;
+        }
+        if self.held_since.is_none() {
+            return false;
+        }
+        let read = *self.tap_read.get_or_insert(now_us);
+        if now_us.saturating_sub(read) < TAP_GRACE_US {
+            return true;
+        }
+        (self.held_since, self.tap_read) = (None, None);
+        false
+    }
+
+    /// Give the guest the host's position.
+    fn give(&mut self, shared: &Shared, converted: &mut Vec<Input>) {
+        let Some((width, height)) = shared.screen() else {
+            return;
+        };
+        let (x, y) = shared.position();
+        self.sent = Some((x, y));
+        shared.give(x, y);
+        converted.push(Input::Move {
+            x: tablet(x, width),
+            y: tablet(y, height),
+        });
     }
 
     /// What the touchpad did since this was last called.
@@ -494,11 +606,27 @@ impl Pointer {
 
     /// Give the tablet the buttons the mouse and a touchpad press hold,
     /// when they changed.
-    fn give_buttons(&mut self, converted: &mut Vec<Input>) {
+    fn give_buttons(&mut self, shared: &Shared, converted: &mut Vec<Input>) {
         let held = self.mouse_tablet | self.touch_tablet;
         // None held is what the tablet starts with: nothing to give.
-        if self.tablet_buttons.replace(held).unwrap_or(0) != held {
-            converted.push(Input::Buttons(held));
+        let before = self.tablet_buttons.replace(held).unwrap_or(0);
+        if before == held {
+            return;
+        }
+        // A button's report has the position the tablet last had: not the
+        // host's before the first move, while one waits, or after a move
+        // of the guest's own that the host followed.
+        let position = shared.position();
+        if self.sent != Some(position) {
+            self.give(shared, converted);
+        }
+        converted.push(Input::Buttons(held));
+        if held & !before != 0 {
+            shared.count(CLICKS, 1);
+            let tip = shared.tip.load(Ordering::Relaxed);
+            if tip != u64::MAX {
+                shared.most(CLICKED_OFF, distance(position, unpack(tip)));
+            }
         }
     }
 
@@ -634,6 +762,9 @@ struct Evidence {
     candidates: Vec<(i32, i32)>,
 }
 
+/// A placement's surface (its I/O address), its origin and the tip in it.
+type Tip = (u64, (i32, i32), (i32, i32));
+
 /// The display's side: the hotspot learned from the guest's placements
 /// ([`Self::observe`]) and the pointer layer shown at the host's position
 /// ([`Self::place`]).
@@ -657,6 +788,14 @@ pub struct Tracker {
     /// count last changed.
     given: u64,
     still_since: u64,
+    /// The shapes the guest drew; the tip of each of its newest placements
+    /// whose pixels told it, by surface and origin; and the newest
+    /// placement, if away from the edges, until the guest settled at it.
+    images: Images,
+    tips: Vec<Tip>,
+    last: Option<(Shape, u64)>,
+    /// Where the tip was last shown, and the positions given by then.
+    drawn: Option<((i32, i32), u64)>,
 }
 
 impl Tracker {
@@ -670,6 +809,10 @@ impl Tracker {
             origin: None,
             given: shared.given(),
             still_since: 0,
+            images: Images::default(),
+            tips: Vec::new(),
+            last: None,
+            drawn: None,
         }
     }
 
@@ -690,6 +833,7 @@ impl Tracker {
             self.given = given;
             self.still_since = now;
         }
+        self.settle(now);
     }
 
     fn still(&self, now: u64) -> bool {
@@ -721,6 +865,13 @@ impl Tracker {
     /// submitted at counter `now`.
     pub fn observe(&mut self, layer: &Layer, screen: (u32, u32), now: u64) {
         self.tick(now);
+        let still = self.still(now);
+        self.guess(layer, screen, now, still);
+    }
+
+    /// [`Self::observe`] without the surface's pixels, the guest taken to
+    /// have caught up if `still`.
+    fn guess(&mut self, layer: &Layer, screen: (u32, u32), now: u64, still: bool) {
         // A layer that is no pointer (a video in its slot) shows as the
         // guest placed it ([`Self::place`]) and tells nothing of the hotspot.
         let Some(shape) = Shape::of(layer, screen) else {
@@ -737,7 +888,7 @@ impl Tracker {
         let (left_right, top_bottom) = shape.edges(screen);
         if left_right || top_bottom {
             self.shared.count(EDGES, 1);
-            self.anchor(&shape, &positions, screen);
+            self.anchor(&shape, &positions, screen, still);
             return;
         }
         if let Some(hotspot) = self.hotspot {
@@ -759,7 +910,7 @@ impl Tracker {
             // hotspot, until another is certain.
             self.shared.count(MISSES, 1);
         }
-        if self.still(now) {
+        if still {
             let hotspot = (newest.0 - origin.0, newest.1 - origin.1);
             if shape.holds(hotspot) {
                 // A new shape at rest: the guest has caught up.
@@ -782,11 +933,156 @@ impl Tracker {
         self.challenge(&shape, &positions);
     }
 
+    /// [`Self::observe`] with the surface's pixels, `None` when they could
+    /// not be read or hold nothing.
+    pub fn observe_image(
+        &mut self,
+        layer: &Layer,
+        screen: (u32, u32),
+        now: u64,
+        image: Option<Image>,
+    ) {
+        let (Some(image), Some(shape)) = (image, Shape::of(layer, screen)) else {
+            self.last = None;
+            self.observe(layer, screen, now);
+            return;
+        };
+        self.tick(now);
+        let origin = shape.origin;
+        let key = layer.surface.iova;
+        self.tips
+            .retain(|&(at, from, _)| (at, from) != (key, origin));
+        let edges = shape.edges(screen);
+        let edge = edges.0 || edges.1;
+        let tip = if edge {
+            self.last = None;
+            self.images.tip(&image, edges)
+        } else {
+            self.last = Some((shape, now));
+            self.images.whole(image).hotspot
+        };
+        let Some(tip) = tip else {
+            self.shared.count(GUESSED, 1);
+            // A shape not seen before may be learned as it moves; at rest
+            // [`Self::settle`] learns it.
+            let before = self.shared.locks();
+            self.guess(layer, screen, now, false);
+            if !edge
+                && self.shared.locks() != before
+                && let (Some(hotspot), Some(known)) = (self.hotspot, self.images.newest())
+            {
+                known.hotspot = Some(hotspot);
+                known.agreed = Some(origin);
+            }
+            return;
+        };
+        if !edge && self.hotspot != Some(tip) {
+            self.lock(tip);
+        }
+        if self.origin.replace(origin) != Some(origin) {
+            self.shared.count(GUEST_MOVES, 1);
+        }
+        self.shared.count(EDGES, u64::from(edge));
+        if self.tips.len() == TIPS {
+            self.tips.remove(0);
+        }
+        self.tips.push((key, origin, tip));
+        let guest = (origin.0 + tip.0, origin.1 + tip.1);
+        let positions = self.shared.recent(MATCHED);
+        match positions.iter().position(|&at| near(at, guest)) {
+            Some(back) => {
+                self.lag = back;
+                self.diverged(positions[0], positions[back]);
+            }
+            None => self.shared.count(MISSES, 1),
+        }
+    }
+
+    /// Once the guest has settled at its last placement, away from the
+    /// edges, its pointer is taken to be at the position last given: a
+    /// shape's hotspot is learned from it until it is sure. A sure one says
+    /// where the guest's pointer is. Elsewhere than the host's, it is at a
+    /// position given before, and is given the newest again, or the guest
+    /// moved it itself, and the host follows.
+    fn settle(&mut self, now: u64) {
+        let Some((shape, at)) = self.last else {
+            return;
+        };
+        let rested = now.saturating_sub(self.still_since.max(at));
+        if rested < STILL_TICKS {
+            return;
+        }
+        let positions = self.shared.recent(MATCHED);
+        let (Some(&newest), Some(known)) = (positions.first(), self.images.newest()) else {
+            return;
+        };
+        let origin = shape.origin;
+        let held = (newest.0 - origin.0, newest.1 - origin.1);
+        let alike = self
+            .hotspot
+            .is_none_or(|(x, y)| (held.0 - x).abs() <= ALIKE && (held.1 - y).abs() <= ALIKE);
+        if rested < SETTLED_TICKS && (known.hotspot.is_some() || !alike) {
+            return;
+        }
+        if rested >= SETTLED_TICKS {
+            self.last = None;
+        }
+        if known.hotspot.is_some_and(|hotspot| near(hotspot, held)) {
+            known.sure |= known.agreed.replace(origin).is_some_and(|at| at != origin);
+        } else if let (Some(hotspot), true) = (known.hotspot, known.sure) {
+            let guest = (origin.0 + hotspot.0, origin.1 + hotspot.1);
+            if positions.iter().any(|&at| near(at, guest)) {
+                self.shared.again.store(true, Ordering::Release);
+            } else {
+                self.shared.place(guest.0, guest.1);
+                self.given = self.shared.given();
+                self.still_since = now;
+                self.shared.count(WARPS, 1);
+            }
+        } else if shape.holds(held) {
+            known.hotspot = Some(held);
+            known.agreed = Some(origin);
+            self.tips.retain(|&(_, from, _)| from != origin);
+            self.shared.count(SHAPES, 1);
+            self.lock(held);
+        }
+    }
+
+    /// The tip in `layer`'s surface, if its pixels told it.
+    fn tip(&self, layer: &Layer, shape: &Shape) -> Option<(i32, i32)> {
+        self.tips
+            .iter()
+            .rev()
+            .find(|&&(key, origin, _)| (key, origin) == (layer.surface.iova, shape.origin))
+            .map(|&(.., tip)| tip)
+    }
+
+    /// The display showed the guest's pointer `layer` as `shown`.
+    pub fn drew(&mut self, layer: &Layer, shown: &Layer, screen: (u32, u32)) {
+        let (Some(hotspot), Some(shape)) = (self.hotspot, Shape::of(layer, screen)) else {
+            return;
+        };
+        let tip = self.tip(layer, &shape).unwrap_or(hotspot);
+        let at = (
+            shown.destination.x as i32 - shown.source.x as i32 + tip.0,
+            shown.destination.y as i32 - shown.source.y as i32 + tip.1,
+        );
+        self.shared.tip.store(pack(at.0, at.1), Ordering::Relaxed);
+        let given = self.shared.given();
+        if let Some((before, then)) = self.drawn.replace((at, given))
+            && then == given
+            && distance(before, at) > JUMP
+        {
+            self.shared.count(JUMPS, 1);
+        }
+    }
+
     /// A placement at an edge: the position it was for, among those it
     /// fits with the hotspot the one whose lag is nearest the guest's last,
     /// is kept for showing it ([`Self::place`]).
-    fn anchor(&mut self, shape: &Shape, positions: &[(i32, i32)], screen: (u32, u32)) {
-        let lag = self.lag;
+    fn anchor(&mut self, shape: &Shape, positions: &[(i32, i32)], screen: (u32, u32), still: bool) {
+        // At rest the guest has caught up.
+        let lag = if still { 0 } else { self.lag }.min(positions.len() - 1);
         let fitting = self.hotspot.and_then(|hotspot| {
             positions
                 .iter()
@@ -798,7 +1094,7 @@ impl Tracker {
         if let Some(shown) = fitting {
             self.diverged(positions[0], shown);
         }
-        let shown = fitting.unwrap_or(positions[lag.min(positions.len() - 1)]);
+        let shown = fitting.unwrap_or(positions[lag]);
         self.anchors.retain(|&(at, _)| at != shape.origin);
         if self.anchors.len() == ANCHORS {
             self.anchors.remove(0);
@@ -883,12 +1179,15 @@ impl Tracker {
         let hotspot = self.hotspot?;
         let shape = Shape::of(layer, screen)?;
         let (x, y) = self.shared.position();
+        let told = self.tip(layer, &shape);
+        let hotspot = told.unwrap_or(hotspot);
         let mut origin = (x - hotspot.0, y - hotspot.1);
         // Against an edge the guest drew its image further across the
         // surface for the position it showed: the layer moves by as far as
         // the host's position is from that one.
         let (left_right, top_bottom) = shape.edges(screen);
         if (left_right || top_bottom)
+            && told.is_none()
             && let Some(&(_, shown)) = self
                 .anchors
                 .iter()
@@ -936,3 +1235,6 @@ mod tests;
 
 #[cfg(test)]
 mod touch_tests;
+
+#[cfg(test)]
+mod place_tests;

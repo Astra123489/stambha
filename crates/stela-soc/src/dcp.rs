@@ -641,6 +641,20 @@ impl Coprocessor {
         self.link.borrow_mut().service_mut().finish_compose(0)
     }
 
+    /// Whether the guest placed its pointer since [`Self::look_at_cursor`].
+    pub fn cursor_seen(&self) -> bool {
+        self.link.borrow().service().cursor_seen()
+    }
+
+    /// Read what the guest drew in its pointer's new placements through
+    /// `port` ([`host_cursor`]).
+    pub fn look_at_cursor(&mut self, port: &mut Port<'_, '_>) {
+        self.link
+            .borrow_mut()
+            .service_mut()
+            .look_at_cursor(&mut |iova, bytes| port.read(iova, bytes).is_ok());
+    }
+
     pub fn present(&mut self, now: u64, port: &mut Port<'_, '_>) -> Result<()> {
         let mut link = self.link.borrow_mut();
         link.service_mut()
