@@ -762,6 +762,9 @@ struct Evidence {
     candidates: Vec<(i32, i32)>,
 }
 
+/// A placement's surface (its I/O address), its origin and the tip in it.
+type Tip = (u64, (i32, i32), (i32, i32));
+
 /// The display's side: the hotspot learned from the guest's placements
 /// ([`Self::observe`]) and the pointer layer shown at the host's position
 /// ([`Self::place`]).
@@ -789,7 +792,7 @@ pub struct Tracker {
     /// whose pixels told it, by surface and origin; and the newest
     /// placement, if away from the edges, until the guest settled at it.
     images: Images,
-    tips: Vec<(u64, (i32, i32), (i32, i32))>,
+    tips: Vec<Tip>,
     last: Option<(Shape, u64)>,
     /// Where the tip was last shown, and the positions given by then.
     drawn: Option<((i32, i32), u64)>,

@@ -54,9 +54,14 @@ struct Guest {
     buttons: u8,
     landed: Vec<(i32, i32)>,
     look: Look,
+    /// How many steps after reading a position the guest draws it, and the
+    /// positions it had, a step each.
+    lag: usize,
+    had: Vec<(i32, i32)>,
     /// Its newest placement, the tip in that surface and what it shows.
     layer: Option<Layer>,
     drawn: ((i32, i32), Look),
+    shows: Option<(i32, i32)>,
     surface: u64,
     time: u64,
     /// The tip on the screen and the host's position, each vblank.
@@ -83,8 +88,11 @@ impl Guest {
             buttons: 0,
             landed: Vec::new(),
             look: Look::Arrow,
+            lag: 0,
+            had: Vec::new(),
             layer: None,
             drawn: ((0, 0), Look::Arrow),
+            shows: None,
             surface: 0,
             time: 1_000,
             tips: Vec::new(),
@@ -126,14 +134,15 @@ impl Guest {
         }
     }
 
-    /// The guest draws its pointer where it has it now.
-    fn draw(&mut self) {
+    /// The guest draws its pointer at `at`.
+    fn draw(&mut self, at: (i32, i32)) {
         let hotspot = self.look.hotspot();
         let origin = (
-            (self.at.0 - hotspot.0).clamp(0, self.size.0 as i32 - SIDE),
-            (self.at.1 - hotspot.1).clamp(0, self.size.1 as i32 - SIDE),
+            (at.0 - hotspot.0).clamp(0, self.size.0 as i32 - SIDE),
+            (at.1 - hotspot.1).clamp(0, self.size.1 as i32 - SIDE),
         );
-        let tip = (self.at.0 - origin.0, self.at.1 - origin.1);
+        let tip = (at.0 - origin.0, at.1 - origin.1);
+        self.shows = Some(at);
         self.surface = (self.surface + 1) % 3;
         let rect = |x, y| Rect {
             x,
@@ -186,10 +195,11 @@ impl Guest {
             self.time += 8;
             self.inputs(Vec::new());
             if !stalled {
-                let before = self.at;
                 self.read();
-                if self.at != before || self.look != self.drawn.1 || self.layer.is_none() {
-                    self.draw();
+                self.had.push(self.at);
+                let at = self.had[self.had.len().saturating_sub(self.lag + 1)];
+                if self.shows != Some(at) || self.look != self.drawn.1 {
+                    self.draw(at);
                 }
             }
             self.vblank();
@@ -279,6 +289,28 @@ fn near_the_edges_whatever_the_lag_the_tip_is_where_a_click_lands() {
     }
 }
 
+/// A guest slow to draw what it read, quicker or slower once the pointer is
+/// in the band along an edge, then at rest there.
+#[test]
+fn near_the_edges_a_changing_drawing_lag_moves_the_tip_nowhere() {
+    for (before, after) in [(10, 1), (1, 10), (6, 3), (0, 25)] {
+        for (dx, dy) in [(0, 10), (10, 0), (7, 8)] {
+            let mut guest = Guest::ready((2560, 1600), (2360, 1400));
+            guest.lag = before;
+            for step in 0..22 {
+                if step == 12 {
+                    guest.lag = after;
+                }
+                guest.by(dx, dy);
+                guest.run(8, false);
+            }
+            guest.run(400, false);
+            assert_eq!(guest.at, guest.shared.position());
+            guest.true_to_host();
+        }
+    }
+}
+
 #[test]
 fn a_shape_seen_before_is_right_at_once() {
     let mut guest = Guest::ready((2560, 1600), (600, 600));
@@ -321,7 +353,7 @@ fn a_new_shape_is_off_by_the_hotspots_difference_at_most_and_then_right() {
 fn a_small_move_the_guest_made_itself_is_followed_and_clicked_at() {
     let mut guest = Guest::ready((2560, 1600), (600, 600));
     guest.at = (640, 630);
-    guest.draw();
+    guest.run(8, false);
     guest.run(1_200, false);
     assert_eq!(guest.shared.position(), (640, 630));
     assert_eq!(guest.tips.last().unwrap().0, (640, 630));

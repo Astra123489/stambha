@@ -3035,8 +3035,10 @@ fn pointer_image(
             return None;
         }
         pixels.extend(
-            row.chunks_exact(4)
-                .map(|pixel| u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]])),
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|pixel| u32::from_le_bytes(*pixel)),
         );
     }
     Image::new(surface.width as usize, pixels)
