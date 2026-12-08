@@ -454,6 +454,21 @@ impl<H: Host, D: Devices> Machine<H, D> {
             self.cpu.state.page_base =
                 stela_compiler::PageBase(self.code.blocks[index].pc & !(FETCH_PAGE - 1));
         }
+        // The frames a previous run of this PE left below the entry's stack
+        // are still on its own region, out of this stack's reach: resuming at
+        // their base lets a return in the run take its frame instead of
+        // exiting, where a fresh start would leave it nothing to take.
+        let depth = u64::from(self.chain.depth());
+        self.cpu.state.frame_top = stela_compiler::ExitStack(self.frame_top());
+        self.cpu.state.frame_rsp = stela_compiler::ExitStack(match depth {
+            0 => 0,
+            _ => self
+                .cpu
+                .state
+                .exit_rsp
+                .0
+                .saturating_sub(stela_compiler::x86_64::chain::FRAME_BYTES as u64 * depth),
+        });
         let entered = self.timing_start();
         self.set_doing(0);
         // SAFETY: installed by this machine since the last discard, for the system-mode block ABI;
