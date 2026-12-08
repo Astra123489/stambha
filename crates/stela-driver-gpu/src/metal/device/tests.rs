@@ -1376,6 +1376,78 @@ fn fixed_class_indirect_pipelines_draw_triangles_and_report_once() {
     assert_eq!(device.take_unsupported(), None);
 }
 
+/// A device whose graphics creations defer to a job, in a call that goes on
+/// without what it makes.
+fn background_device() -> (
+    Device<MockBackend, MockCompiler>,
+    crate::metal::deferred::JobLock,
+) {
+    let mut device = device();
+    let lock = crate::metal::deferred::JobLock {
+        lock: alloc::sync::Arc::new(crate::metal::compiler::CompileLock::new()),
+        relax: core::hint::spin_loop,
+    };
+    let open = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(true));
+    device.backend.graphics_gate = Some(open);
+    device.backend.defer_pipelines(Some(&lock));
+    device.set_background(true);
+    (device, lock)
+}
+
+/// Garvit's first boot of 0.6.5 test 6: two pipelines stayed pending for
+/// nine minutes, with no job left and their draws left out. One answered
+/// while its job ran and drawn with only as a variant is looked for by that
+/// draw, which then draws.
+#[test]
+fn a_variant_draw_finds_the_pipeline_its_job_made_in_the_background() {
+    use crate::metal::deferred::COMPILING;
+    let (mut device, lock) = background_device();
+    let vertex = device.new_function(LIBRARY, "vertex", Some(&[])).unwrap();
+    let fragment = device.new_function(LIBRARY, "fragment", Some(&[])).unwrap();
+    let id = device
+        .new_render_pipeline(&bicubic_request(vertex, fragment))
+        .unwrap();
+    device.set_background(false);
+    assert!(device.render_pipeline_pending(id));
+    let state = device.render_pipeline_state(id).unwrap().id;
+    let draw = |device: &mut Device<_, _>| {
+        device.render_variant(state, [0, 1], PrimitiveTopologyClass::Unspecified)
+    };
+    assert_eq!(draw(&mut device), Err(COMPILING));
+    for job in device.take_background_jobs() {
+        let done = job.run(&lock.lock.hold(lock.relax));
+        device.backend.adopt_job(done);
+        device.note_adopted(1);
+    }
+    let variant = draw(&mut device).unwrap();
+    assert!(!device.render_pipeline_pending(id));
+    assert_ne!(
+        Some(variant),
+        device.render_pipeline_state(id).unwrap().pipeline
+    );
+}
+
+/// A pipeline macOS asks of its archives alone is not answered before they
+/// were looked in: it was, and drew nothing ever after when they lacked it.
+#[test]
+fn a_pipeline_required_of_its_archives_never_goes_on_in_the_background() {
+    let (mut device, _lock) = background_device();
+    let vertex = device.new_function(LIBRARY, "vertex", Some(&[])).unwrap();
+    let fragment = device.new_function(LIBRARY, "fragment", Some(&[])).unwrap();
+    let archive = device.new_archive(&[]).unwrap();
+    let mut request = bicubic_request(vertex, fragment);
+    request.archives = PipelineArchives {
+        searched: [archive].into(),
+        required: true,
+        added_to: None,
+    };
+    assert_eq!(
+        device.new_render_pipeline(&request).err(),
+        Some(crate::metal::compiler::DEFERRED)
+    );
+    assert!(device.take_background_jobs().is_empty());
+}
+
 #[test]
 fn bicubic_render_variants_compile_once_per_sampler_mask() {
     let mut device = device();

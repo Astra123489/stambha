@@ -144,9 +144,9 @@ pub struct SharedService<B: Backend, C: Compiler> {
     /// The ticks of slices after which a pipeline creation is set aside
     /// while another job waits, zero for never ([`deferred::sets_aside`]).
     aside_after: AtomicU64,
-    /// The ticks a parked render pipeline creation or commit waits for its
-    /// job before it runs again in the background, zero for never
-    /// ([`deferred::COMPILING`]).
+    /// The ticks a process waits for jobs before its parked render pipeline
+    /// creation or commit runs again in the background, zero for never
+    /// ([`deferred::Waited`]).
     background_after: AtomicU64,
     /// Set while a processor runs a job's slice: slices of the job set
     /// aside and of the queue's run in turns, never together.
@@ -221,6 +221,8 @@ struct Jobs {
     done: Vec<Done>,
     /// Calls answered `Pending`, by the key they wait for.
     parked: VecDeque<Parked>,
+    /// How long each connection that parked a call waited of late.
+    waited: Vec<(u64, deferred::Waited)>,
     report: JobReport,
 }
 
@@ -228,6 +230,19 @@ impl Jobs {
     /// Whether the job of `key` runs: in slices or set aside.
     fn runs(&self, key: [u8; 32]) -> bool {
         self.running == Some(key) || self.aside_key == Some(key)
+    }
+
+    /// How long `connection` waited for jobs of late.
+    fn waited(&mut self, connection: u64) -> &mut deferred::Waited {
+        let at = self
+            .waited
+            .iter()
+            .position(|&(known, _)| known == connection)
+            .unwrap_or_else(|| {
+                self.waited.push((connection, deferred::Waited::default()));
+                self.waited.len() - 1
+            });
+        &mut self.waited[at].1
     }
 
     /// Whether the job of `key` is still to run or runs.
@@ -305,10 +320,6 @@ struct Parked {
     key: [u8; 32],
     /// When it was first answered `Pending`, in the platform's ticks.
     at: u64,
-    /// When it parked on `key`: a render pipeline creation or commit that
-    /// waited [`SharedService::set_background_after`] since runs again in
-    /// the background.
-    since: u64,
 }
 
 /// What a call made again while it is parked is answered
@@ -963,8 +974,8 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         self.aside_stack.store(stack, Ordering::Release);
     }
 
-    /// Runs a parked render pipeline creation or commit again once it has
-    /// waited `ticks` for its job, letting it go on without what the job
+    /// Runs a parked render pipeline creation or commit again once its
+    /// process has waited `ticks` for jobs ([`deferred::Waited`]), letting it go on without what the job
     /// makes ([`deferred::COMPILING`]); zero waits for the job.
     pub fn set_background_after(&self, ticks: u64) {
         self.background_after.store(ticks, Ordering::Release);
@@ -1624,8 +1635,8 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// answered so before and its job has not run. The job never runs here:
     /// a guest's call stays short however long its job waits, and the job
     /// runs where [`Self::run_job`] is called. A render pipeline creation or
-    /// commit that waited [`Self::set_background_after`] for its job runs
-    /// again in the background instead ([`Again::Background`]).
+    /// commit whose process waited [`Self::set_background_after`] for jobs
+    /// runs again in the background instead ([`Again::Background`]).
     fn still_pending(
         &self,
         connection: NonZeroU64,
@@ -1651,19 +1662,15 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                     call.request.address,
                 )
             })?;
-            let Parked {
-                key,
-                at: first,
-                since,
-                ..
-            } = jobs.parked[at];
+            let Parked { key, at: first, .. } = jobs.parked[at];
+            // Read only for a call that parked: another reads the clock as
+            // it rings, enters and leaves.
+            let now = (self.host.ticks)();
+            // A wait of any operation's counts: it holds the process too.
+            let long =
+                background_after != 0 && jobs.waited(connection.get()).again(now, background_after);
             if jobs.waits(key) {
-                // Read only for a call that may go on: one that parked
-                // nothing reads the clock as it rings, enters and leaves.
-                if background_after != 0
-                    && backgrounds(call.operation)
-                    && (self.host.ticks)().wrapping_sub(since) >= background_after
-                {
+                if long && backgrounds(call.operation) {
                     jobs.parked.remove(at);
                     jobs.report.backgrounded += 1;
                     return Some(Again::Background(first));
@@ -1674,7 +1681,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             } else {
                 jobs.parked.remove(at);
                 let report = &mut jobs.report;
-                let after = (self.host.ticks)().wrapping_sub(first);
+                let after = now.wrapping_sub(first);
                 report.resumed += 1;
                 report.resumed_after += after;
                 report.longest_resumed_after = report.longest_resumed_after.max(after);
@@ -1863,11 +1870,11 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             request: call.request.address,
             key: keys[0],
             at: first.unwrap_or(now),
-            since: now,
         };
         let new = jobs;
         let (unwanted, unstarted) = self.jobs.with(|jobs| {
             jobs.report.deferred += 1;
+            jobs.waited(connection.get()).begin(now);
             jobs.parked.retain(|other| {
                 (other.connection, other.record) != (parked.connection, parked.record)
             });
@@ -2263,6 +2270,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
         self.jobs.with(|jobs| {
             jobs.parked
                 .retain(|parked| parked.connection != connection.get());
+            jobs.waited.retain(|&(known, _)| known != connection.get());
         });
         self.shorts.with(|shorts| {
             shorts
@@ -2991,7 +2999,6 @@ mod tests {
             request: 0,
             key: [key; 32],
             at,
-            since: at,
         };
         assert_eq!(shared.longest_parked_wait(1_000), 0);
         shared.jobs.with(|jobs| {

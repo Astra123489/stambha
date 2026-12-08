@@ -1591,6 +1591,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         class: PrimitiveTopologyClass,
         background: bool,
     ) -> Result<(Option<Pipeline>, RenderPipelinePlan, Vec<Interface>)> {
+        // One that only its archives may hold compiles nothing, and whether
+        // they do is its call's answer: macOS makes it otherwise when not.
+        let background = background && !sources.required;
         let pipelines = &self.pipelines;
         let function = pipelines.interface(request.vertex_function)?;
         let fragment_function = request
@@ -1884,13 +1887,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             false => PrimitiveTopologyClass::Unspecified,
         };
         if render.pending.is_some() {
-            // Its variants would compile it all again: they wait for it.
-            if bicubic != render.state.bicubic || class != PrimitiveTopologyClass::Unspecified {
-                self.background.report.skipped_draws += 1;
-                return Err(COMPILING);
-            }
-            return self.made_in_background(index);
+            // A variant waits for the pipeline, then compiles as any does:
+            // a pipeline drawn with only as variants has no other draw that
+            // looks for what its job made.
+            self.made_in_background(index)?;
         }
+        let render = self.pipelines.render.get(index)?;
         if bicubic == render.state.bicubic
             && class == PrimitiveTopologyClass::Unspecified
             && !render.state.outdated

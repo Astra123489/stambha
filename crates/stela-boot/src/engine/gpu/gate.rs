@@ -10,8 +10,8 @@
 //! compiler's own lock ([`run_job`]): a call that needs one is answered
 //! not ready, and its guest thread sleeps and calls again. A third takes
 //! the queue while a long pipeline compile is set aside on the second, and
-//! a render pipeline's call that waited a fraction of a second goes on
-//! without its compile (`stela_drivers::gpu::metal::deferred`).
+//! a render pipeline's call whose process waited 20 s for compiles goes on
+//! without its own (`stela_drivers::gpu::metal::deferred`).
 use super::{
     BOOT_CPU, Bound, Installed, PAGE, client, installed, look_again, pump_waiting, slice,
     stack::{self, Stack},
@@ -1709,8 +1709,9 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
                     service.set_aside_stack(aside.top(), gpu.tsc_hz / 1000 * ASIDE_AFTER_MILLIS);
                     core::mem::forget(aside);
                 }
-                // A render pipeline's call waits a fraction of a second for
-                // its compile, then goes on and draws without it meanwhile.
+                // A render pipeline's call waits for its compile, and goes
+                // on and draws without it once its process waited half of
+                // what WindowServer's watchdog gives it.
                 service.set_background_after(gpu.tsc_hz / 1000 * BACKGROUND_AFTER_MILLIS);
                 // Imports' exports and driver imports run after their turn
                 // on a stack of their own; without one they stay in it. So

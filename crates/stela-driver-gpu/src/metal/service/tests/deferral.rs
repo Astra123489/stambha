@@ -961,6 +961,68 @@ fn a_render_pipeline_whose_compile_runs_on_is_answered_and_draws_once_made() {
     assert!(!shared.jobs_waiting());
 }
 
+/// bunnyzluver1997's black glass (0.6.5 test 6): a compile of a second is
+/// waited for, and the pipeline's first commit draws with it.
+#[test]
+fn a_render_pipeline_below_the_limit_is_waited_for_and_no_draw_is_left_out() {
+    use crate::metal::{
+        abi::TextureUsage,
+        deferred::BACKGROUND_AFTER_MILLIS,
+        service::wire::{RenderPipelineResponse, TextureDescriptorRecord, TextureResponse},
+    };
+    let mut service = service_on(MockBackend::new());
+    let a = connect(&mut service);
+    let memory = &mut Memory::default();
+    let library = new_library(&mut service, a, memory);
+    let mut function = |name| {
+        new_function(&mut service, a, library, name, &[], memory)
+            .unwrap()
+            .handle
+    };
+    let (vertex, fragment) = (function("vertex"), function("fragment"));
+    let target = TextureDescriptorRecord {
+        usage: TextureUsage::RENDER_TARGET.bits(),
+        ..super::texture(StorageMode::Private)
+    };
+    let target: TextureResponse =
+        super::call(&mut service, a, Operation::NewTexture, &target, memory).unwrap();
+    let gate = Arc::new(AtomicBool::new(false));
+    service.device().backend().graphics_gate = Some(gate.clone());
+    let shared = Arc::new(SharedService::new(service, host(|_| {})));
+    shared.set_compile_stack(1);
+    // The platform's limit, in the test clock's nanoseconds.
+    shared.set_background_after(BACKGROUND_AFTER_MILLIS * 1_000_000);
+    let mut memory = Memory::default();
+    let new_pipeline = gate_call(
+        &mut memory,
+        Operation::NewRenderPipeline,
+        &super::render_pipeline_request(vertex, fragment),
+        size_of::<RenderPipelineResponse>(),
+    );
+    shared.serve(a, new_pipeline, &mut memory).unwrap();
+    let runner = {
+        let shared = shared.clone();
+        std::thread::spawn(move || shared.run_job(0, 0).is_some())
+    };
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(1) {
+        shared.serve(a, new_pipeline, &mut memory).unwrap();
+        assert_eq!(status(&mut memory, new_pipeline), Status::Pending);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    gate.store(true, Ordering::Release);
+    assert!(runner.join().unwrap());
+    shared.serve(a, new_pipeline, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, new_pipeline), Status::Ok);
+    let pipeline: RenderPipelineResponse = response(&mut memory, new_pipeline);
+    let commit = drawing(&mut memory, pipeline.handle, target.handle);
+    shared.serve(a, commit, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, commit), Status::Ok);
+    assert!(drew(&shared));
+    assert_eq!(shared.background_report(), None);
+    assert_eq!(shared.take_job_report().backgrounded, 0);
+}
+
 /// italiano's login: behind the 45 s compile, the jobs of the pipelines
 /// WindowServer asked for next waited 83 s. A pipeline creation that ran
 /// long while another job waits is set aside on its stack: the waiting job
@@ -999,10 +1061,10 @@ fn a_long_pipeline_job_is_set_aside_while_a_queued_one_runs() {
     let aside = shared.run_job(0, 0).expect("A's job runs on");
     assert_eq!((aside.aside, aside.set_aside), (false, true));
 
-    // B's job runs, the one set aside waiting between its slices.
-    for _ in 0..3 {
+    // B's job runs, taking turns with the one set aside.
+    for aside in [false, true, false, true, false] {
         let slice = shared.run_job(0, 0).expect("B's job runs");
-        assert!(!slice.aside);
+        assert_eq!(slice.aside, aside);
     }
     shared.serve(b, commit_b, &mut memory_b).unwrap();
     assert_eq!(status(&mut memory_b, commit_b), Status::Ok);
@@ -1019,7 +1081,7 @@ fn a_long_pipeline_job_is_set_aside_while_a_queued_one_runs() {
         assert!(slice.aside);
         slices += 1;
     }
-    assert_eq!(slices, 39);
+    assert_eq!(slices, 37);
     shared.serve(a, commit_a, &mut memory_a).unwrap();
     assert_eq!(status(&mut memory_a, commit_a), Status::Ok);
     let report = shared.take_job_report();
