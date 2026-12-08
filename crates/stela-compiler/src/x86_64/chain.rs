@@ -432,6 +432,14 @@ pub struct ChainControl {
     /// What paired frames did ([`PairCount`]): native code's counts, which
     /// only grow.
     pub pairs: [u64; PAIR_COUNTS],
+    /// The paired frames the run has on its stack now: [`paired_call`]
+    /// counts one up as it pushes, [`paired_return`] one down as it takes
+    /// its frame, and the engine reads it to resume a run at
+    /// `frame_top - FRAME_BYTES * depth` and to drop the frames whole when
+    /// an exit makes them stale.
+    pub depth: u32,
+    /// Native code neither reads nor writes it.
+    pub depth_reserved: u32,
 }
 
 /// The counts of [`ChainControl::pairs`].
@@ -480,7 +488,9 @@ const _: () = assert!(FrameWord::UpperContext as usize + 8 == FRAME_BYTES);
 // and storage owners keep the mapped control alive for every embedded address.
 const _: () = assert!(core::mem::offset_of!(ChainControl, interrupt_epoch) == 64);
 const _: () = assert!(core::mem::offset_of!(ChainControl, observed_interrupt_epoch) == 72);
-const _: () = assert!(core::mem::size_of::<ChainControl>() == 184);
+const _: () = assert!(core::mem::size_of::<ChainControl>() == 192);
+// The depth follows the pair counts, both 8-byte aligned.
+const _: () = assert!(core::mem::offset_of!(ChainControl, depth) == 184);
 // The gates read the quiet word with no displacement, on `block`'s line.
 const _: () = assert!(core::mem::offset_of!(ChainControl, quiet) == 0);
 
@@ -2616,6 +2626,8 @@ const INTERRUPT_EPOCH: i32 = core::mem::offset_of!(ChainControl, interrupt_epoch
 const OBSERVED_INTERRUPT_EPOCH: i32 =
     core::mem::offset_of!(ChainControl, observed_interrupt_epoch) as i32;
 const FRAME_ROOM: i32 = core::mem::offset_of!(ChainControl, frame_room) as i32;
+/// [`ChainControl::depth`], from RCX.
+const DEPTH: i32 = core::mem::offset_of!(ChainControl, depth) as i32;
 const RETIRE_EPOCH: i32 = core::mem::offset_of!(ChainControl, retire_epoch) as i32;
 const PAIRS: i32 = core::mem::offset_of!(ChainControl, pairs) as i32;
 
@@ -3406,6 +3418,9 @@ pub(crate) fn paired_call(
     asm.push_rm(Mem::base(Rcx, BLOCK));
     asm.guest_imm64(R8, return_address);
     asm.push(R8);
+    // The frame is on the stack: a run that outlives an exit with it can be
+    // resumed at this depth instead of starting again below it.
+    asm.alu_imm8(Alu::Add, Dword, Mem::base(Rcx, DEPTH), 1);
     let call = asm.call();
     let continuation = asm.jmp();
     asm.bind(refused);
@@ -3486,6 +3501,9 @@ fn paired_return_for(asm: &mut crate::x86_64::asm::Asm, ran: u32, sharing: bool)
         1,
     );
     enter_page(asm, sharing, Rax, R8);
+    // The frame is taken with this `ret`, so the run is one shallower from
+    // here: an exit after it resumes above the frame, not at it.
+    asm.alu_imm8(Alu::Sub, Dword, Mem::base(Rcx, DEPTH), 1);
     // ret 40: into the continuation, the rest of the frame taken.
     asm.fixed(&[0xc2, (FRAME_BYTES - 8) as u8, 0]);
     for miss in misses {

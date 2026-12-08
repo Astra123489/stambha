@@ -133,6 +133,22 @@ pub struct GuestState {
     /// to each guest address it holds, so one copy serves every address its
     /// page is mapped at; other code never reads it.
     pub page_base: PageBase,
+    /// The host stack pointer the engine had when it entered native code,
+    /// which the entry saved before switching to the paired frames' own
+    /// stack: the entry's continuation reloads RSP from it before its `ret`
+    /// back to the engine, so the frames below [`Self::guest_rsp`] stay
+    /// untouched while the engine runs.
+    pub engine_rsp: ExitStack,
+    /// The top of this PE's paired-frame stack, where an entry with no
+    /// frames to keep starts its run. The engine sets it when it hands the
+    /// PE its region, and resets the frames' depth when an exit makes them
+    /// stale ([`crate::x86_64::chain::ChainControl::depth`]).
+    pub frame_top: ExitStack,
+    /// The RSP a resumed run starts at, below [`Self::frame_top`] by the
+    /// frames a previous run of this PE left: a run the engine re-enters
+    /// after an exit that did not invalidate them continues with its frames
+    /// in place, so a return in it takes its frame rather than exiting.
+    pub frame_rsp: ExitStack,
 }
 
 /// [`GuestState::page_base`]: where native code runs, no part of the
@@ -212,6 +228,9 @@ impl Default for GuestState {
             exit_rsp: ExitStack(0),
             account: 0,
             page_base: PageBase(0),
+            engine_rsp: ExitStack(0),
+            frame_top: ExitStack(0),
+            frame_rsp: ExitStack(0),
         }
     }
 }
@@ -225,13 +244,16 @@ mod tests {
     #[test]
     fn layout_matches_native_abi() {
         for profile in [BlockProfile::ORDINARY, BlockProfile::new(Features::LEAF)] {
-            assert!(profile.abi().starts_with("x86_64-sysv-guest-state-v15-"));
+            assert!(profile.abi().starts_with("x86_64-sysv-guest-state-v16-"));
         }
         // The page base comes last: every earlier offset, which compiled
         // and stored code holds, is the ABI's as before, and only position
         // independent code reads it.
-        assert_eq!(size_of::<GuestState>(), 928);
+        assert_eq!(size_of::<GuestState>(), 952);
         assert_eq!(offset_of!(GuestState, page_base), 920);
+        assert_eq!(offset_of!(GuestState, engine_rsp), 928);
+        assert_eq!(offset_of!(GuestState, frame_top), 936);
+        assert_eq!(offset_of!(GuestState, frame_rsp), 944);
         assert_eq!(align_of::<GuestState>(), 8);
         assert_eq!(offset_of!(GuestState, x), 0);
         assert_eq!(offset_of!(GuestState, sp), 248);
