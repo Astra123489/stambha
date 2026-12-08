@@ -384,10 +384,15 @@ impl Controller {
     /// answers for. A caller reading more than a page at a time asks this,
     /// so it never takes pages it cannot be given.
     pub(super) fn room_for(&self, bytes: usize) -> bool {
-        self.fault.is_some()
-            || self.shut_down
-            || (self.pool.free.len() >= pages_for(bytes)
-                && self.tags.iter().any(|tag| matches!(tag, Tag::Free)))
+        // A command moves at most `max_transfer`: the pages its data and PRP
+        // list take are reserved per tag, and a larger one would write its
+        // list past that reservation. Asking for more is a caller error, not
+        // a shortage to wait out.
+        bytes <= self.max_transfer
+            && (self.fault.is_some()
+                || self.shut_down
+                || (self.pool.free.len() >= pages_for(bytes)
+                    && self.tags.iter().any(|tag| matches!(tag, Tag::Free))))
     }
 
     /// Run `command` of `namespace` under a free tag; the tag.

@@ -110,7 +110,7 @@ pub const STEP_WORK: usize = 32;
 /// once the device answers that it has room for that many bytes
 /// (`BlockDevice::room_for`), and one that finds none waits for a later step
 /// rather than failing the merge for the rest of the boot.
-pub const PIECE_BYTES: u64 = 512 << 10;
+pub const PIECE_BYTES: u64 = 128 << 10;
 /// Full merges a boot runs when its pack reached its share and the file
 /// holds records of earlier boots: each writes up to [`KEPT_EIGHTHS`] of
 /// the limit, so this bounds what the boot writes for them.
@@ -524,9 +524,21 @@ impl<'a> Writer<'a> {
         let heap_short = heap.is_some_and(|Heap { total, room }| {
             room < total / SHED_SHARE || resident >= total / RESIDENT_SHARE
         });
+        // A finished merge's output is written beside the segments it will
+        // replace, so the file holds both until that write completes and
+        // commits: the peak is the commit not having landed yet, not the pack
+        // being full, and shedding on it throws away offers the commit is
+        // about to make room for.
+        let committing = matches!(
+            self.task,
+            Task::Write {
+                done: Done::Merge(..),
+                ..
+            }
+        );
         let reason = if heap_short {
             Some(ShedReason::Heap)
-        } else if pack >= left || records >= self.records {
+        } else if !committing && (pack >= left || records >= self.records) {
             Some(ShedReason::Pack)
         } else {
             None
