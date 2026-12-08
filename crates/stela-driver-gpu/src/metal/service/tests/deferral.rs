@@ -1091,6 +1091,80 @@ fn a_long_pipeline_job_is_set_aside_while_a_queued_one_runs() {
     assert_eq!(turn.device().compiler_mut().adopted, 1);
 }
 
+/// Anto's i7-9700 (0.6.5 test 6): WindowServer's next pipeline waited 30 s
+/// for a short AIR compile, behind a second compile of 23 s, as one was set
+/// aside already, and WindowServer was ended. The second is set aside too,
+/// for AIR compiles alone: a third pipeline creation waits for one to end.
+#[test]
+fn an_air_compile_runs_beside_two_long_pipeline_jobs() {
+    let mut service = service_on(MockBackend::new());
+    let clients = [(); 4].map(|()| connect(&mut service));
+    let made = clients.map(|client| pipeline(&mut service, client));
+    let shared = SharedService::new(service, host(|_| {}));
+    shared.set_compile_stack(1);
+    shared.set_job_slicer(threaded::start);
+    shared.set_aside_stack(2, 1);
+    shared.set_aside_stack(3, 1);
+    let mut memories = [(); 4].map(|()| Memory::default());
+    let mut commits = [0; 4];
+    let mut commit = |at: usize, air: bool| {
+        {
+            let mut turn = shared.try_turn().unwrap();
+            if air {
+                let compiler = turn.device().compiler_mut();
+                compiler.defer_next = true;
+                compiler.job_steps = Some((2, threaded::pause));
+            } else {
+                turn.device().backend().pipeline_steps = Some((40 + at as u32, threaded::pause));
+            }
+        }
+        let (pipeline, buffer) = made[at];
+        commits[at] = dispatching(&mut memories[at], pipeline, buffer);
+        shared
+            .serve(clients[at], commits[at], &mut memories[at])
+            .unwrap();
+        assert_eq!(status(&mut memories[at], commits[at]), Status::Pending);
+    };
+    // Two long creations, then a third: one is set aside, one runs.
+    for at in 0..3 {
+        commit(at, false);
+    }
+    for _ in 0..10 {
+        shared.run_job(0, 0).expect("a slice");
+    }
+    assert_eq!(shared.take_job_report().set_aside, 1);
+    // An AIR compile comes: the second is set aside, and it runs at once.
+    commit(3, true);
+    let (mut slices, mut set_aside) = (0, 0);
+    loop {
+        let report = shared.take_job_report();
+        set_aside += report.set_aside;
+        if report.ran != 0 {
+            break;
+        }
+        shared.run_job(0, 0).expect("a slice");
+        slices += 1;
+    }
+    assert!(slices <= 10, "{slices}");
+    assert_eq!(set_aside, 1);
+    shared
+        .serve(clients[3], commits[3], &mut memories[3])
+        .unwrap();
+    assert_eq!(status(&mut memories[3], commits[3]), Status::Ok);
+    // The third creation has not started, and every job still ends.
+    assert!(shared.job_queued());
+    assert!(!shared.queued_job_between_slices());
+    while shared.run_job(0, 0).is_some() {}
+    assert!(!shared.jobs_waiting());
+    assert_eq!(shared.take_job_report().ran, 3);
+    for at in 0..3 {
+        shared
+            .serve(clients[at], commits[at], &mut memories[at])
+            .unwrap();
+        assert_eq!(status(&mut memories[at], commits[at]), Status::Ok);
+    }
+}
+
 /// Calls of `job_waiting` the next test's host saw.
 static JOB_WAITING: AtomicU64 = AtomicU64::new(0);
 
