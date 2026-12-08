@@ -268,16 +268,17 @@ pub const FAILED_IN_BACKGROUND: Error =
 
 /// How long a process waits for jobs ([`Waited`]) before its calls go on
 /// without the render pipelines jobs still make ([`COMPILING`]), in
-/// milliseconds: half of the 40 s WindowServer's watchdog gives it. At
-/// 250 ms, as 0.6.5 test 6 had it, every first boot left draws out of
+/// milliseconds: well under the 40 s WindowServer's watchdog gives it, with
+/// the AIR compiles and the work a slow PC adds to them, and over the 4 s
+/// compiles of PCs that need no more than that. At 250 ms, as 0.6.5 test 6 had it, every first boot left draws out of
 /// textures macOS keeps, and its glass was black.
-pub const BACKGROUND_AFTER_MILLIS: u64 = 20_000;
+pub const BACKGROUND_AFTER_MILLIS: u64 = 15_000;
 
 /// How much faster a process's wait is forgotten while it waits for no job
-/// than it grew: one that runs a fifth of the time never goes on without
+/// than it grew: one that runs a third of the time never goes on without
 /// a pipeline, and one that hardly runs between its waits does, however
 /// many calls they are.
-const FORGOTTEN: u64 = 4;
+const FORGOTTEN: u64 = 2;
 
 /// How long one process has waited for jobs of late, in the platform's
 /// ticks: what its calls waited, less [`FORGOTTEN`] times what it ran
@@ -409,23 +410,27 @@ mod tests {
     /// WindowServer's watchdog gives it 40 s.
     #[test]
     fn a_compile_of_a_minute_lets_its_call_return_in_time() {
-        assert_eq!(calls(60_000, 10, 1), [(20_010, true)]);
-        // The calls right after it wait no more than they ran, four times.
+        assert_eq!(calls(60_000, 10, 1), [(15_010, true)]);
+        // The calls right after it wait no more than they ran, twice.
         let ended = calls(60_000, 10, 100).last().unwrap().0;
-        assert!(ended < 26_000, "{ended}");
+        assert!(ended < 19_000, "{ended}");
         // Waits in a row count together, with a little work between them.
-        let ended = calls(15_000, 300, 3);
+        let ended = calls(12_000, 300, 3);
         assert_eq!(ended.iter().filter(|call| call.1).count(), 2);
-        assert!(ended[2].0 < 30_000, "{ended:?}");
+        assert!(ended[2].0 < 18_000, "{ended:?}");
+        // A slow PC that works 4 s between its calls, and waits 5 s for AIR
+        // compiles, which are always waited for.
+        let ended = calls(60_000, 400, 10).last().unwrap().0;
+        assert!(ended + 5_000 < 32_000, "{ended}");
     }
 
     /// No draw is left out below the limit: one long compile, and a login's
-    /// many, by a process that runs a fifth of the time.
+    /// many, by a process that runs a third of the time.
     #[test]
     fn compiles_below_the_limit_are_waited_for() {
-        assert!(!calls(19_000, 10, 1)[0].1);
-        assert!(calls(3_000, 750, 1_000).iter().all(|call| !call.1));
-        assert!(calls(100, 25, 10_000).iter().all(|call| !call.1));
+        assert!(!calls(14_000, 10, 1)[0].1);
+        assert!(calls(3_000, 1_510, 1_000).iter().all(|call| !call.1));
+        assert!(calls(100, 55, 10_000).iter().all(|call| !call.1));
         // A record given up an hour ago counts one step.
         let mut waited = Waited::default();
         waited.begin(1);

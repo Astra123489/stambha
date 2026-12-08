@@ -586,7 +586,10 @@ impl Backend for MockBackend {
             && let Some((steps, pause)) = self.pipeline_steps.take()
         {
             lock.lock.set_deferred(true);
-            self.jobs.push(stepped_job(2, Owner::Backend, steps, pause));
+            // Longer ones have keys of their own, to wait side by side.
+            let key = if steps > 40 { steps as u8 } else { 2 };
+            self.jobs
+                .push(stepped_job(key, Owner::Backend, steps, pause));
             return Err(crate::metal::compiler::DEFERRED);
         }
         if let Some(lock) = &self.deferring

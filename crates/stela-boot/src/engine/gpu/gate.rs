@@ -10,7 +10,7 @@
 //! compiler's own lock ([`run_job`]): a call that needs one is answered
 //! not ready, and its guest thread sleeps and calls again. A third takes
 //! the queue while a long pipeline compile is set aside on the second, and
-//! a render pipeline's call whose process waited 20 s for compiles goes on
+//! a render pipeline's call whose process waited 15 s for compiles goes on
 //! without its own (`stela_drivers::gpu::metal::deferred`).
 use super::{
     BOOT_CPU, Bound, Installed, PAGE, client, installed, look_again, pump_waiting, slice,
@@ -75,7 +75,7 @@ static SERVICE_GPUS: AtomicPtr<Vec<String>> = AtomicPtr::new(ptr::null_mut());
 
 /// The compile stacks ([`open_gpu`]), whose jobs [`run`] runs with the
 /// shootdown vector open; a GPU past these runs its jobs masked.
-static COMPILE_STACKS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static COMPILE_STACKS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 fn run(stack: u64, body: &mut dyn FnMut()) {
     let job = COMPILE_STACKS
@@ -1698,19 +1698,23 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
                 stela_boot_core::heap::set_allocation_hook(slice::allocation_point);
                 core::mem::forget(compiling);
                 // A second stack, for the queue while a long compile is set
-                // aside on the first; registered for a C library core of its
-                // own, or not used.
-                if let Some(aside) = Stack::map(gpu.window, STACK_BYTES)
-                    && let Some(free) = COMPILE_STACKS
-                        .iter()
-                        .find(|compile| compile.load(Ordering::Relaxed) == 0)
-                {
-                    free.store(aside.top(), Ordering::Relaxed);
-                    service.set_aside_stack(aside.top(), gpu.tsc_hz / 1000 * ASIDE_AFTER_MILLIS);
-                    core::mem::forget(aside);
+                // aside on the first, and a third, for AIR compiles while
+                // two are; each registered for a C library core of its own,
+                // or not used.
+                for _ in 0..2 {
+                    if let Some(aside) = Stack::map(gpu.window, STACK_BYTES)
+                        && let Some(free) = COMPILE_STACKS
+                            .iter()
+                            .find(|compile| compile.load(Ordering::Relaxed) == 0)
+                    {
+                        free.store(aside.top(), Ordering::Relaxed);
+                        let after = gpu.tsc_hz / 1000 * ASIDE_AFTER_MILLIS;
+                        service.set_aside_stack(aside.top(), after);
+                        core::mem::forget(aside);
+                    }
                 }
                 // A render pipeline's call waits for its compile, and goes
-                // on and draws without it once its process waited half of
+                // on and draws without it once its process waited well under
                 // what WindowServer's watchdog gives it.
                 service.set_background_after(gpu.tsc_hz / 1000 * BACKGROUND_AFTER_MILLIS);
                 // Imports' exports and driver imports run after their turn
