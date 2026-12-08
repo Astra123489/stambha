@@ -985,6 +985,8 @@ struct GuestWifi {
     commands: alloc::collections::VecDeque<stela_soc::bcm4387::host::HostCommand>,
     /// What the adapter's latest join came to, until the chip is served.
     join: Option<stela_drivers::net::Join>,
+    /// The board presents the chip.
+    native: bool,
 }
 
 /// Reports between two host adapter state lines while the guest receives
@@ -1191,24 +1193,49 @@ impl GuestNetwork {
     /// guest's station address are taken from `links` as spares
     /// ([`Self::carrier`]); the rest stay there, to be stopped. A Wi-Fi
     /// chip that only scans (`scan_only`: no network was set, so macOS's own
-    /// Wi-Fi menu joins one) is taken only when no other adapter is usable,
-    /// so a wired adapter is the guest's as it was before.
+    /// Wi-Fi menu joins one) is taken as one with a network is: a wired
+    /// adapter with a link, waited for where needed
+    /// (`network_link::wired_wait`), comes first, and an empty port does
+    /// not, which left a laptop with one without a Wi-Fi menu.
     pub fn open(links: &mut Links, ssid: Option<&str>, scan_only: bool) -> Result<Self> {
         if links.devices.is_empty() {
             return Err(refuse!(
                 "the guest network needs a host network adapter of its own; none is left"
             ));
         }
-        let carriers = links.carriers();
+        let mut carriers = links.carriers();
         let wireless: Vec<bool> = links
             .devices
             .iter()
             .map(|device| device.wireless())
             .collect();
+        let adopts: Vec<bool> = links
+            .devices
+            .iter()
+            .map(|device| device.adopts_station())
+            .collect();
+        if scan_only && network_link::wired_wait(&carriers, &wireless, &adopts) {
+            let start = output::now();
+            while !carriers.contains(&true)
+                && output::millis_since(start) < network_link::WIRED_WAIT_MS
+            {
+                core::hint::spin_loop();
+                carriers = links.carriers();
+            }
+            output::arguments(format_args!(
+                "GUEST NETWORK no Wi-Fi network set: {} after {} ms\n",
+                match carriers.contains(&true) {
+                    true => "a wired link came up, and macOS uses it",
+                    false => "no wired link, so macOS gets the Wi-Fi chip",
+                },
+                output::millis_since(start)
+            ));
+        }
         // A saved network counts as configured too: with no cable, macOS's
         // network goes to the Wi-Fi chip that joins it, where 0.6.1 gave it
         // the first adapter, an Ethernet port with no link.
-        let wifi_configured = ssid.is_some()
+        let wifi_configured = scan_only
+            || ssid.is_some()
             || NETWORKS
                 .0
                 .try_borrow()
@@ -1217,23 +1244,13 @@ impl GuestNetwork {
         // address, so an adapter without a usable one is put back and the
         // next is chosen; with none left, macOS starts without a network.
         let mut usable = alloc::vec![true; links.devices.len()];
-        let mut deferred: Vec<bool> = wireless.iter().map(|&wifi| scan_only && wifi).collect();
         let link = loop {
-            let eligible: Vec<bool> = usable
-                .iter()
-                .zip(&deferred)
-                .map(|(&usable, &deferred)| usable && !deferred)
-                .collect();
             let Some(index) = network_link::usable_guest_adapter(
                 &carriers,
                 &wireless,
-                &eligible,
+                &usable,
                 wifi_configured,
             ) else {
-                if deferred.contains(&true) {
-                    deferred.fill(false);
-                    continue;
-                }
                 return Err(refuse!(
                     "the guest network needs a host network adapter with a station address; \
                      none left has one"
@@ -1322,6 +1339,7 @@ impl GuestNetwork {
         if !devices.wlan_present() {
             return;
         }
+        self.wifi.native = true;
         let device = &self.link.device;
         let generation = device.scan_generation();
         if generation != self.wifi.generation {
@@ -1469,7 +1487,9 @@ impl GuestNetwork {
     /// While the host adapter has no carrier, each spare's, and macOS moved
     /// to the first whose link held once the adapter's has been down long
     /// enough (`network_link::guest_switch`): the spare takes the guest's
-    /// station address and the adapter becomes a spare. Whether it moved.
+    /// station address and the adapter becomes a spare. With no link on any,
+    /// macOS's native Wi-Fi gets its radio back (`network_link::wifi_home`),
+    /// whose address the guest has had all along. Whether it moved.
     fn move_to_spare(&mut self, now: u64) -> bool {
         for spare in self.spares.iter_mut().filter(|spare| !spare.refused) {
             let Some(up) = spare.link.carrier_now() else {
@@ -1485,11 +1505,28 @@ impl GuestNetwork {
             .iter()
             .map(|spare| spare.up_since.filter(|_| !spare.refused))
             .collect();
-        let Some(index) = network_link::guest_switch(now, self.down_since, &since) else {
+        let switch = network_link::guest_switch(now, self.down_since, &since);
+        let home = || {
+            let wireless: Vec<bool> = self
+                .spares
+                .iter()
+                .map(|spare| {
+                    spare.link.device.wireless() && spare.link.device.mac() == self.guest_mac
+                })
+                .collect();
+            let here = !self.wifi.native || self.wireless();
+            network_link::wifi_home(now, self.down_since, here, &wireless)
+        };
+        let Some(index) = switch.or_else(home) else {
             return false;
         };
         let spare = &mut self.spares[index];
-        match spare.link.adopt_now(self.guest_mac) {
+        // A chip whose own address the guest has needs none written.
+        let adopted = match spare.link.device.mac() == self.guest_mac {
+            true => Some(true),
+            false => spare.link.adopt_now(self.guest_mac),
+        };
+        match adopted {
             Some(true) => {}
             Some(false) => {
                 spare.refused = true;
