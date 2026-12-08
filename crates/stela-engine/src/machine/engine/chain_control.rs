@@ -260,6 +260,14 @@ impl Owner {
     pub(super) fn finish(&mut self, account: u64) {
         self.left = Account(account);
     }
+    /// The paired frames the run that ended left below the entry's stack:
+    /// the engine resumes at `exit_rsp - FRAME_BYTES * depth` with them, or
+    /// starts at the top when it is 0.
+    pub(super) fn depth(&self) -> u32 {
+        // SAFETY: native code writes it only within a call of this owner.
+        unsafe { core::ptr::addr_of!((*self.storage.control.get()).depth).read() }
+    }
+
     /// Let one native run keep up to `bound` paired frames, checked against
     /// the retire epoch at `epoch` ([`ChainControl::retire_epoch`]), which
     /// must live through every native call until the next change: 0 and 0
@@ -350,6 +358,9 @@ impl Owner {
             block,
             hits,
             linked,
+            // SAFETY: as for `table`.
+            depth: unsafe { core::ptr::addr_of!((*control).depth).read() },
+            depth_reserved: 0,
             contexts: self.contexts(),
             salts: salts(self.contexts(), self.masks()),
             masks: self.masks(),

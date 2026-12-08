@@ -808,9 +808,18 @@ fn stack_based(word: u32) -> bool {
     word & 0x0a00_0000 == 0x0800_0000 && word & 0x3b00_0000 != 0x1800_0000 && (word >> 5) & 31 == 31
 }
 
+/// Words of a PE's paired-frame stack: 64 KiB, far above the 64 * 48 = 3072
+/// bytes [`stela_compiler::x86_64::chain::DEFAULT_FRAME_BOUND`] lets one run
+/// keep, and small enough to sit in every PE's heap.
+const FRAME_STACK_WORDS: usize = 8 * 1024;
+
 pub struct Machine<H: Host, D: Devices> {
     /// The running PE.
     pub cpu: Cpu,
+    /// This PE's paired-frame stack: the region native code's frames live on,
+    /// which the engine's own stack cannot reach. [`Self::frame_top`] names
+    /// its top, and the state's `frame_top` carries it into native code.
+    frame_stack: Vec<u64>,
     pub host: H,
     pub devices: D,
     pub profile: CpuProfile,
@@ -1380,6 +1389,13 @@ fn profile_admit_table(chip: Chip, withheld: u64) -> Arc<AdmitTable> {
 }
 
 impl<H: Host, D: Devices> Machine<H, D> {
+    /// The top of this PE's paired-frame stack, 16-byte aligned: where a run
+    /// with no frames to keep starts. The frames sit below it, so the
+    /// engine's own stack never reaches them.
+    fn frame_top(&self) -> u64 {
+        (self.frame_stack.as_ptr() as u64 + (FRAME_STACK_WORDS * 8) as u64) & !0xf
+    }
+
     pub fn new(cpu: Cpu, host: H, devices: D, profile: CpuProfile, target: TargetCpu) -> Self {
         assert_eq!(
             cpu.registers.chip(),
@@ -1491,6 +1507,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
         };
         let mut machine = Self {
             cpu,
+            // 64 KiB: far above the 64 * 48 = 3072 bytes `DEFAULT_FRAME_BOUND`
+            // lets one run keep, and small enough to sit in any PE's heap.
+            frame_stack: alloc::vec![0; FRAME_STACK_WORDS],
             host,
             devices,
             profile,
