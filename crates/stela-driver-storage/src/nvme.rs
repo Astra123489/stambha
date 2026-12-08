@@ -469,6 +469,16 @@ impl Pool {
 }
 
 /// The bounce pages `command` takes.
+/// The bytes a command moves: its payload, or 0 for the ones that carry
+/// none.
+fn command_bytes(command: &Command) -> usize {
+    match command {
+        Command::Read { bytes, .. } => *bytes,
+        Command::Write { data, .. } => data.len(),
+        Command::Discard { .. } | Command::Flush | Command::WriteZeroes { .. } => 0,
+    }
+}
+
 fn command_pages(command: &Command) -> usize {
     match command {
         Command::Read { bytes, .. } => pages_for(*bytes),
