@@ -302,7 +302,7 @@ pub fn read(budget: u64, background: bool) -> Option<Opened> {
         let ram = bound.min(budget);
         let path = pack_path(&translator, "\\");
         if open(&mut root, &path, FileMode::Read).is_none() {
-            claim_spare(&mut root, &translator);
+            claim_spare(&mut root, &translator, bound);
         }
         // A read-only volume's pack is read and never written; a missing
         // one leaves the boot's translations in memory.
@@ -323,6 +323,14 @@ pub fn read(budget: u64, background: bool) -> Option<Opened> {
             true => previous::read(&mut root, &translator, ram / previous::PREVIOUS_SHARE),
             false => None,
         };
+        // Still no file: no spare, and `stela repair` was never run. Another
+        // translator's pack is that file. Taken after the refill above, so
+        // the segments it just read out of it are already in the handoff.
+        if opened.is_none() && adopt_orphan(&mut root, &translator, bound) {
+            opened = open(&mut root, &path, FileMode::ReadWrite)
+                .map(|file| (file, true))
+                .or_else(|| open(&mut root, &path, FileMode::Read).map(|file| (file, false)));
+        }
         let previous_bytes = previous.as_ref().map_or(0, |(_, bytes)| *bytes);
         let held_ram = ram.saturating_sub(previous_bytes);
         let reading = output::now();
@@ -436,20 +444,84 @@ pub fn read(budget: u64, background: bool) -> Option<Opened> {
 /// has one: the file keeps its preallocated clusters. Without one the
 /// boot's translations stay in memory, and the log says so and how to
 /// get a spare back.
-fn claim_spare(root: &mut Directory, translator: &Digest) {
-    let Some(mut file) = open(root, &format!("{DIRECTORY}\\{SPARE}"), FileMode::ReadWrite) else {
+fn claim_spare(root: &mut Directory, translator: &Digest, least: u64) {
+    let name = pack_name(translator);
+    if open(root, &format!("{DIRECTORY}\\{SPARE}"), FileMode::Read).is_none() {
+        // Another translator's pack will be taken once the refill has read
+        // what it can of its records; only a store with neither is stuck.
+        if orphan(root, &name, least).is_some() {
+            return;
+        }
         output::arguments(format_args!(
-            "TRANSLATIONS WARNING no pack {} and no {DIRECTORY}\\{SPARE} to take: this \
-             boot's translations are not saved; run stambha repair to prepare a spare\n",
-            pack_name(translator)
+            "TRANSLATIONS WARNING no pack {name}, no {DIRECTORY}\\{SPARE} and no other \
+             translator's pack to take: this boot's translations are not saved; run stambha \
+             repair to prepare a spare\n"
         ));
         return;
+    }
+    let taken = take_pack(root, translator, SPARE);
+    output::arguments(format_args!(
+        "TRANSLATIONS spare {} as {name}\n",
+        if taken { "taken" } else { "refused" }
+    ));
+}
+
+/// The name of another translator's pack this store could be taken from,
+/// or `None` when it holds none that could be written at `least`.
+fn orphan(root: &mut Directory, ours: &str, least: u64) -> Option<String> {
+    let directory = CString16::try_from(DIRECTORY).ok()?;
+    let mut directory = root
+        .open(&directory, FileMode::Read, FileAttribute::empty())
+        .ok()?
+        .into_directory()?;
+    let mut entries = Vec::new();
+    while let Ok(Some(info)) = directory.read_entry_boxed() {
+        entries.push((format!("{}", info.file_name()), info.file_size()));
+    }
+    stela_boot_core::pack_files::adoptable(&entries, ours, least)
+}
+
+/// A pack another translator left in the store, taken as this one's when
+/// the store has neither this translator's pack nor a spare.
+///
+/// The file is what is wanted, not its records: a pack is named after its
+/// translator, so a rebuild that changes what the compiler emits leaves the
+/// old file behind under a name this boot never looks for, and the boot
+/// then saves nothing all session. Taking the file by rename gives the new
+/// translator the same preallocated clusters, which is the one thing a
+/// store needs and a boot cannot create (it never grows a file: the
+/// firmware would write every byte). [`previous`] has already read what it
+/// can of those records for the refill, so nothing is lost by the rename.
+///
+/// `least` is the store's bound: a smaller file would not be written at it.
+/// False when the directory holds no pack worth taking.
+fn adopt_orphan(root: &mut Directory, translator: &Digest, least: u64) -> bool {
+    let ours = pack_name(translator);
+    let Some(source) = orphan(root, &ours, least) else {
+        return false;
+    };
+    let taken = take_pack(root, translator, &source);
+    output::arguments(format_args!(
+        "TRANSLATIONS pack {source} {} as {ours}: another translator's file, whose clusters this \
+         boot writes its own records into\n",
+        if taken { "taken" } else { "refused" }
+    ));
+    taken
+}
+
+/// Rename the store's `source` to `translator`'s pack name, so the boot has
+/// a file to write into. The file keeps its preallocated clusters, which is
+/// why this is a rename and not a copy: nothing is allocated and nothing is
+/// written. Whether the rename was taken.
+fn take_pack(root: &mut Directory, translator: &Digest, source: &str) -> bool {
+    let Some(mut file) = open(root, &format!("{DIRECTORY}\\{source}"), FileMode::ReadWrite) else {
+        return false;
     };
     let Ok(info) = file.get_boxed_info::<FileInfo>() else {
-        return;
+        return false;
     };
     let Ok(name) = CString16::try_from(pack_name(translator).as_str()) else {
-        return;
+        return false;
     };
     let mut storage = vec![0u64; FILE_INFO_WORDS];
     // SAFETY: the words' bytes, 8-byte aligned as FileInfo requires.
@@ -466,13 +538,9 @@ fn claim_spare(root: &mut Directory, translator: &Digest) {
         info.attribute(),
         &name,
     ) else {
-        return;
+        return false;
     };
-    let claimed = file.set_info(renamed).is_ok() && file.flush().is_ok();
-    output::arguments(format_args!(
-        "TRANSLATIONS spare {} as {name}\n",
-        if claimed { "taken" } else { "refused" }
-    ));
+    file.set_info(renamed).is_ok() && file.flush().is_ok()
 }
 
 /// What [`read_journal`] read: the handoff region (its placement left
