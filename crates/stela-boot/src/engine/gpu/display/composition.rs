@@ -197,15 +197,16 @@ impl Composition {
         if self.refused.is_none() {
             let _ = self.share(name, display);
         }
-        match self.composed() {
+        let just_presented = match self.composed() {
             Some(true) => self.flipped(display, tsc_hz),
             Some(false) => false,
             None => {
                 self.forget_lost();
                 false
             }
-        }
+        };
         self.redraw_overdrawn(display);
+        just_presented
     }
 
     /// Before the CPU draws into the hidden buffer: waits for the
