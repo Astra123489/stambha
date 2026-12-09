@@ -118,11 +118,9 @@ pub unsafe fn enter(code: *const u8, state: *mut GuestState, first: u64, second:
 /// As for [`enter`], and `frame_rsp` must lie in the same region as
 /// `frame_top`, at the base of the frames `depth` counts.
 pub unsafe fn resume(code: *const u8, state: *mut GuestState, first: u64, second: u64) -> u128 {
-    debug_assert_ne!(
-        unsafe { (*state).frame_rsp.0 },
-        0,
-        "a resume has frames to keep"
-    );
+    // SAFETY: the caller's contract holds `state` for this call.
+    let frames = unsafe { (*state).frame_rsp.0 };
+    debug_assert_ne!(frames, 0, "a resume has frames to keep");
     // SAFETY: the caller's contract; the entry's resume branch keeps the
     // frames' stack and rewrites the continuation its slot holds.
     unsafe { enter(code, state, first, second) }
