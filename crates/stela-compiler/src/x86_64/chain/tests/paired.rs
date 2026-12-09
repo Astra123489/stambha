@@ -762,11 +762,7 @@ impl Session {
         state.anchors[Anchor::Control] = &raw mut *run.control as u64;
         state.account = run.account.0;
         state.frame_top = crate::ExitStack(frames.top());
-        Self {
-            run,
-            state,
-            frames,
-        }
+        Self { run, state, frames }
     }
 
     /// Enter `code` at `at` with RSI = `target` on the frames' stack.
@@ -775,9 +771,8 @@ impl Session {
         let before = stack_pointer();
         // SAFETY: the code has the block ABI, and the frame stack, the
         // state and the control outlive the call.
-        let result = unsafe {
-            crate::x86_64::block_entry::enter(entry, &mut *self.state, target, 0)
-        };
+        let result =
+            unsafe { crate::x86_64::block_entry::enter(entry, &mut *self.state, target, 0) };
         assert_eq!(stack_pointer(), before, "the engine's stack comes back");
         self.run.account = Account(self.state.account);
         (result as u64, (result >> 64) as u64)
@@ -795,9 +790,8 @@ impl Session {
         let entry = (code.0 as usize + at) as *const u8;
         let before = stack_pointer();
         // SAFETY: as for `enter`, at the base of the frames `depth` counts.
-        let result = unsafe {
-            crate::x86_64::block_entry::resume(entry, &mut *self.state, target, 0)
-        };
+        let result =
+            unsafe { crate::x86_64::block_entry::resume(entry, &mut *self.state, target, 0) };
         assert_eq!(stack_pointer(), before, "the engine's stack comes back");
         self.run.account = Account(self.state.account);
         (result as u64, (result >> 64) as u64)

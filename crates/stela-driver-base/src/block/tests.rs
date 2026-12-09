@@ -1499,11 +1499,7 @@ fn a_device_that_answers_room_takes_a_command_of_any_size_while_it_has_room() {
         "four times the largest transfer is still a command, not a refusal"
     );
     // Busy, it answers no size at all.
-    disk.start(Command::Read {
-        lba: 0,
-        bytes: 512,
-    })
-    .unwrap();
+    disk.start(Command::Read { lba: 0, bytes: 512 }).unwrap();
     assert!(!disk.room());
     assert!(!disk.room_for(0));
     assert!(!disk.room_for(largest));
