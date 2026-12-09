@@ -687,3 +687,22 @@ fn a_register_that_keeps_a_value_the_write_did_not_set_is_a_fault() {
         })
     ));
 }
+
+/// Only a control whose last access was observed, and that still owns the
+/// function, may stop the engine and hand it back. A poisoned one is refused:
+/// a failed bring-up that already made an uncertain access must not make two
+/// more, which is the rule every other control step follows.
+#[test]
+fn only_an_observed_driver_owned_control_hands_back() {
+    let mut c = setup(Chip::Mt7921, Model::default());
+    // Nobody owns the function yet: there is nothing to hand back.
+    assert!(!c.hands_back());
+    block_on(c.driver_own(false)).unwrap();
+    assert!(c.hands_back());
+    // The same control, after an access it could not observe.
+    let mut c = setup(Chip::Mt7921, Model::default());
+    block_on(c.driver_own(false)).unwrap();
+    c.registers.test_io().fail_at = Some(c.registers.test_io().operations.len() + 1);
+    assert!(block_on(c.stop_dma(true)).is_err());
+    assert!(!c.hands_back());
+}
