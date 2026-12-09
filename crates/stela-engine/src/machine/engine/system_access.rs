@@ -796,8 +796,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // every thread switch, and the set is never more than
         // `MIRROR_STATES` long.
         let mut reopen = 0u8;
-        for state in 0..MIRROR_STATES {
-            if cells[state].readable != 0 && user_permission_register(state, tge) == reached {
+        for (state, cell) in cells.iter().enumerate() {
+            if cell.readable != 0 && user_permission_register(state, tge) == reached {
                 reopen |= 1 << state;
             }
         }
