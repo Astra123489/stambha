@@ -266,7 +266,7 @@ fn acpi_checksum_fault(signature: [u8; 4]) {
 
 /// The loader's build, named in every boot log, so a log always says which
 /// image ran: bump it with each change worth telling apart in a log.
-const BUILD: &str = "0.6.5-custom-1";
+const BUILD: &str = "0.6.5-custom-2";
 
 #[uefi::entry]
 fn main() -> Status {
