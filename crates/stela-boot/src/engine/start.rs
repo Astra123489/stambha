@@ -3971,6 +3971,16 @@ fn start_devices(
                     &mut links,
                     options.wifi_prefer.as_deref().or(options.ssid.as_deref()),
                     wifi_scan_only,
+                    // Whether macOS gets the modeled chip whatever its own
+                    // adapter is (`--wifi-native`): the Wi-Fi adapter is then
+                    // kept as the station behind it, even on a wired link.
+                    stela_boot_core::wifi_native::choose(
+                        wifi_native_asked(options),
+                        Some(false),
+                        handoff.wifi_native_earlier,
+                    )
+                    .stage
+                    .is_some(),
                 )
                 .inspect_err(|error| {
                     output::arguments(format_args!("guest network refusal: {error}\n"));

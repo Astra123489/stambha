@@ -919,6 +919,12 @@ struct Spare {
 /// adapter chosen at the start, with or without a link, for the whole boot.
 pub struct GuestNetwork {
     link: RootLink,
+    /// The Wi-Fi adapter the board presents to macOS as its own chip
+    /// (`stela_soc::bcm4387`) when the guest network is wired: the chip's
+    /// scans and joins are that station's, and a wired adapter has none
+    /// ([`Self::serve_wifi`]). Kept started for the boot; the guest's
+    /// frames never go through it.
+    wifi_link: Option<RootLink>,
     /// The guest's station address: the first host adapter's, which a
     /// spare takes when macOS moves to it.
     guest_mac: Mac,
@@ -1196,8 +1202,17 @@ impl GuestNetwork {
     /// Wi-Fi menu joins one) is taken as one with a network is: a wired
     /// adapter with a link, waited for where needed
     /// (`network_link::wired_wait`), comes first, and an empty port does
-    /// not, which left a laptop with one without a Wi-Fi menu.
-    pub fn open(links: &mut Links, ssid: Option<&str>, scan_only: bool) -> Result<Self> {
+    /// not, which left a laptop with one without a Wi-Fi menu. `keep_wifi` is
+    /// whether the board presents a Wi-Fi chip to macOS
+    /// (`stela_boot_core::wifi_native`): the Wi-Fi adapter is then kept as
+    /// [`Self::wifi_link`] even when a wired adapter is the guest's, so the
+    /// chip has a station behind it to scan and join through.
+    pub fn open(
+        links: &mut Links,
+        ssid: Option<&str>,
+        scan_only: bool,
+        keep_wifi: bool,
+    ) -> Result<Self> {
         if links.devices.is_empty() {
             return Err(refuse!(
                 "the guest network needs a host network adapter of its own; none is left"
@@ -1270,6 +1285,28 @@ impl GuestNetwork {
             format_args!("{}", link.device.location()),
         );
         let guest_mac = link.mac();
+        // The Wi-Fi adapter the chip is presented from, when the guest's own
+        // adapter is not it: kept started, never the guest's link. Taken
+        // before the spares so the index it is found at is the one removed.
+        let mut wifi_link = None;
+        let wireless_left: Vec<bool> = links
+            .devices
+            .iter()
+            .map(|device| device.wireless())
+            .collect();
+        if let Some(index) = network_link::wifi_station(
+            &wireless_left,
+            link.device.wireless(),
+            keep_wifi,
+        ) {
+            let wifi = links.devices.remove(index);
+            output::arguments(format_args!(
+                "GUEST NETWORK Wi-Fi adapter {} kept started: the chip macOS sees scans and \
+                 joins through it\n",
+                wifi.location()
+            ));
+            wifi_link = Some(RootLink::new(wifi, links.root, ssid));
+        }
         let mut spares = Vec::new();
         let mut at = 0;
         while at < links.devices.len() {
@@ -1291,6 +1328,7 @@ impl GuestNetwork {
         }
         Ok(Self {
             link,
+            wifi_link,
             guest_mac,
             spares,
             down_since: Some(0),
@@ -1337,13 +1375,36 @@ impl GuestNetwork {
             return;
         }
         self.wifi.native = true;
-        let device = &self.link.device;
-        let generation = device.scan_generation();
+        // A Wi-Fi adapter kept for the chip (`--wifi-native` on a boot whose
+        // guest network is wired) is the station behind it: its keeper scans
+        // and joins only while it is polled, and the frames it takes are its
+        // own -- the guest's network is the other adapter.
+        if let Some(wifi) = self.wifi_link.as_mut() {
+            let _ = wifi.receive_now();
+            for notice in wifi.notices_now().unwrap_or_default() {
+                output::arguments(format_args!("HOST Wi-Fi NOTICE {notice}\n"));
+            }
+            if let Some(Some(join)) = wifi.join_now() {
+                if let Some(record) = record(&join) {
+                    output::arguments(format_args!("{}", record.line()));
+                }
+                self.wifi.join = Some(join);
+            }
+        }
+        let (generation, association) = match self.wifi_link.as_mut() {
+            Some(wifi) => (wifi.device.scan_generation(), wifi.device.association()),
+            None => (
+                self.link.device.scan_generation(),
+                self.link.device.association(),
+            ),
+        };
         if generation != self.wifi.generation {
             self.wifi.generation = generation;
-            self.wifi.scan = device.scan_results();
+            self.wifi.scan = match self.wifi_link.as_mut() {
+                Some(wifi) => wifi.device.scan_results(),
+                None => self.link.device.scan_results(),
+            };
         }
-        let association = device.association();
         let join = self.wifi.join.take();
         let view = HostView {
             now_ms: output::millis_since(self.opened),
@@ -1359,14 +1420,24 @@ impl GuestNetwork {
         self.wifi.commands.extend(devices.wlan_serve(&view));
         while let Some(command) = self.wifi.commands.front() {
             let done = match command {
-                HostCommand::Scan => self.link.request_scan_now().is_some(),
+                HostCommand::Scan => match self.wifi_link.as_mut() {
+                    Some(wifi) => wifi.request_scan_now().is_some(),
+                    None => self.link.request_scan_now().is_some(),
+                },
                 HostCommand::Join { ssid, secret } => {
-                    match self.link.join_network_now(ssid, secret.clone()) {
+                    let taken = match self.wifi_link.as_mut() {
+                        Some(wifi) => wifi.join_network_now(ssid, secret.clone()),
+                        None => self.link.join_network_now(ssid, secret.clone()),
+                    };
+                    match taken {
                         Some(taken) => {
                             output::arguments(format_args!(
                                 "GUEST NETWORK macOS's Wi-Fi menu asked host adapter {} to join a \
                                  network: {}\n",
-                                self.link.device.location(),
+                                match self.wifi_link.as_ref() {
+                                    Some(wifi) => wifi.device.location(),
+                                    None => self.link.device.location(),
+                                },
                                 if taken { "joining" } else { "refused" }
                             ));
                             // An adapter that joins nothing, a wired one
@@ -1511,7 +1582,10 @@ impl GuestNetwork {
                     spare.link.device.wireless() && spare.link.device.mac() == self.guest_mac
                 })
                 .collect();
-            let here = !self.wifi.native || self.wireless();
+            // A chip the guest's own link is, or one kept started behind it
+            // ([`Self::serve_wifi`]), is already macOS's Wi-Fi: nothing has
+            // to move for it.
+            let here = !self.wifi.native || self.wireless() || self.wifi_link.is_some();
             network_link::wifi_home(now, self.down_since, here, &wireless)
         };
         let Some(index) = switch.or_else(home) else {
