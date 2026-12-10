@@ -381,6 +381,16 @@ pub fn determine(
             continue;
         }
         while def.bandwidth_mhz() > limit && def.downgrade() {}
+        // A single-link station never associates with 80+80 or 320 MHz. The
+        // first is two segments a non-STRICT station here does not program
+        // together (and the OS policy judges as 80 anyway), the second is
+        // EHT on 6 GHz only. Narrowing them here, rather than letting the
+        // policy refuse the association, is the difference between a 5 GHz
+        // AP that advertises 80+80 being joined at 80 MHz and being refused
+        // with `Policy(Regulatory(OsDenied))`.
+        while matches!(def.width, Width::Mhz80P80 | Width::Mhz320) {
+            downgrade(&mut def, &mut current, &mut limit);
+        }
         return Ok(Connection {
             mode,
             definition: def,

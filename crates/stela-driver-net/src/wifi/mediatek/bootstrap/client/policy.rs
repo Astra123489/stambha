@@ -353,13 +353,17 @@ impl Snapshot {
         let ctx = op.context();
         let def = op.definition();
         let n = ctx.negotiated();
-        if def.validate().is_err() || matches!(def.width, Width::Mhz80P80 | Width::Mhz320) {
+        // 80+80 is judged as the 80 MHz its primary segment occupies: the
+        // station narrows it to that before it gets here (`mode::determine`),
+        // and a definition that still carries it is not refused for its name.
+        // 320 MHz is EHT on 6 GHz, which this station does not program.
+        if def.validate().is_err() || def.width == Width::Mhz320 {
             return false;
         }
         let bw = match def.width {
             Width::Mhz20 => 20,
             Width::Mhz40 => 40,
-            Width::Mhz80 => 80,
+            Width::Mhz80 | Width::Mhz80P80 => 80,
             Width::Mhz160 => 160,
             _ => return false,
         };

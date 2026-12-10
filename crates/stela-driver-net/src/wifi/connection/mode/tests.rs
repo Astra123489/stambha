@@ -181,3 +181,20 @@ fn required_memberships_and_unusable_channels_are_refused() {
         Err(Refusal::UnusableChannel)
     );
 }
+
+/// A 5 GHz AP that advertises more than its country allows on the control
+/// channel is joined at what the country allows, not refused: BOOT
+/// 0.6.5-custom-5 associated with such an AP and then failed
+/// `Policy(Regulatory(OsDenied))` at `configure`, which is a Wi-Fi menu
+/// whose 5 GHz network never connects.
+#[test]
+fn a_160_mhz_ap_is_joined_at_80_where_the_country_permits_only_that() {
+    // The AP's deprecated 160 MHz VHT operation, centered on channel 50;
+    // world domain `00` and BD both hold 5735-5835 at 80 MHz only, and the
+    // snapshot's flags carry that as NO_160MHZ on the control channel.
+    let ap = vht_ap(true, [2, 50, 0, 0, 0]);
+    assert_eq!(
+        run(true, &ap, |n| if n == 36 { NO_160MHZ } else { 0 }),
+        Ok((Mode::Vht, Width::Mhz80, 5210))
+    );
+}
