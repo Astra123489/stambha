@@ -424,3 +424,21 @@ fn a_pulled_cable_gives_the_network_back_to_wifi() {
     assert_eq!(wifi_home(9000, Some(0), true, &[false]), None);
     assert_eq!(wifi_home(9000, Some(0), false, &[false]), None);
 }
+
+/// The chip macOS is presented is served from a Wi-Fi adapter, never from
+/// the wired one the guest's network took: that one answers no scan, which
+/// is a Wi-Fi menu with the toggle on and no networks in it (BOOT
+/// 0.6.5-custom-5, `--wifi-native` with the cable in).
+#[test]
+fn a_presented_chip_keeps_a_wifi_adapter_behind_it() {
+    // A wired guest link, a Wi-Fi adapter left: that one.
+    assert_eq!(wifi_station(&[false, true], false, true), Some(1));
+    assert_eq!(wifi_station(&[true, false], false, true), Some(0));
+    // The guest's own link is the chip: nothing to keep.
+    assert_eq!(wifi_station(&[true], true, true), None);
+    // No chip presented: the adapter stays as it was, to be stopped.
+    assert_eq!(wifi_station(&[false, true], false, false), None);
+    // Wired adapters only.
+    assert_eq!(wifi_station(&[false, false], false, true), None);
+    assert_eq!(wifi_station(&[], false, true), None);
+}

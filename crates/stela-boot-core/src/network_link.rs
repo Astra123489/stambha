@@ -44,6 +44,20 @@ pub fn guest_adapter(carriers: &[bool], wireless: &[bool], wifi_configured: bool
         .unwrap_or(0)
 }
 
+/// Which of the adapters left after the guest's was taken (`wireless`) is
+/// kept as the station behind the Wi-Fi chip macOS is presented
+/// (`GuestNetwork::serve_wifi`): the first Wi-Fi adapter, when the guest's
+/// own adapter is wired (`guest_wireless` false) and the board presents a
+/// chip at all (`presented`, `stela_boot_core::wifi_native`). A wired
+/// adapter answers no scan, so a chip served from one shows macOS a Wi-Fi
+/// menu with no networks in it.
+pub fn wifi_station(wireless: &[bool], guest_wireless: bool, presented: bool) -> Option<usize> {
+    if !presented || guest_wireless {
+        return None;
+    }
+    wireless.iter().position(|&wireless| wireless)
+}
+
 /// How long macOS's host adapter has had no carrier before another started
 /// adapter with one takes its place ([`guest_switch`]): a cable moved from
 /// one port to another, or a USB adapter whose PHY was still negotiating
