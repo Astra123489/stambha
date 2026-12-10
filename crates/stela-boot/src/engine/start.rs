@@ -3357,8 +3357,12 @@ fn wifi_network(
     handoff: &Handoff,
     options: &Options,
 ) -> Option<stela_drivers::net::wifi::network::Network> {
+    let country = options
+        .wifi_country
+        .as_deref()
+        .and_then(|code| code.as_bytes().try_into().ok());
     let Some(ssid) = options.ssid.as_ref() else {
-        return saved_only(handoff);
+        return saved_only(handoff, country);
     };
     let path = options
         .wifi_key
@@ -3393,10 +3397,6 @@ fn wifi_network(
             return None;
         }
     };
-    let country = options
-        .wifi_country
-        .as_deref()
-        .and_then(|code| code.as_bytes().try_into().ok());
     let alternates = saved_networks(handoff);
     super::network::remember_networks(
         Some(ssid.as_bytes()),
@@ -3424,8 +3424,14 @@ fn wifi_network(
 
 /// The saved networks to join with no `--wifi`: the newest, the line the
 /// startup menu's Wi-Fi page wrote last, first, then the others; none when
-/// none is saved. With no `--wifi` there is no `--wifi-country`.
-fn saved_only(handoff: &Handoff) -> Option<stela_drivers::net::wifi::network::Network> {
+/// none is saved. `--wifi-country` applies here too: a network macOS's own
+/// menu joins is still the one the radio runs under, and the world domain
+/// `00` a boot falls back to permits no 5 GHz channel for initiating, which
+/// is a 5 GHz join refused after the AP accepted the association.
+fn saved_only(
+    handoff: &Handoff,
+    country: Option<[u8; 2]>,
+) -> Option<stela_drivers::net::wifi::network::Network> {
     let mut alternates = saved_networks(handoff);
     super::network::remember_networks(None, alternates.iter().map(|alternate| &alternate.ssid[..]));
     let newest = alternates.pop()?;
@@ -3435,7 +3441,7 @@ fn saved_only(handoff: &Handoff) -> Option<stela_drivers::net::wifi::network::Ne
     Some(stela_drivers::net::wifi::network::Network {
         ssid: newest.ssid,
         secret: newest.secret,
-        country: None,
+        country,
         alternates,
     })
 }
