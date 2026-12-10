@@ -1589,7 +1589,10 @@ impl GuestNetwork {
             network_link::wifi_home(now, self.down_since, here, &wireless)
         };
         let Some(index) = switch.or_else(home) else {
-            return false;
+            // No wired adapter has a link: the station kept behind the
+            // presented chip is the last resort, so a cable pulled with the
+            // Wi-Fi network joined does not leave macOS without one.
+            return self.move_to_wifi(now);
         };
         let spare = &mut self.spares[index];
         // A chip whose own address the guest has needs none written.
@@ -1630,6 +1633,62 @@ impl GuestNetwork {
         });
         // The new adapter's carrier is looked at at once, its change logged
         // and its receive signal pointed as the first link's was.
+        self.carrier = None;
+        self.down_since = Some(now);
+        self.up_since = None;
+        self.wired_recorded = false;
+        self.longest_step = None;
+        self.retargeted = false;
+        true
+    }
+
+    /// The kept Wi-Fi station takes the guest's network when the wired
+    /// adapter has had no carrier long enough and the station's own link
+    /// held: its frames are then the guest's, so what macOS sends goes out
+    /// the radio and what the AP sends reaches it, instead of the guest
+    /// sitting on a cable that is no longer plugged in. Whether it moved.
+    fn move_to_wifi(&mut self, now: u64) -> bool {
+        if !network_link::steady(self.down_since, now, network_link::SWITCH_AFTER_MS) {
+            return false;
+        }
+        let Some(wifi) = self.wifi_link.as_mut() else {
+            return false;
+        };
+        // The station's own poll: a keeper joins and holds its link only
+        // while polled, and [`Self::serve_wifi`] polls it each turn.
+        if wifi.carrier_now() != Some(true) {
+            return false;
+        }
+        // A chip whose own address the guest has needs none written.
+        let adopted = match wifi.device.mac() == self.guest_mac {
+            true => Some(true),
+            false => wifi.adopt_now(self.guest_mac),
+        };
+        if adopted != Some(true) {
+            output::arguments(format_args!(
+                "GUEST NETWORK Wi-Fi adapter {} did not take the guest's station address; macOS stays\n",
+                wifi.device.location()
+            ));
+            return false;
+        }
+        let wifi = self.wifi_link.take().expect("checked");
+        let down = self.down_since.map_or(0, |down| now.saturating_sub(down));
+        let old = core::mem::replace(&mut self.link, wifi);
+        output::arguments(format_args!(
+            "GUEST NETWORK moved to host adapter {} from {}: no link there for {down} ms, and the \
+             Wi-Fi station is joined\n",
+            self.link.device.location(),
+            old.device.location()
+        ));
+        super::ident::set(
+            super::ident::Kind::Network,
+            format_args!("{}", self.link.device.location()),
+        );
+        self.spares.push(Spare {
+            link: old,
+            up_since: None,
+            refused: false,
+        });
         self.carrier = None;
         self.down_since = Some(now);
         self.up_since = None;
