@@ -1191,14 +1191,32 @@ fn a_failed_install_stops_the_engine_and_hands_the_function_back() {
         ),
         "{result:?}"
     );
+    // Everything the hand-back writes comes after this position: the stop
+    // must be issued by it, not by the install that failed.
+    let before = f.bar.0.lock().unwrap().log.len();
     block_on(f.controller.hand_back());
     let bar = f.bar.0.lock().unwrap();
     // The handshake ends firmware-owned: `driver_own` left it at 0, and the
     // hand-back's `firmware_own` asked for 1 and was answered with 4.
     assert_eq!(bar.values.get(&0xe0010).copied(), Some(4));
-    // The engine was stopped: the WFDMA0 global configuration was written.
+    let after = &bar.log[before..];
+    // The engine was stopped by the hand-back: the forced WFDMA0 reset is
+    // written after the last ring the install left. A failed install leaves
+    // `GLO_CFG`'s disable bit clear already, so the reset write -- not that
+    // register -- is what says a stop ran.
+    let stop = after
+        .iter()
+        .position(|w| w.0 == 1 && w.1 == 0xd4100)
+        .unwrap_or_else(|| panic!("no WFDMA0 stop was issued: {after:?}"));
+    // And before the function went back to the firmware: a stop after the
+    // ownership request would leave the engine running for a chip the
+    // firmware believes it owns.
+    let release = after
+        .iter()
+        .position(|w| w.0 == 1 && w.1 == 0xe0010 && w.2 == 1)
+        .unwrap_or_else(|| panic!("no firmware-ownership request was issued: {after:?}"));
     assert!(
-        bar.log.iter().any(|w| w.0 == 1 && w.1 == 0xf000),
-        "no WFDMA0 stop was issued"
+        stop < release,
+        "the stop at {stop} came after the ownership request at {release}: {after:?}"
     );
 }
